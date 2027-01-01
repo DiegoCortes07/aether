@@ -94,7 +94,7 @@ fn delegation_checkpoint_restores_raw_bom_and_crlf_with_real_git() {
     let after_hash = hash_file(&runner, &repo, path).unwrap();
     let store = CheckpointStore::new(root.join("checkpoints"));
     store.record_before_and_after(&repo, "tui", 1, path, before, before_hash, after_hash).unwrap();
-    let checkpoint = store.delegation_checkpoint(&runner, "tui", &repo).unwrap().unwrap();
+    let checkpoint = store.delegation_checkpoint(&runner, "tui", &repo, false).unwrap().unwrap();
     let (diff, lines) = checkpoint.diff(&runner, &repo).unwrap();
     assert_eq!(lines, 2);
     assert!(diff.contains("-\u{feff}original\n") && diff.contains("+\u{feff}updated\n"));
@@ -105,7 +105,7 @@ fn delegation_checkpoint_restores_raw_bom_and_crlf_with_real_git() {
     std::fs::write(&file, after).unwrap();
     checkpoint.restore(&runner, &repo).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), before);
-    assert!(store.delegation_checkpoint(&runner, "tui", &repo).unwrap().is_none());
+    assert!(store.delegation_checkpoint(&runner, "tui", &repo, false).unwrap().is_none());
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn checkpoint_enforces_limits_and_prunes_beyond_20_turns() {
     let ckpt_root = temp_dir("ckpt_limits");
     let store = CheckpointStore::new(ckpt_root.clone());
 
-    // 10 files max per turn
+    // 40 files max per turn
     for i in 0..MAX_FILES_PER_TURN {
         store
             .record_before_and_after(
@@ -192,14 +192,14 @@ fn checkpoint_enforces_limits_and_prunes_beyond_20_turns() {
             &repo,
             "conv_lim",
             1,
-            Path::new("src/f10.rs"),
+            Path::new("src/extra.rs"),
             b"x",
             "a".repeat(40),
             "b".repeat(40),
         )
         .is_err());
 
-    // 5 MiB max per turn
+    // 20 MiB max per turn
     let big = vec![b'a'; (MAX_BYTES_PER_TURN as usize) + 1];
     assert!(store
         .record_before_and_after(
@@ -297,4 +297,75 @@ fn git_modified_paths_fails_closed_when_git_status_fails() {
     let err = super::checkpoint::git_modified_paths(&FailingRunner, Path::new("."))
         .expect_err("git status failure must fail closed");
     assert!(err.contains("git status falló"), "{err}");
+}
+
+#[test]
+fn the_limit_of_a_request_is_of_all_its_projects_together() {
+    use super::checkpoint::Change;
+    let (one, two, root) = (init_repo("limit_one", "false"), init_repo("limit_two", "false"), temp_dir("ckpt_both"));
+    let store = CheckpointStore::new(root.clone());
+    let record = |repo: &Path, name: String| {
+        let change = Change { path: Path::new(&name), before: None, after: Some("b".repeat(40)), yours: false, mode: None };
+        store.record(repo, "conv", 1, &[change], &[]).map(|_| ())
+    };
+    for n in 0..MAX_FILES_PER_TURN { record(if n % 2 == 0 { &one } else { &two }, format!("f{n}.rs")).unwrap(); }
+    assert!(record(&two, "extra.rs".into()).unwrap_err().contains("40 archivos por petición"));
+    assert!(record(&one, "f0.rs".into()).unwrap_err().contains("cambió después"), "it was not there, and now it is");
+    for dir in [one, two, root] { let _ = std::fs::remove_dir_all(&dir); }
+}
+
+#[test]
+fn a_change_that_was_not_made_leaves_the_record_as_it_was() {
+    use super::checkpoint::Change;
+    let (repo, root) = (init_repo("forget", "false"), temp_dir("ckpt_forget"));
+    let store = CheckpointStore::new(root.clone());
+    let record = |path: &str| {
+        let change = Change { path: Path::new(path), before: Some((&b"x"[..], "a".repeat(40))), after: None, yours: false, mode: None };
+        store.record(&repo, "conv", 1, &[change], &[]).unwrap()
+    };
+    store.forget(record("src/one.rs"));
+    assert!(!root.join("conv/1").exists());
+    let _kept = record("src/one.rs");
+    let manifest = std::fs::read_to_string(root.join("conv/1/manifest.json")).unwrap();
+    store.forget(record("src/two.rs"));
+    assert_eq!(std::fs::read_to_string(root.join("conv/1/manifest.json")).unwrap(), manifest);
+    assert!(!root.join("conv/1/file_1.bak").exists());
+    for dir in [repo, root] { let _ = std::fs::remove_dir_all(&dir); }
+}
+
+#[test]
+fn what_was_committed_in_between_is_not_pending_any_more() {
+    let (repo, root) = (init_repo("between", "false"), temp_dir("ckpt_between"));
+    let (store, runner, path) = (CheckpointStore::new(root.clone()), SystemRunner, Path::new("src/lib.rs"));
+    let change = |turn: i64, text: &str| {
+        let before = std::fs::read(repo.join(path)).unwrap();
+        let hash = hash_file(&runner, &repo, path).unwrap();
+        std::fs::write(repo.join(path), text).unwrap();
+        store.record_before_and_after(&repo, "conv", turn, path, &before, hash, hash_file(&runner, &repo, path).unwrap()).unwrap();
+    };
+    change(1, "fn a() { 1 }\nfn b() {}\n");
+    git(&repo, &["commit", "-qam", "first"]);
+    change(2, "fn a() { 1 }\nfn b() { 2 }\n");
+    let diff = store.pending_diff(&runner, "conv", &repo).unwrap().unwrap();
+    assert!(diff.contains("+fn b() { 2 }") && !diff.contains("+fn a() { 1 }"), "{diff}");
+    for dir in [repo, root] { let _ = std::fs::remove_dir_all(&dir); }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deleted_script_comes_back_executable() {
+    use super::checkpoint::Change;
+    use std::os::unix::fs::PermissionsExt;
+    let (repo, root) = (init_repo("script", "false"), temp_dir("ckpt_script"));
+    let (store, runner, path) = (CheckpointStore::new(root.clone()), SystemRunner, Path::new("src/lib.rs"));
+    let file = repo.join(path);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let change = Change { path, before: Some((bytes.as_slice(), hash_file(&runner, &repo, path).unwrap())), after: None, yours: false, mode: super::patch::mode_of(&file) };
+    store.record(&repo, "conv", 1, &[change], &[]).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    store.restore_turn(&runner, "conv", 1).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755);
+    for dir in [repo, root] { let _ = std::fs::remove_dir_all(&dir); }
 }

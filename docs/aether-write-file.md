@@ -5,14 +5,16 @@
 ## Uso
 
 1. Indica la carpeta absoluta del proyecto, la ruta relativa y el contenido completo.
-2. Aether revisa la ruta y el alcance de la edición, y muestra una confirmación con el archivo, su contenido y, cuando se incluye `check`, la comprobación exacta.
-3. Al confirmar, Aether crea el archivo solo si la ruta sigue libre. Si otro proceso la ocupó, no lo sobrescribe.
-4. Si la misma tarjeta incluía [`check`](aether-autonomy.md#comprobar-la-edición), la prueba se ejecuta sin volver a preguntar. Sin ese campo, `run_command` requiere su propia confirmación.
+2. Aether revisa la ruta y crea el archivo solo si sigue libre. Si otro proceso la ocupó, no lo sobrescribe.
+3. Si falta alguna carpeta dentro del proyecto, también la crea y lo dice.
+4. Si el encargo incluía [`check`](aether-autonomy.md#comprobar-la-edición), ejecuta después la prueba.
 
-La carpeta debe estar permitida y el padre del archivo debe existir ya dentro del proyecto. Se rechazan rutas fuera del proyecto, rutas de secretos, enlaces simbólicos, contenido binario, secretos detectables y contenido que no cabe completo en la tarjeta de confirmación (o supera 5 MiB). Se aplican los mismos límites de tamaño, archivos, agentes activos y delegación que a las ediciones pequeñas: las tareas grandes se delegan, no se dividen para esquivar el límite.
+En un chat supervisado por otro programa se muestra antes una confirmación con el archivo y su contenido, la carpeta debe existir ya y el contenido tiene que caber completo en la tarjeta.
+
+Se rechazan rutas fuera del proyecto, rutas de secretos, enlaces simbólicos, contenido binario, credenciales que parecen reales y contenido de más de 20 MiB. Se aplican los mismos límites que a [las ediciones](aether-autonomy.md#ediciones-pequeñas-del-asistente).
 
 ## Deshacer
 
-`/undo` elimina un archivo creado por Aether únicamente si la ruta sigue apuntando al mismo sitio, el contenido sigue igual y el archivo continúa sin seguimiento en Git. Si alguien lo modificó, lo preparó o lo confirmó en Git, Aether conserva el archivo y el intercambio para evitar borrar trabajo ajeno.
+`/undo` elimina un archivo creado por Aether únicamente si la ruta sigue apuntando al mismo sitio, el contenido sigue igual y el archivo continúa sin seguimiento en Git. Si alguien lo modificó, lo preparó o lo confirmó en Git, Aether conserva el archivo y el intercambio para evitar borrar trabajo ajeno. Las carpetas que creó se quitan si quedan vacías.
 
-Mientras no lo añadas a Git, el archivo que creó Aether figura en el resumen de cambios del chat. Otros archivos tuyos sin seguimiento quedan fuera. Si la ruta se preparó en Git mientras esperabas para confirmar, Aether no la vuelve a crear.
+Mientras no lo añadas a Git, el archivo que creó Aether figura en el resumen de cambios del chat. Otros archivos tuyos sin seguimiento quedan fuera. Mientras no cambie, Aether puede volver a editarlo. Si Git ya sigue una ruta que falta en el disco, Aether no la crea encima.

@@ -1077,7 +1077,8 @@ mod schema_tests {
         }
         let tools = tools_for(false, line);
         let edit = &tool(&tools, "edit_file")["inputSchema"];
-        assert_eq!(edit["required"], json!(["folder", "path", "edits"]));
+        assert_eq!(edit["required"], json!(["folder", "path"]));
+        assert!(edit["properties"]["delete"]["type"] == "boolean" && edit["properties"]["rename_to"]["type"] == "string");
         assert_eq!(edit["properties"]["edits"]["items"]["required"], json!(["old", "new"]));
         let run = tool(&tools, "run_command");
         assert!(run["inputSchema"]["properties"]["command"]["description"].as_str().unwrap().contains("verify.quick"));

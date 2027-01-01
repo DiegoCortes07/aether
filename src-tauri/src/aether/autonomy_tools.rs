@@ -94,7 +94,7 @@ impl Delegation {
     }
 
     pub fn audit_payload(&self) -> String {
-        let files: Vec<_> = self.checkpoint.iter().map(|c| c.path.to_string_lossy().replace('\\', "/")).collect();
+        let files: Vec<_> = self.checkpoint.iter().flat_map(|c| &c.files).map(|file| file.path.to_string_lossy().replace('\\', "/")).collect();
         serde_json::json!({"reason": self.reason.code(), "files": files, "lines": self.lines,
             "diff_hash": self.diff_hash, "handoff_path": format!("…/handoffs/{}.md", self.mission.id)}).to_string()
     }
@@ -106,7 +106,7 @@ impl Delegation {
     pub(super) fn stays_here(&self) -> Option<&'static str> {
         if !self.mission.shared_images.is_empty() { return Some("La máquina virtual no recibe las imágenes de este chat; este encargo se inicia en Este PC."); }
         if self.mission.plan.is_folder() { return Some("La máquina virtual necesita un proyecto de Git con al menos un commit."); }
-        if self.checkpoint.is_some() {
+        if self.checkpoint.is_some() && !self.keep {
             return Some("Este encargo espera tu decisión sobre un cambio de AETHER que no está en un commit, y la máquina virtual no lo tendría; inícialo en Este PC.");
         }
         (self.handoff.markdown().len() > aether_run::agent::MAX_HANDOFF_BYTES)
@@ -230,7 +230,7 @@ impl Aether {
         let project = mission.plan.repo.canonicalize().map_err(|_| "repositorio no disponible")?;
         let checkpoint = if handoff_only { None } else { self.pending_delegation_checkpoint(conversation.as_deref(), &project)? };
         let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
-        let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
+        let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.files[0].path.as_path(), d.as_str()));
         let instructions = brief.instruction_text(original);
         let handoff = match turn {
             Some(turn) => {
@@ -307,7 +307,9 @@ impl Aether {
             Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) && !super::batch::collecting() => {
                 self.stage_launch(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch)
             }
-            Ok(op) => {
+            Ok(mut op) => {
+                // Without the picker nobody is asked here, and nothing of AETHER's is taken back without a word.
+                op.keep = self.direct_chat() && op.checkpoint.is_some();
                 let budget = self.budget_gate(&op.mission.plan.repo, true);
                 let notes = [budget.exceeded, budget.notes].into_iter().flatten().collect::<Vec<_>>().join("\n");
                 self.ask_op_noted(Op::Delegate(Box::new(op)), danger, (!notes.is_empty()).then_some(notes))
@@ -336,7 +338,7 @@ impl Aether {
     /// one there is none to look for.
     fn pending_delegation_checkpoint(&self, conversation: Option<&str>, project: &Path) -> Result<Option<DelegationCheckpoint>, String> {
         let Some(conversation) = conversation else { return Ok(None) };
-        self.checkpoint_store().ok_or("checkpoints no disponibles")?.delegation_checkpoint(&*self.runner, conversation, project)
+        self.checkpoint_store().ok_or("checkpoints no disponibles")?.delegation_checkpoint(&*self.runner, conversation, project, self.direct_chat())
     }
 
     pub(super) fn run_delegation(&self, op: &Delegation) -> Result<String, String> {

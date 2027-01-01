@@ -192,7 +192,7 @@ impl Aether {
             for (i, item) in list.as_mut().unwrap().iter_mut().enumerate() {
                 let n = i + 1;
                 if let Job::Pending(p) = &item.job {
-                    if matches!(p, Pending::Op { op: Op::Delegate(d), .. } if d.checkpoint.is_some()) {
+                    if matches!(p, Pending::Op { op: Op::Delegate(d), .. } if d.checkpoint.is_some() && !d.keep) {
                         return Err("una delegación con cambios previos requiere su propia decisión");
                     }
                     expires_at = expires_at.min(p.expires_at());

@@ -201,25 +201,13 @@ pub(crate) fn save(runner: &dyn Runner, folder: &Path, rel: &str, base: &[u8], b
     if bytes == base {
         return Ok(());
     }
-    patch::write_atomic_when(&path, bytes, |new| {
-        keep_mode(&path, new)?;
+    patch::write_atomic_when(&path, bytes, |_| {
         // The path may have become a link to somewhere else since it was checked.
         if plain_file(&root, Path::new(rel))? != path {
             return Err(NotSaved::Refused(MOVED.to_owned()));
         }
         unchanged()
     })
-}
-
-/// The replacement is a new file: it takes the mode of the one it replaces, so an executable script stays one.
-#[cfg(unix)]
-fn keep_mode(old: &Path, new: &Path) -> Result<(), String> {
-    std::fs::metadata(old).and_then(|meta| std::fs::set_permissions(new, meta.permissions())).map_err(|_| "No se pudieron conservar los permisos del archivo.".to_owned())
-}
-
-#[cfg(not(unix))]
-fn keep_mode(_old: &Path, _new: &Path) -> Result<(), String> {
-    Ok(())
 }
 
 /// The bytes of an open file now, for an early warning: a save checks by itself. Blocking.

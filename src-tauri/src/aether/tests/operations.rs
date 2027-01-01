@@ -1,6 +1,7 @@
 use super::*;
 use dispatch::worktree_tests::temp_repo;
 
+mod edits;
 mod merge;
 
 #[test]

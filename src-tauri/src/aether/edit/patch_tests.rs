@@ -1,4 +1,4 @@
-use super::patch::{count_changed_lines_between, plan_edit, write_atomic, EditReplacement, MAX_CARD_DIFF_CHARS};
+use super::patch::{count_changed_lines_between, plan_edit, shown, whole_diff, write_atomic, EditReplacement, MAX_SHOWN_DIFF_CHARS};
 use super::Reason;
 use std::path::{Path, PathBuf};
 
@@ -151,18 +151,38 @@ fn count_changed_lines_trims_matching_prefix_and_suffix() {
 }
 
 #[test]
-fn plan_edit_rejects_diff_too_large() {
-    let long_line = "x".repeat(MAX_CARD_DIFF_CHARS + 100);
-    let orig = format!("start\n{long_line}\nend\n");
-    let res = plan_edit(
-        Path::new("src/big.rs"),
-        orig.as_bytes(),
-        &[EditReplacement {
-            old: long_line,
-            new: "y".repeat(MAX_CARD_DIFF_CHARS + 100),
-        }],
-    );
-    assert_eq!(res, Err(Reason::DiffTooLarge));
+fn a_long_change_is_planned_whole_and_only_what_is_printed_is_cut() {
+    let orig = "line\n".repeat(9_000);
+    let new = "other\n".repeat(9_000);
+    let planned = plan_edit(Path::new("src/big.rs"), orig.as_bytes(), &[EditReplacement { old: orig.clone(), new: new.clone() }]).unwrap();
+    assert_eq!(planned.new_bytes, new.as_bytes());
+    assert_eq!(planned.diff.lines().filter(|line| line.starts_with("+other")).count(), 9_000);
+    let printed = shown(&planned.diff);
+    assert!(printed.chars().count() <= MAX_SHOWN_DIFF_CHARS + 40, "{}", printed.len());
+    let left = planned.diff.lines().count() - (printed.lines().count() - 1);
+    assert!(printed.ends_with(&format!("\n… +{left} líneas más\n")), "{}", &printed[printed.len() - 60..]);
+    assert_eq!(shown("-a\n+b\n"), "-a\n+b\n");
+}
+
+#[test]
+fn a_whole_diff_says_what_appears_and_what_goes() {
+    let rel = Path::new("src").join("x.rs");
+    assert_eq!(whole_diff(&rel, None, Some("a\nb\n")), ("--- /dev/null\n+++ b/src/x.rs\n@@ -1,0 +1,2 @@\n+a\n+b\n".to_owned(), 2));
+    assert_eq!(whole_diff(&rel, Some("a\n"), None), ("--- a/src/x.rs\n+++ /dev/null\n@@ -1,1 +1,0 @@\n-a\n".to_owned(), 1));
+    assert_eq!(whole_diff(&rel, Some("a\nb\nc\n"), Some("a\nX\nc\n")), ("--- a/src/x.rs\n+++ b/src/x.rs\n@@ -2,1 +2,1 @@\n-b\n+X\n".to_owned(), 2));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_script_stays_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("mode");
+    let target = dir.join("run.sh");
+    std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_atomic(&target, b"#!/bin/sh\necho\n").unwrap();
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

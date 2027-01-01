@@ -402,8 +402,11 @@ struct EditOp {
     project: PathBuf,
     rel_path: PathBuf,
     canon_path: PathBuf,
-    edits: Vec<edit::patch::EditReplacement>,
-    new_content: Option<String>,
+    change: EditChange,
+    /// The file had changes of the user's in no commit: its copy keeps their version.
+    yours: bool,
+    /// What the answer has to say besides that it was done.
+    notes: Vec<String>,
     /// Frozen with the diff. A bare edit never authorizes a later check.
     check: Option<Box<RunOp>>,
     hash_before: String,
@@ -412,6 +415,38 @@ struct EditOp {
     changed_lines: usize,
     conversation: String,
     turn_id: i64,
+}
+
+/// What happens to the file. All but the first two are only for the interactive chat.
+#[derive(Clone)]
+enum EditChange {
+    Replace(Vec<edit::patch::EditReplacement>),
+    Create(String),
+    Delete,
+    /// Where it goes, relative to the project.
+    Rename(PathBuf),
+}
+
+impl EditOp {
+    #[cfg(test)]
+    fn content(&self) -> Option<&str> { match &self.change { EditChange::Create(content) => Some(content), _ => None } }
+
+    /// Every file it changes, as it is shown.
+    fn files(&self) -> Vec<String> {
+        let to = match &self.change { EditChange::Rename(to) => Some(to), _ => None };
+        std::iter::once(&self.rel_path).chain(to).map(|path| path.to_string_lossy().replace('\\', "/")).collect()
+    }
+
+    fn title(&self) -> String {
+        let path = clean(&self.rel_path.to_string_lossy(), 200);
+        let verb = match &self.change {
+            EditChange::Replace(_) => "editar",
+            EditChange::Create(_) => "crear",
+            EditChange::Delete => "borrar",
+            EditChange::Rename(to) => return format!("renombrar {path} a {}", clean(&to.to_string_lossy(), 200)),
+        };
+        format!("{verb} {path} ({} líneas cambiadas)", self.changed_lines)
+    }
 }
 
 /// A pending bounded verification command waiting for explicit typed confirmation.
@@ -2039,7 +2074,7 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 /// Why an action call the loop never ran is named in the answer (`unrun_note`): it came after the calls a step runs, or
 /// on the step that takes none. 2026-11-23: a fourth call, the launch, was dropped without a word to the model or the user.
 /// The lines of AETHER's own edits and checks. They are not in the rules: a turn in read-only access never has them.
-const EDIT_CATALOG: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}],\"check\":\"optional exact verification command\"}}\n{\"tool\":\"write_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative new file; existing files are never replaced\",\"content\":\"complete text content\",\"check\":\"optional exact verification command\"}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"verify.quick | verify.full | <allowed check command>\"}}\n";
+const EDIT_CATALOG: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}],\"delete\":\"optional true, instead of edits\",\"rename_to\":\"optional new relative path, instead of edits\",\"check\":\"optional exact verification command\"}}\n{\"tool\":\"write_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative new file, its missing folders are created; existing files are never replaced\",\"content\":\"complete text content\",\"check\":\"optional exact verification command\"}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"verify.quick | verify.full | <allowed check command>\"}}\n";
 
 /// The same with them off: calling either one asks the user to turn them on, whatever its arguments.
 const EDIT_NAMES: &str = "{\"tool\":\"edit_file\",\"args\":{}}\n{\"tool\":\"write_file\",\"args\":{}}\n{\"tool\":\"run_command\",\"args\":{}}\n";
@@ -2347,6 +2382,25 @@ fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option
     parts
 }
 
+/// What to do next after an edit that was refused, where its reason alone does not say it.
+fn way_on(reason: edit::Reason) -> Option<&'static str> {
+    use edit::Reason::*;
+    Some(match reason {
+        NoMatch => "lee el archivo otra vez y copia el texto tal cual",
+        AmbiguousMatch => "añade a «old» las líneas de alrededor",
+        Binary => "para borrarlo o moverlo usa run_operation con git",
+        ProjectNotAllowed => "el usuario puede añadirla con /roots add",
+        GitFailed => "mira qué dice git_status y vuelve a intentarlo",
+        LiveAgent => "espera a que termine o mándale a él el cambio",
+        _ => return None,
+    })
+}
+
+/// The folders an edit created, as its answer says them.
+fn new_folders(missing: &[PathBuf]) -> String {
+    missing.last().map(|dir| format!(" También creé la carpeta {}.", dir.to_string_lossy().replace('\\', "/"))).unwrap_or_default()
+}
+
 fn op_summary(op: &Op) -> String {
     match op {
         Op::WebSearch { target, .. } => format!("Consultar la web con {}", target.label),
@@ -2369,7 +2423,7 @@ fn op_summary(op: &Op) -> String {
         Op::Dispatch(m) => m.summary(),
         Op::Compare(pair) => pair.summary(),
         Op::Delegate(m) => {
-            let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
+            let restore = if m.keep { "" } else if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
             format!("Delegación con handoff ({}) para «{}»: {}.{restore}", m.reason.code(), clean(m.mission.purpose(), 200), m.mission.summary())
         }
         Op::DeleteAgent(a) => visibility::summary(a),
@@ -2378,9 +2432,7 @@ fn op_summary(op: &Op) -> String {
         Op::DeliverMission(d) => d.summary(),
         Op::MissionQuestion(q) => q.summary(),
         Op::Edit(e) => format!(
-            "{} {} ({} líneas cambiadas){}", if e.new_content.is_some() { "crear" } else { "editar" },
-            clean(&e.rel_path.to_string_lossy(), 200),
-            e.changed_lines,
+            "{}{}", e.title(),
             e.check.as_deref().map(|r| format!(" y luego {}", run_summary(r))).unwrap_or_default()
         ),
         Op::LiveTest(_) => "iniciar en segundo plano la prueba local del plan que se muestra".into(),
@@ -2492,11 +2544,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::CloudMachine(ask) => ask.parts(),
         Op::Edit(e) => {
             let mut parts = vec![
-                ConfirmPart::action(format!(
-                    "{} {} ({} líneas cambiadas)", if e.new_content.is_some() { "crear" } else { "editar" },
-                    clean(&e.rel_path.to_string_lossy(), 200),
-                    e.changed_lines
-                )),
+                ConfirmPart::action(e.title()),
                 ConfirmPart::data(format!("Diff de {}", clean(&e.rel_path.to_string_lossy(), 120)), e.diff.clone()),
             ];
             if let Some(check) = &e.check { parts.extend(run_parts(check)); }
@@ -3127,6 +3175,13 @@ impl Aether {
         }
     }
 
+    /// The files AETHER changed in `project` and nobody committed yet.
+    fn pending_edits(&self, store: &edit::checkpoint::CheckpointStore, project: &Path, conversation: &str) -> edit::ImpactLedger {
+        if !self.direct_chat() { return store.reconstruct_ledger(&*self.runner, project, conversation); }
+        let pending = store.pending(&*self.runner, conversation, project).unwrap_or_default();
+        edit::checkpoint::ledger_of(project, pending.iter())
+    }
+
     /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
     pub(crate) fn autonomy_status_line(
         &self,
@@ -3154,7 +3209,7 @@ impl Aether {
                                 Ok(None) => "ninguno".into(),
                                 Err(_) => "no disponible".into(),
                             };
-                            store.reconstruct_ledger(&*self.runner, &git_root, &conv).files.into_iter()
+                            self.pending_edits(&store, &git_root, &conv).files.into_iter()
                                 .map(|(p, l)| format!("{} ({l})", p.to_string_lossy().replace('\\', "/")))
                                 .collect::<Vec<_>>()
                         },
@@ -3180,7 +3235,9 @@ impl Aether {
             let reason = ceiling_reason.unwrap_or(edit::Reason::SwitchOff);
             ("T0 · solo lectura", format!("{} ({})", reason.code(), scope.way_out(reason).0))
         } else if !live_agents.is_empty() {
-            ("T3 · delegar", edit::Reason::LiveAgent.code().to_owned())
+            (if self.direct_chat() { "T0 · solo lectura" } else { "T3 · delegar" }, edit::Reason::LiveAgent.code().to_owned())
+        } else if self.direct_chat() {
+            ("T1 · edita aquí, hasta 40 archivos y 20 MiB por petición", "listo".to_owned())
         } else {
             ("T1 · micro in-place", "listo".to_owned())
         };
@@ -4176,7 +4233,7 @@ impl Aether {
                     if let Op::Edit(edit) = op {
                         if let Some(check) = edit.check {
                             // Leave room for the verification footer in the saved reply.
-                            let change = clean(&msg, 100);
+                            let change = clean(&msg, 400);
                             return match self.check_after_edit(check) {
                                 Ok(report) => format!("Hecho. {change}\n\n{report}"),
                                 Err(why) => {
@@ -7568,7 +7625,7 @@ impl Aether {
             Op::MissionQuestion(q) => q.audit_payload(),
             Op::Edit(e) => autonomy_audit_payload(
                 "in_place",
-                &[e.rel_path.to_string_lossy().replace('\\', "/")],
+                &e.files(),
                 e.changed_lines,
                 None,
                 None,
@@ -7657,70 +7714,101 @@ impl Aether {
     }
 
     fn run_edit(&self, e: &EditOp) -> Result<String, String> {
+        use edit::{checkpoint::{self, Change}, patch};
         let store = self
             .checkpoint_store()
             .ok_or_else(|| "no hay almacenamiento de checkpoints; no se escribió nada".to_owned())?;
-        if let Some(content) = &e.new_content {
-            let parent = e.project.join(e.rel_path.parent().ok_or("falta la carpeta del archivo nuevo")?);
-            let _pin = workspace::protect_existing_directory(&parent)?;
-            if std::fs::symlink_metadata(&e.canon_path).is_ok() {
-                return Err(format!("{} ({})", edit::Reason::ChangedSinceProposal.code(), edit::Reason::ChangedSinceProposal.message()));
+        let _writing = store.writing();
+        let runner = &*self.runner;
+        let (project, rel) = (e.project.as_path(), e.rel_path.as_path());
+        let refused = |r: edit::Reason| format!("{} ({})", r.code(), r.message());
+        let moved = || refused(edit::Reason::ChangedSinceProposal);
+        let hash = |bytes: &[u8]| checkpoint::hash_bytes(runner, project, bytes);
+        let root = workspace::real_path(project)?;
+        // Nobody can swap the folder between the last look and the change.
+        let pin = |path: &Path| workspace::protect_existing_directory(root.join(path).parent().ok_or("falta la carpeta del archivo")?);
+        let bytes = if matches!(e.change, EditChange::Create(_)) { Vec::new() } else {
+            let bytes = std::fs::read(&e.canon_path).map_err(|err| format!("no se pudo leer {}: {err}", rel.display()))?;
+            if checkpoint::hash_file(runner, project, &e.canon_path)? != e.hash_before { return Err(moved()); }
+            bytes
+        };
+        let same = || std::fs::read(&e.canon_path).is_ok_and(|now| now == bytes).then_some(()).ok_or_else(moved);
+        let before = || Some((bytes.as_slice(), e.hash_before.clone()));
+        // The place of a file that is not there, looked at again.
+        let free = |rel: &Path| -> Result<edit::paths::NewPlace, String> {
+            if std::fs::symlink_metadata(root.join(rel)).is_ok() { return Err(moved()); }
+            let place = edit::paths::new_place(project, rel).map_err(refused)?;
+            if place.rel != rel || (!self.direct_chat() && !place.missing.is_empty()) { return Err("changed_since_proposal: la ruta del archivo nuevo cambió".into()); }
+            if let Err(why) = checkpoint::creation_is_clear(runner, project, rel) {
+                // One this chat deleted may come back.
+                let own = self.direct_chat() && store.pending(runner, &e.conversation, project)?.iter().any(|file| file.gone() && edit::paths::same_rel_path(&file.path, rel));
+                if !own { return Err(why); }
             }
-            let (path, rel) = edit::paths::validate_new_file_with_rel(&e.project, &e.rel_path).map_err(|r| format!("{} ({})", r.code(), r.message()))?;
-            if path != e.canon_path || rel != e.rel_path { return Err("changed_since_proposal: la ruta del archivo nuevo cambió".into()); }
-            let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(e.turn_id);
-            let hash_after = edit::checkpoint::hash_bytes(&*self.runner, &e.project, content.as_bytes())?;
-            store.record_created_file_tracked(&*self.runner, &e.project, &e.conversation, turn_id, &e.rel_path, hash_after)?;
-            if let Err(err) = edit::patch::create_new(&e.canon_path, content.as_bytes()) {
-                store.revert_entry(&e.project, &e.conversation, turn_id, &e.rel_path, None);
-                return Err(err);
-            }
-            if self.turn_edits_frozen() { self.emit_console_block(|| ConsoleMessage::Diff(crate::assistant::redact(&e.diff))); }
-            self.reset_failed_checks(&e.conversation, &e.project);
-            return Ok(format!("Creé {} ({} líneas).", e.rel_path.display(), e.changed_lines));
-        }
-        let current_hash = edit::checkpoint::hash_file(&*self.runner, &e.project, &e.canon_path)?;
-        if current_hash != e.hash_before {
-            return Err(format!(
-                "{} ({})",
-                edit::Reason::ChangedSinceProposal.code(),
-                edit::Reason::ChangedSinceProposal.message()
-            ));
-        }
-        let bytes = std::fs::read(&e.canon_path)
-            .map_err(|err| format!("no se pudo leer {}: {err}", e.rel_path.display()))?;
-        let planned = edit::patch::plan_edit(&e.rel_path, &bytes, &e.edits)
-            .map_err(|r| format!("{} ({})", r.code(), r.message()))?;
+            Ok(place)
+        };
         let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(e.turn_id);
-        let hash_after = edit::checkpoint::hash_bytes(&*self.runner, &e.project, &planned.new_bytes)?;
-        let prev_hash_after = store.record_before_and_after_tracked(
-            &e.project,
-            &e.conversation,
-            turn_id,
-            &e.rel_path,
-            &bytes,
-            e.hash_before.clone(),
-            hash_after,
-        )?;
-        if let Err(err) = edit::patch::write_atomic(&e.canon_path, &planned.new_bytes) {
-            store.revert_entry(
-                &e.project,
-                &e.conversation,
-                turn_id,
-                &e.rel_path,
-                prev_hash_after.as_deref(),
-            );
-            return Err(err);
-        }
+        // Noted first, so there is never a change that /undo does not know; taken back when it could not be made.
+        let make = |changes: &[Change<'_>], dirs: &[PathBuf], act: &dyn Fn() -> Result<(), String>| -> Result<(), String> {
+            let noted = store.record(project, &e.conversation, turn_id, changes, dirs)?;
+            let made = checkpoint::create_dirs(project, dirs).and_then(|made| act().map_err(|why| { checkpoint::drop_empty(project, &made); why }));
+            if made.is_err() { store.forget(noted); }
+            made
+        };
+        let mut text = match &e.change {
+            EditChange::Replace(edits) => {
+                let planned = patch::plan_edit(rel, &bytes, edits).map_err(refused)?;
+                let change = Change { path: rel, before: before(), after: Some(hash(&planned.new_bytes)?), yours: e.yours, mode: patch::mode_of(&e.canon_path) };
+                make(&[change], &[], &|| {
+                    let _pin = pin(rel)?;
+                    patch::write_atomic_when(&e.canon_path, &planned.new_bytes, |_| same())
+                })?;
+                format!("Edité {} ({} líneas cambiadas).", e.files()[0], planned.changed_lines)
+            }
+            EditChange::Create(content) => {
+                let place = free(rel)?;
+                let change = Change { path: rel, before: None, after: Some(hash(content.as_bytes())?), yours: false, mode: None };
+                make(&[change], &place.missing, &|| {
+                    let _pin = pin(rel)?;
+                    patch::create_new(&place.target, content.as_bytes())
+                })?;
+                format!("Creé {} ({} líneas).{}", e.files()[0], e.changed_lines, new_folders(&place.missing))
+            }
+            EditChange::Delete => {
+                let change = Change { path: rel, before: before(), after: None, yours: e.yours, mode: patch::mode_of(&e.canon_path) };
+                make(&[change], &[], &|| {
+                    let _pin = pin(rel)?;
+                    same()?;
+                    std::fs::remove_file(&e.canon_path).map_err(|err| format!("no se pudo borrar {}: {err}", rel.display()))
+                })?;
+                format!("Borré {}; /undo lo recupera.", e.files()[0])
+            }
+            EditChange::Rename(to) => {
+                let place = free(to)?;
+                let mode = patch::mode_of(&e.canon_path);
+                let gone = Change { path: rel, before: before(), after: None, yours: e.yours, mode };
+                let new = Change { path: to, before: None, after: Some(e.hash_before.clone()), yours: e.yours, mode: None };
+                make(&[gone, new], &place.missing, &|| {
+                    let _pins = (pin(rel)?, pin(to)?);
+                    same()?;
+                    // A link never replaces what is there, unlike a rename. Where there are no links the copy is the file.
+                    if std::fs::hard_link(&e.canon_path, &place.target).is_err() {
+                        patch::create_new(&place.target, &bytes)?;
+                        patch::set_mode(&place.target, mode)?;
+                    }
+                    std::fs::remove_file(&e.canon_path).map_err(|err| {
+                        let _ = std::fs::remove_file(&place.target);
+                        format!("no se pudo renombrar {}: {err}", rel.display())
+                    })
+                })?;
+                format!("Renombré {} a {}.{}", e.files()[0], e.files()[1], new_folders(&place.missing))
+            }
+        };
         if self.turn_edits_frozen() {
-            self.emit_console_block(|| ConsoleMessage::Diff(crate::assistant::redact(&planned.diff)));
+            self.emit_console_block(|| ConsoleMessage::Diff(patch::shown(&crate::assistant::redact(&e.diff)).into_owned()));
         }
-        let rel_display = e.rel_path.to_string_lossy().replace('\\', "/");
         self.reset_failed_checks(&e.conversation, &e.project);
-        Ok(format!(
-            "Edité {} ({} líneas cambiadas).",
-            rel_display, planned.changed_lines
-        ))
+        for note in &e.notes { text.push(' '); text.push_str(note); }
+        Ok(text)
     }
 
     fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
@@ -7942,7 +8030,7 @@ impl Aether {
                     let live = edit::live_agents_in_project(&project, terminals);
                     let pending = match (self.conversation_key(), self.checkpoint_store()) {
                         (Some(conv), Some(store)) => {
-                            let ledger = store.reconstruct_ledger(&*self.runner, &project, &conv);
+                            let ledger = self.pending_edits(&store, &project, &conv);
                             if ledger.files.is_empty() {
                                 "none".to_owned()
                             } else {
@@ -7965,7 +8053,8 @@ impl Aether {
                         checks.push_str(". Git-only overrides post-edit checks: no automatic local execution or integration. Use external validation unless this user turn explicitly requests a one-time check or build on this PC");
                     }
                     if !live.is_empty() {
-                        format!("Autonomy: delegate required (live_agent); pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
+                        let why = if self.direct_chat() { "no edits in this folder until the agent in it ends; wait or message that agent" } else { "delegate required" };
+                        format!("Autonomy: {why} (live_agent); pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
                     } else {
                         format!("Autonomy: in-place allowed; pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
                     }
@@ -8288,48 +8377,62 @@ impl Aether {
         propose(RunOp { project, local, command, declared: None, conversation }, vec![])
     }
 
+    /// What the user's words name for an edit. A bare «sí» takes it from the question it answers.
+    fn edit_words(&self) -> edit::words::Words {
+        let said = self.history().into_iter().rev().find(|turn| turn.role == "aether");
+        edit::words::Words::read(&self.order_text(), said.as_ref().map(|turn| turn.text.as_str()))
+    }
+
     fn edit_file_tool(&self, call: &Call) -> ToolOutcome {
         let tool = if call.tool == "write_file" { "write_file" } else { "edit_file" };
         if !self.turn_edits_frozen() { return self.ask_edits_on(tool); }
 
+        let bad = |why: &str| self.refuse(tool, &refusal::Because::Arguments.says(why));
+        let direct = self.direct_chat();
         let folder = call.text("folder");
         let path = call.text("path");
         let creating = call.tool == "write_file";
-        let new_content = if creating {
-            if call.args.as_object().is_none_or(|o| o.keys().any(|k| !matches!(k.as_str(), "folder" | "path" | "content" | "check"))) { return self.refuse("write_file", "usa solo folder, path, content y, opcionalmente, check"); }
-            let Some(content) = call.args.get("content").and_then(serde_json::Value::as_str) else { return self.refuse("write_file", "falta «content» como texto"); };
+        let change = if creating {
+            if call.args.as_object().is_none_or(|o| o.keys().any(|k| !matches!(k.as_str(), "folder" | "path" | "content" | "check"))) { return bad("usa solo folder, path, content y, opcionalmente, check"); }
+            let Some(content) = call.args.get("content").and_then(serde_json::Value::as_str) else { return bad("falta «content» como texto"); };
             if content.len() as u64 > edit::checkpoint::MAX_BYTES_PER_TURN || edit::paths::is_binary_bytes(content.as_bytes())
                 || content.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
-                return self.refuse("write_file", "el contenido debe ser texto visible, sin controles ocultos y no superar 5 MiB");
+                return bad(&format!("el contenido debe ser texto visible, sin controles ocultos y no superar {} MiB", edit::checkpoint::MAX_BYTES_PER_TURN / (1024 * 1024)));
             }
-            if crate::assistant::redact(content) != content { return self.refuse("write_file", "el contenido parece incluir un secreto y no se escribió"); }
-            Some(content.to_owned())
-        } else { None };
-        let edits_arr: &[serde_json::Value] = if creating { &[] } else {
-            let Some(edits) = call.args.get("edits").and_then(serde_json::Value::as_array) else { return self.refuse(tool, "faltan «edits»: lista de { old, new }"); };
-            edits
+            if !direct && crate::assistant::redact(content) != content { return self.refuse(tool, &refusal::Because::Safety.says("el contenido parece incluir un secreto y no se escribió")); }
+            EditChange::Create(content.to_owned())
+        } else {
+            let delete = call.args.get("delete").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let to = call.args.get("rename_to").and_then(serde_json::Value::as_str).map(str::trim).filter(|to| !to.is_empty());
+            // Some models fill in every field: an empty list next to one of the others asks for nothing.
+            let edits = call.args.get("edits").and_then(serde_json::Value::as_array).filter(|edits| !edits.is_empty() || (!delete && to.is_none()));
+            match (edits, delete, to) {
+                (Some(list), false, None) => {
+                    let text = |item: &serde_json::Value, key: &str| item.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+                    let edits: Option<Vec<_>> = list.iter().map(|item| Some(edit::patch::EditReplacement { old: text(item, "old")?, new: text(item, "new")? })).collect();
+                    let Some(edits) = edits else { return bad("cada elemento de «edits» requiere «old» y «new» como texto") };
+                    EditChange::Replace(edits)
+                }
+                (None, true, None) => EditChange::Delete,
+                (None, false, Some(to)) => EditChange::Rename(PathBuf::from(to)),
+                (None, false, None) => return bad("faltan «edits»: lista de { old, new }; para borrar o renombrar el archivo usa delete: true o rename_to"),
+                _ => return bad("una sola cosa por llamada: edits, delete o rename_to"),
+            }
         };
-        let mut edits = Vec::with_capacity(edits_arr.len());
-        for item in edits_arr {
-            let Some(old) = item.get("old").and_then(serde_json::Value::as_str) else {
-                return self.refuse(tool, "cada elemento de «edits» requiere «old» y «new» como texto");
-            };
-            let Some(new) = item.get("new").and_then(serde_json::Value::as_str) else {
-                return self.refuse(tool, "cada elemento de «edits» requiere «old» y «new» como texto");
-            };
-            edits.push(edit::patch::EditReplacement {
-                old: old.to_owned(),
-                new: new.to_owned(),
-            });
-        }
+        let kind = match &change {
+            EditChange::Replace(_) => edit::ProposalKind::Edit,
+            EditChange::Create(_) => edit::ProposalKind::Create,
+            EditChange::Delete => edit::ProposalKind::Delete,
+            EditChange::Rename(_) => edit::ProposalKind::Rename,
+        };
 
         let refuse_audited = |tier: &str, files: &[String], lines: usize, reason: edit::Reason, detail: Option<&str>| {
             self.record_autonomy_decision(tier, files, lines, reason, None);
-            let msg = match detail {
+            let msg = match detail.or_else(|| way_on(reason)) {
                 Some(extra) => format!("{} ({}: {extra})", reason.code(), reason.message()),
                 None => format!("{} ({})", reason.code(), reason.message()),
             };
-            self.refuse(tool, &msg)
+            self.refuse(tool, &reason.kind().says(&msg))
         };
 
         let Some(conversation) = self.conversation_key() else {
@@ -8365,13 +8468,53 @@ impl Aether {
             }
         }
 
-        let validation = if creating { edit::paths::validate_new_file_with_rel(&project, std::path::Path::new(&path)) }
-            else { edit::paths::validate_existing_file_with_rel(&project, std::path::Path::new(&path)) };
+        let asked = std::path::Path::new(&path);
+        let asked = if direct { edit::paths::relative_to_project(&project, asked) } else { asked };
+        // Why a good path cannot be used: the file is there already, or it is not.
+        let there = |path: &std::path::Path, yes: &'static str, no: &'static str| {
+            let plain = edit::paths::classify_write_path(&project, path) == edit::paths::PathGuard::Ok;
+            plain.then(|| if std::fs::symlink_metadata(project.join(path)).is_ok() { yes } else { no }).filter(|why| !why.is_empty())
+        };
+        let validation = if creating {
+            if direct { edit::paths::new_place(&project, asked).map(|place| (place.target, place.rel)) } else { edit::paths::validate_new_file_with_rel(&project, asked) }
+        } else { edit::paths::validate_existing_file_with_rel(&project, asked) };
         let (canon_path, canon_rel) = match validation {
                 Ok(pair) => pair,
-                Err(reason) => return refuse_audited("read_only", &[], 0, reason, None),
+                Err(reason) => {
+                    let why = if reason != edit::Reason::Path { None } else if creating { there(asked, "ya existe; cámbialo con edit_file", "") }
+                        else { there(asked, "", "no existe; créalo con write_file") };
+                    return refuse_audited("read_only", &[], 0, reason, why);
+                }
             };
         let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+        let change = match change {
+            EditChange::Rename(to) if direct => {
+                let to = edit::paths::relative_to_project(&project, &to);
+                if edit::paths::same_rel_path(to, &canon_rel) { return bad("es el mismo nombre; para cambiar solo mayúsculas usa run_operation con git mv"); }
+                match edit::paths::new_place(&project, to) {
+                    Ok(place) => EditChange::Rename(place.rel),
+                    Err(reason) => {
+                        let why = (reason == edit::Reason::Path).then(|| there(to, "ya hay algo con el nombre nuevo; elige otro o borra antes ese archivo", "")).flatten();
+                        return refuse_audited("read_only", &[canon_rel_str], 0, reason, why);
+                    }
+                }
+            }
+            change => change,
+        };
+
+        let Ok(modified) = edit::checkpoint::git_modified_paths(&*self.runner, &project) else {
+            return refuse_audited("read_only", &[canon_rel_str], 0, edit::Reason::GitFailed, None);
+        };
+        let store = self.checkpoint_store();
+        // The supervised host goes on without them: its own limit is one file.
+        let pending = match store.as_ref().map(|s| s.pending(&*self.runner, &conversation, &project)) {
+            Some(Ok(pending)) => pending,
+            Some(Err(why)) if direct => return self.refuse(tool, &refusal::Because::State.says(&format!("no pude leer lo que ya cambié en este chat ({why}); no escribí nada"))),
+            _ => Vec::new(),
+        };
+        // Over the user's own version it is AETHER's only while the request that named it lasts.
+        let own = |path: &std::path::Path| pending.iter().find(|file| edit::paths::same_rel_path(&file.path, path))
+            .filter(|file| if direct { !file.yours || file.turn == turn_id } else { !file.staged });
 
         let tracked = !creating && self
             .runner
@@ -8386,7 +8529,7 @@ impl Aether {
                 &project,
             )
             .is_ok_and(|(code, _)| code == 0);
-        if !creating && !tracked {
+        if !creating && !tracked && !direct {
             return refuse_audited(
                 "read_only",
                 &[],
@@ -8394,6 +8537,10 @@ impl Aether {
                 edit::Reason::Path,
                 Some("el archivo no está versionado en git"),
             );
+        }
+        // Git has no copy of it and neither does this chat: nobody but the user can say it goes.
+        if !creating && !tracked && own(&canon_rel).is_none() && !matches!(change, EditChange::Replace(_)) {
+            return self.refuse(tool, &refusal::Because::Permission.says(&format!("{canon_rel_str} no está en Git ni lo creé yo; solo borro o renombro lo que Git sigue o creé en este chat. Pregunta al usuario")));
         }
 
         let bytes = if creating { Vec::new() } else {
@@ -8405,72 +8552,46 @@ impl Aether {
         if edit::paths::is_binary_bytes(&bytes) {
             return refuse_audited("read_only", &[canon_rel_str], 0, edit::Reason::Binary, None);
         }
-        let header_bytes = new_content.as_deref().map(str::as_bytes).unwrap_or(&bytes);
-        let text_for_header = std::str::from_utf8(header_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(header_bytes)).unwrap_or("");
-        let is_generated = edit::paths::has_generated_header(text_for_header);
+        let content = match &change { EditChange::Create(content) => content.as_bytes(), _ => &bytes[..] };
+        let plain = |bytes: &[u8]| std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).unwrap_or("").to_owned();
+        let old_text = plain(&bytes);
+        let is_generated = edit::paths::has_generated_header(&plain(content));
 
-        let planned = if let Some(content) = &new_content {
-            let changed_lines = content.lines().count().max(1);
-            edit::patch::PlannedEdit { new_bytes: content.as_bytes().to_vec(), changed_lines,
-                diff: format!("--- /dev/null\n+++ b/{canon_rel_str}\n{}", content.lines().map(|line| format!("+{line}\n")).collect::<String>()) }
-        } else { match edit::patch::plan_edit(&canon_rel, &bytes, &edits) {
-            Ok(p) => p,
-            Err(reason) => return refuse_audited("read_only", &[canon_rel_str], 0, reason, None),
-        } };
-        if new_content.is_some() && planned.diff.chars().count() > edit::patch::MAX_CARD_DIFF_CHARS {
+        let planned = match &change {
+            EditChange::Replace(edits) => match edit::patch::plan_edit(&canon_rel, &bytes, edits) {
+                Ok(p) => p,
+                Err(reason) => return refuse_audited("read_only", &[canon_rel_str], 0, reason, None),
+            },
+            EditChange::Create(content) => edit::patch::PlannedEdit { new_bytes: content.as_bytes().to_vec(), changed_lines: content.lines().count().max(1),
+                diff: edit::patch::whole_diff(&canon_rel, None, Some(content)).0 },
+            EditChange::Delete => {
+                let (diff, lines) = edit::patch::whole_diff(&canon_rel, Some(&old_text), None);
+                edit::patch::PlannedEdit { new_bytes: Vec::new(), changed_lines: lines, diff }
+            }
+            EditChange::Rename(to) => edit::patch::PlannedEdit { new_bytes: bytes.clone(), changed_lines: 0,
+                diff: format!("rename from {canon_rel_str}\nrename to {}\n", to.to_string_lossy().replace('\\', "/")) },
+        };
+        if !direct && planned.diff.chars().count() > edit::patch::MAX_CARD_DIFF_CHARS {
             return refuse_audited("read_only", &[canon_rel_str], planned.changed_lines, edit::Reason::DiffTooLarge, None);
         }
+        if let Some(rule) = direct.then(|| push_safety::written_secret(&canon_rel_str, &old_text, &plain(&planned.new_bytes))).flatten() {
+            self.record_autonomy_decision("read_only", &[canon_rel_str], planned.changed_lines, edit::Reason::Secret, None);
+            return self.refuse(tool, &refusal::Because::Safety.says(&format!("lo que escribes parece una credencial real ({rule}) y no se guardó; léela de una variable de entorno o deja un valor de ejemplo")));
+        }
 
-        let store = self.checkpoint_store();
-        let mut ledger = store
-            .as_ref()
-            .map(|s| s.reconstruct_ledger(&*self.runner, &project, &conversation))
-            .unwrap_or_default();
+        let mut ledger = edit::checkpoint::ledger_of(&project, pending.iter().filter(|file| direct || !file.staged));
         ledger.failed_checks = self.get_failed_checks(&conversation, &project);
 
-        let Ok(modified) = edit::checkpoint::git_modified_paths(&*self.runner, &project) else {
-            return refuse_audited("read_only", &[canon_rel_str], 0, edit::Reason::DirtyTree, None);
-        };
-        let user_dirty: std::collections::BTreeSet<PathBuf> = modified
-            .into_iter()
-            .filter(|p| {
-                !ledger
-                    .files
-                    .keys()
-                    .any(|a| edit::paths::same_rel_path(a, p))
-            })
-            .collect();
+        // What Git does not track and this chat did not write is the user's too.
+        let untracked = (direct && !creating && !tracked).then(|| canon_rel.clone());
+        let user_dirty: std::collections::BTreeSet<PathBuf> = modified.into_iter().chain(untracked).filter(|p| own(p).is_none()).collect();
 
         let terminals = self.snapshot.get().terminals;
         let live_agents = edit::live_agents_in_project(&project, &terminals);
 
-        let effective_changed_lines = if ledger
-            .files
-            .keys()
-            .any(|p| edit::paths::same_rel_path(p, &canon_rel))
-        {
-            if let Some(backup_bytes) = store
-                .as_ref()
-                .and_then(|s| s.earliest_backup_for(&project, &conversation, &canon_rel))
-            {
-                let backup_str = std::str::from_utf8(
-                    backup_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&backup_bytes),
-                )
-                .unwrap_or("");
-                let planned_str = std::str::from_utf8(
-                    planned
-                        .new_bytes
-                        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-                        .unwrap_or(&planned.new_bytes),
-                )
-                .unwrap_or("");
-                edit::patch::count_changed_lines_between(backup_str, planned_str)
-            } else {
-                planned.changed_lines
-            }
-        } else {
-            planned.changed_lines
-        };
+        // Against the copy: two edits of the same lines are one change.
+        let effective_changed_lines = own(&canon_rel).filter(|_| !direct).and_then(|file| file.copy_text().ok())
+            .map_or(planned.changed_lines, |before| edit::patch::count_changed_lines_between(&plain(before.as_bytes()), &plain(&planned.new_bytes)));
 
         let (ceiling, ceiling_reason) = edit::evaluate_ceiling(
             self.turn_edits_frozen(),
@@ -8481,15 +8602,36 @@ impl Aether {
         );
         let mut ctx = edit::GateContext::new(&project, ceiling)
             .with_live_agents(live_agents)
-            .with_user_dirty(user_dirty);
+            .with_user_dirty(user_dirty.clone())
+            .with_direct(direct);
         if let Some(r) = ceiling_reason {
             ctx = ctx.with_ceiling_reason(r);
         }
-        let proposal = edit::Proposal::edit(&canon_rel, effective_changed_lines).with_generated(is_generated);
+        let yours = user_dirty.iter().any(|path| edit::paths::same_rel_path(path, &canon_rel));
+        let guarded = edit::paths::guarded(&canon_rel);
+        let to = match &change { EditChange::Rename(to) => Some(to.as_path()), _ => None };
+        let words = (direct && (yours || guarded.is_some() || to.and_then(edit::paths::guarded).is_some())).then(|| self.edit_words());
+        let named = |path: &std::path::Path| words.as_ref().is_some_and(|w| w.name(path) || edit::paths::guarded(path).is_some_and(|kind| w.name_kind(kind)));
+        let over_yours = words.as_ref().is_some_and(|w| w.name(&canon_rel) || (edit::words::has_conflict_marks(&old_text) && w.about_conflict()));
+        let proposal = edit::Proposal::edit(&canon_rel, effective_changed_lines).with_generated(is_generated).with_kind(kind).with_words(named(&canon_rel), over_yours);
+        let verdict = match edit::check(&ctx, &ledger, &proposal) {
+            edit::Verdict::Allow(_) if to.is_some_and(|to| edit::paths::guarded(to).is_some() && !named(to)) => edit::Verdict::Refuse(edit::Reason::Guarded),
+            verdict => verdict,
+        };
 
-        match edit::check(&ctx, &ledger, &proposal) {
+        match verdict {
             edit::Verdict::Refuse(reason) => {
-                let detail = (reason == edit::Reason::DirtyTree).then_some(canon_rel_str.as_str());
+                let said = match reason {
+                    edit::Reason::DirtyTree if direct => format!("{canon_rel_str}; pregunta al usuario si lo cambio encima, con el nombre del archivo en la pregunta: su versión queda guardada para /undo"),
+                    edit::Reason::DirtyTree => canon_rel_str.clone(),
+                    edit::Reason::Guarded => {
+                        let (path, kind) = guarded.filter(|_| !named(&canon_rel)).map(|kind| (canon_rel.as_path(), kind))
+                            .or_else(|| to.and_then(|to| Some((to, edit::paths::guarded(to)?)))).unwrap_or((canon_rel.as_path(), edit::paths::Guarded::Ci));
+                        format!("{} {}; pregúntale si lo cambio, con el nombre del archivo en la pregunta", path.to_string_lossy().replace('\\', "/"), kind.what())
+                    }
+                    _ => String::new(),
+                };
+                let detail = (!said.is_empty()).then_some(said.as_str());
                 refuse_audited(
                     "read_only",
                     &[canon_rel_str.clone()],
@@ -8534,23 +8676,44 @@ impl Aether {
                         reason.message()
                     )
                 };
-                self.refuse(tool, &format!("{msg}. Propón dispatch_mission con handoff para confirmar la delegación; si hay un checkpoint pendiente, resuélvelo primero."))
+                self.refuse(tool, &reason.kind().says(&format!("{msg}. Propón dispatch_mission con handoff para confirmar la delegación; si hay un checkpoint pendiente, resuélvelo primero.")))
             }
             edit::Verdict::Allow(edit::Tier::InPlace) | edit::Verdict::Allow(_) => {
                 let hash_before = if creating { String::new() } else { match edit::checkpoint::hash_file(&*self.runner, &project, &canon_path) {
                         Ok(h) => h,
-                        Err(err) => return self.refuse(tool, &err),
+                        Err(err) => return self.refuse(tool, &refusal::Because::State.says(&err)),
                     } };
+                // A change that /undo could not bring back is not started.
+                if let Some(store) = store.as_ref().filter(|_| direct) {
+                    use edit::checkpoint::Change;
+                    let first = Change { path: &canon_rel, before: (!creating).then(|| (bytes.as_slice(), hash_before.clone())), after: None, yours, mode: None };
+                    let changes: Vec<Change<'_>> = std::iter::once(first).chain(to.map(|to| Change { path: to, before: None, after: None, yours, mode: None })).collect();
+                    if let Err((kind, why)) = store.fits(&project, &conversation, turn_id, &changes) { return self.refuse(tool, &kind.says(&why)); }
+                }
                 let diff_hash = match edit::checkpoint::hash_bytes(
                     &*self.runner,
                     &project,
                     planned.diff.as_bytes(),
                 ) {
                     Ok(h) => h,
-                    Err(err) => return self.refuse(tool, &err),
+                    Err(err) => return self.refuse(tool, &refusal::Because::State.says(&err)),
                 };
+                let mut notes = Vec::new();
+                if direct {
+                    for path in std::iter::once(canon_rel.as_path()).chain(to) {
+                        if let Some(what) = edit::paths::guarded(path).map(edit::paths::Guarded::what).or_else(|| edit::paths::noted(path)) {
+                            notes.push(format!("{} {what}.", path.to_string_lossy().replace('\\', "/")));
+                        }
+                    }
+                    if is_generated { notes.push("Dice que se genera solo: lo que lo genera puede volver a cambiarlo.".into()); }
+                    if yours {
+                        notes.push(if matches!(change, EditChange::Delete) { "Tenía cambios tuyos sin confirmar; /undo vuelve a tu versión." }
+                            else { "Tus cambios sin confirmar siguen ahí; /undo vuelve a tu versión." }.into());
+                    }
+                }
+                let yours = yours || own(&canon_rel).is_some_and(|file| file.yours);
                 let mut edit = EditOp {
-                    project, rel_path: canon_rel, canon_path, edits, new_content, check: None,
+                    project, rel_path: canon_rel, canon_path, change, yours, notes, check: None,
                     hash_before, diff: planned.diff, diff_hash, changed_lines: planned.changed_lines, conversation, turn_id,
                 };
                 let Some(value) = call.args.get("check") else {
@@ -9032,7 +9195,7 @@ impl ToolOutcome {
     /// Interpret the dispatcher’s own envelopes, never nested tool data or raw output.
     fn dispatch_succeeded(&self) -> bool {
         let Self::Result(text) = self else { return true; }; // A proposal was successfully dispatched, not executed.
-        if text.starts_with("refused:") { return false; }
+        if text.starts_with("refused:") || text.starts_with("failed: ") { return false; }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return true; };
         value.get("error").is_none_or(serde_json::Value::is_null)
             && !matches!(value.get("state").and_then(serde_json::Value::as_str), Some("refused" | "unavailable" | "offline" | "error" | "failed"))
@@ -9179,6 +9342,7 @@ mod wave2_reliability_tests {
             assert!(!ToolOutcome::Result(json).dispatch_succeeded(), "{bad} must be failure");
         }
         assert!(!ToolOutcome::Result("refused: nope".into()).dispatch_succeeded());
+        assert!(!ToolOutcome::Result("failed: nope".into()).dispatch_succeeded());
     }
 
     #[test]

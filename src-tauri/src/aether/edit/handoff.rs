@@ -5,6 +5,7 @@
 //! The model writes the brief, of which only the objective is required. AETHER adds, in its own fixed words, the frame,
 //! where the mission works, the other agents it found in its own records, the protections and the closing.
 use crate::aether::dispatch::worktree::FolderReason;
+use super::paths::{classify_write_path, PathGuard};
 use crate::assistant::{clean, policy};
 use crate::persistence::{autonomy_tools::metadata_path, Memory};
 use std::collections::BTreeSet;
@@ -471,7 +472,8 @@ impl Handoff {
         let files = paths.into_iter().map(|path| format!("- {path}\n")).collect::<String>();
         if !files.is_empty() { section(&mut evidence, "files_read", &files, 960); }
         if let Some((path, diff)) = partial_diff {
-            metadata_path(project, path)?;
+            // One of them may have been deleted, so the path alone is judged.
+            if classify_write_path(project, path) != PathGuard::Ok { return Err("ruta de checkpoint inválida".into()); }
             if !diff.trim().is_empty() { section(&mut evidence, "partial_diff", diff, MAX_DIFF); }
         }
         if evidence.len() > MAX_EVIDENCE { return Err("handoff demasiado grande".into()); }

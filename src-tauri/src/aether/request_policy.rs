@@ -106,6 +106,15 @@ impl Aether {
         })
     }
 
+    /// What the user typed for the turn that runs. Empty when nobody asked for it, and for a command.
+    pub(super) fn order_text(&self) -> String {
+        if !self.requested_action() {
+            return String::new();
+        }
+        let scope = self.request_scope.0.lock().unwrap();
+        scope.as_ref().and_then(|input| input.text.as_deref()).map(super::questionnaire::chosen).unwrap_or_default()
+    }
+
     /// Provider callbacks have no user text of their own. Check the same host
     /// order as the tool path, not the provider's command or description.
     pub(super) fn check_native_build(&self, command: &str) -> Result<(), String> {
@@ -140,6 +149,7 @@ impl Aether {
             self.discard_prepared(&pending);
             return self.refuse("request", "Esta acción necesita una petición directa en el chat activo.");
         }
+        let edit = matches!(pending, Pending::Op { op: Op::Edit(_), .. });
         let mut ran = false;
         let mut receipt = None;
         let _audit = AuditScope(REQUESTED.replace(true));
@@ -149,7 +159,8 @@ impl Aether {
             Some(observation) => format!("{result}\n{observation}"),
             None => result,
         };
-        ToolOutcome::Result(if ran { text } else { format!("refused: {text}") })
+        // An edit was already allowed when it gets here: what stops it then is a failure.
+        ToolOutcome::Result(if ran { text } else { format!("{}: {text}", if edit { "failed" } else { "refused" }) })
     }
 }
 
