@@ -26,6 +26,8 @@ enum Fate {
     /// It ended its turn with a question.
     Wonders(&'static str),
     Deaf,
+    /// Whoever launched it went before telling it its task.
+    Orphan,
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +157,8 @@ impl World for Fake {
                 Fate::Closed => Look::Gone { fault: true },
                 Fate::Reboots => Look::Gone { fault: false },
                 Fate::Spent => Look::NoQuota("usage limit reached".into()),
-                Fate::Deaf => Look::Untold,
+                Fate::Deaf => Look::Untold { fault: true },
+                Fate::Orphan => Look::Untold { fault: false },
                 Fate::Asks(what) => Look::Asks { what: (*what).into(), here: false },
                 Fate::Wonders(what) => Look::Asks { what: (*what).into(), here: true },
                 _ if now < agent.since + 60_000 => Look::Busy("editando".into()),
@@ -528,6 +531,15 @@ fn a_task_that_never_got_to_the_agent_is_told_again_and_then_given_to_another() 
     let real = real(three(), |real| { real.fates.insert("task", [vec![Fate::Deaf, Fate::Deaf]].into()); });
     drive(&real, None);
     assert_eq!((end(&real).status, real.borrow().count("tell"), real.borrow().count("launch")), (Status::Done, 1, 4));
+}
+
+#[test]
+fn an_agent_whose_launcher_went_gets_its_task_and_no_try_is_spent() {
+    let real = real(three(), |real| { real.fates.insert("task", [vec![Fate::Orphan, Fate::Orphan, Fate::Orphan, Fate::Orphan, Fate::Ends]].into()); });
+    drive(&real, None);
+    let order = end(&real);
+    assert_eq!((order.status, real.borrow().count("tell"), real.borrow().count("launch")), (Status::Done, 4, 3));
+    assert!(order.steps.iter().all(|step| step.troubles.is_empty()), "{:#?}", order.steps);
 }
 
 #[test]

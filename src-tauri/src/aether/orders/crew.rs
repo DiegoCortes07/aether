@@ -18,7 +18,7 @@ use crate::collector::now_ms;
 use crate::model::{asks_user, AgentEvent, Kind};
 use crate::persistence::AuditEntry;
 use crate::terminal::protocol::{LaunchOptions, SessionInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ const ASLEEP_MS: u64 = 60_000;
 /// What its terminal asks is told once it stays there: a prompt can be drawn for a moment.
 const ASKING_MS: u64 = 4_000;
 /// An agent that did nothing this long after its terminal opened never got its task.
-const UNTOLD_MS: u64 = 120_000;
+const UNTOLD_MS: u64 = if cfg!(test) { 5_000 } else { 120_000 };
 /// A terminal can be dated a little before its launch was saved.
 const CLOCK_MS: u64 = 5_000;
 /// The longest message typed as it is. A longer one is read from a file, as every task is.
@@ -44,6 +44,8 @@ pub(super) struct Crew {
     repo: PathBuf,
     /// What is being watched of each agent, by its mission.
     watched: HashMap<String, Watched>,
+    /// The ones this process typed something to, by their mission.
+    told: HashSet<String>,
     /// The comparisons that were asked for and did not come back, by mission and commit.
     judging: HashMap<(String, String), Receiver<Judged>>,
 }
@@ -119,7 +121,7 @@ fn permission(events: &[AgentEvent], run: &Run) -> String {
 }
 
 impl Crew {
-    pub(super) fn new(engine: Arc<Aether>, repo: &Path) -> Self { Self { engine, repo: repo.to_owned(), watched: HashMap::new(), judging: HashMap::new() } }
+    pub(super) fn new(engine: Arc<Aether>, repo: &Path) -> Self { Self { engine, repo: repo.to_owned(), watched: HashMap::new(), told: HashSet::new(), judging: HashMap::new() } }
 
     fn host(&self) -> Result<Arc<dyn Terminals>, Snag> { self.engine.assistant.terminals().ok_or_else(blind) }
 
@@ -361,15 +363,15 @@ impl Crew {
         match track.map(|track| track.phase()) {
             Some(deliver::Phase::Sent) => return None,
             Some(deliver::Phase::Waiting) => return opening(),
-            Some(deliver::Phase::Retryable) => return Some(Look::Untold),
+            Some(deliver::Phase::Retryable) => return Some(Look::Untold { fault: true }),
             Some(deliver::Phase::PossiblyWritten) | None => {}
         }
         // It was launched, or told something, by a process that is not there any more.
         let worked = run.session.as_deref().is_some_and(|session| {
             own(events, session, run.since_ms).any(|event| matches!(event.kind, Kind::Prompt | Kind::ModelCall | Kind::Message | Kind::Reasoning | Kind::ToolStart | Kind::TurnEnd))
         });
-        if worked || self.audited(run, &[DELIVERY_AUDIT, ACTION_WRITE]) { return None; }
-        if now.saturating_sub(run.since_ms) < UNTOLD_MS { opening() } else { Some(Look::Untold) }
+        if worked || self.told.contains(&run.mission) || self.audited(run, &[DELIVERY_AUDIT, ACTION_WRITE]) { return None; }
+        if now.saturating_sub(run.since_ms) < UNTOLD_MS { opening() } else { Some(Look::Untold { fault: false }) }
     }
 
     /// Whether AETHER wrote down that it did one of these things, and did it, in the terminal of an agent since it was last
@@ -447,6 +449,7 @@ impl Crew {
             .ok_or_else(|| fell("su terminal no acepta mensajes".to_owned()))?;
         run.terminal = Some(terminal.id.clone());
         self.engine.assistant.execute_approved_global_write(&target, &owner, &text, true).map_err(|e| fell(e.message))?;
+        self.told.insert(run.mission.clone());
         if let Some(track) = self.engine.mission_deliveries.lock().unwrap().get(&run.mission) { track.set(deliver::Phase::Sent); }
         Ok(())
     }

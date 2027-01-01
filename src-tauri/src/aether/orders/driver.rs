@@ -62,8 +62,9 @@ pub enum Look {
     Stuck(String),
     /// Its program has nothing left to spend.
     NoQuota(String),
-    /// Its terminal is there and its task never got to it.
-    Untold,
+    /// Its terminal is there and its task never got to it. `fault`: it was told and did not take it. Without it, whoever
+    /// launched it went before telling it anything.
+    Untold { fault: bool },
     /// Nothing says that it ever started.
     Never,
     /// It cannot be seen now.
@@ -326,9 +327,11 @@ fn crew(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Crew, Hal
             (order.steps[at].todo, order.steps[at].advice) = (None, None);
             Ok(Crew::Ready(run, sha))
         }
-        Look::Untold => {
+        Look::Untold { fault } => {
             let task = says::task(order, at, &run, None);
-            recover(order, at, world, run, Problem::Launch, "no le llegó la tarea", &task)
+            if fault { return recover(order, at, world, run, Problem::Launch, "no le llegó la tarea", &task); }
+            order.steps[at].note = "le paso su tarea".to_owned();
+            tell_or_replace(order, at, world, run, &task, None).map(Crew::Busy)
         }
         // The PC or the host of the terminals went, and this one with it: nobody's fault, and no try spent.
         Look::Gone { fault: false } if world.now().saturating_sub(run.since_ms) >= JUST_NOW_MS => {
