@@ -808,6 +808,9 @@ impl Aether {
             if state.evidence.is_empty() && state.ask_prompt.is_none() && state.last_error.is_none() {
                 return raw_reply.to_owned();
             }
+            // The generated citation footer can be longer than the question detector's window.
+            // Decide on the answer itself, before adding the sources.
+            if crate::aether::waits::leaves_a_question(raw_reply) { state.wanted = None; }
             state.finalized = true;
             (
                 std::mem::take(&mut state.evidence),
