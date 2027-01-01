@@ -65,6 +65,9 @@ pub(crate) mod pipelines;
 #[cfg(test)]
 mod pipelines_tests;
 mod schedules;
+pub(crate) mod orders;
+#[cfg(test)]
+mod orders_tests;
 pub(crate) mod workbenches;
 mod cloud;
 #[cfg(test)]
@@ -1029,6 +1032,8 @@ impl Memory {
         conn.execute_batch(pipelines::TABLE)
             .map_err(|e| e.to_string())?;
         conn.execute_batch(schedules::TABLE)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(orders::TABLE)
             .map_err(|e| e.to_string())?;
         conn.execute_batch(workbenches::TABLE)
             .map_err(|e| e.to_string())?;
