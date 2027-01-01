@@ -436,9 +436,14 @@ mod tests {
     #[test]
     fn retired_parallel_notices_do_not_displace_other_deferred_conflicts() {
         let (_, memory) = rig(|_| {});
-        for (key, event_ts) in [("conflict:collision:1:abc", 100), ("conflict:missions:1:aa1111+bb2222", 200)] {
+        for (key, family, event_ts) in [
+            ("conflict:collision:1:abc", "tui", 100),
+            ("conflict:missions:1:aa1111+bb2222", "tui", 200),
+            ("ordinary", "other", 300),
+            ("ordinary-followup", "tui", 50),
+        ] {
             memory.followup_record_claim(&FollowupClaim {
-                claim_key: key.into(), family: "tui".into(), purpose_root: None, watch_turn: None,
+                claim_key: key.into(), family: family.into(), purpose_root: None, watch_turn: None,
                 tier: Tier::Blocking.as_str().into(), state: "deferred".into(),
                 event_ts, claimed_ms: event_ts, chat: Some("tui".into()), summary: key.into(),
             }).unwrap();
@@ -446,6 +451,8 @@ mod tests {
         let inbox = memory.followup_deferred_inbox("tui", 1);
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].claim_key, "conflict:collision:1:abc");
+        assert_eq!(memory.followup_deferred_inbox("tui", 10).len(), 2);
+        assert_eq!(memory.followup_deferred_inbox("other", 10)[0].claim_key, "ordinary");
     }
 
     #[test]

@@ -65,6 +65,69 @@ fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
 }
 
 #[test]
+fn a_failed_check_can_be_repaired_and_verified_in_the_same_order() {
+    let repo = temp_repo();
+    let read = operation(&repo.repo, "git config --file isolated.ini --get demo.value");
+    let fix = operation(&repo.repo, "git config --file isolated.ini demo.value correct");
+    let r = interactive(&[&read, &fix, &read, r#"{"say":"Corregido y comprobado."}"#]);
+    save_root(&r, &repo.root);
+    r.aether.say("Lee demo.value de isolated.ini, si falta configúralo como correct y compruébalo").unwrap();
+    assert!(r.aether.question_expires().is_none());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    assert!(std::fs::read_to_string(repo.repo.join("isolated.ini")).unwrap().contains("correct"));
+    let log = r.memory.audit_list(20);
+    let ops = log.iter().filter(|e| e.action_kind == "aether_operation").collect::<Vec<_>>();
+    assert_eq!(ops.len(), 3);
+    assert!(ops.iter().all(|e| !e.approved_by_user));
+    assert_eq!(ops.iter().filter(|e| e.execution_status == "failed").count(), 1);
+}
+
+#[test]
+fn a_typed_order_cannot_upgrade_disabled_edits() {
+    let repo = temp_repo();
+    let change = operation(&repo.repo, "git config --file isolated.ini demo.value forbidden");
+    let r = interactive(&[&change, r#"{"say":"Ediciones desactivadas."}"#]);
+    save_root(&r, &repo.root);
+    r.aether.set_edits_enabled(false).unwrap();
+    let before = r.memory.settings();
+    r.aether.say("Guarda demo.value en isolated.ini").unwrap();
+    assert!(!repo.repo.join("isolated.ini").exists());
+    assert_eq!(r.memory.settings(), before);
+    assert!(!r.aether.edits_enabled());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+}
+
+#[test]
+fn declining_a_group_stop_cancels_all_targets() {
+    let r = interactive(&[r#"{"calls":[{"tool":"stop_agent","args":{"target":"all"}}]}"#]);
+    r.aether.say("Cierra todas las terminales de agentes").unwrap();
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    r.aether.say("no").unwrap();
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn a_project_job_cannot_resume_commands_after_emergency_stop() {
+    for stopped in [false, true] {
+        let repo = temp_repo();
+        let fix = operation(&repo.repo, "git config --file isolated.ini demo.value done");
+        let r = interactive(&[&fix, r#"{"say":"Hecho."}"#]);
+        save_root(&r, &repo.root);
+        let _console = r.aether.console_events();
+        let key = r.aether.conversation_key();
+        r.aether.waits.heard(key.as_ref(), Some("Guarda el resultado en isolated.ini cuando acabe"), None);
+        let job = r.aether.origin().project_job();
+        if stopped { r.aether.waits.stop(); }
+        Aether::follow(&Arc::downgrade(&r.aether), &job, "Trabajo terminado", "done");
+        if r.aether.wake_due() { r.aether.wake().unwrap(); }
+        assert_eq!(repo.repo.join("isolated.ini").exists(), !stopped);
+        assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+    }
+}
+
+#[test]
 fn interactive_agent_stop_still_requires_a_decision_even_with_auto_kill() {
     let call = r#"{"calls":[{"tool":"stop_agent","args":{"target":"t-gs1"}}]}"#;
     let r = interactive(&[call]);
