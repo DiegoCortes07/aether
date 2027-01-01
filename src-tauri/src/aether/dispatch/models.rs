@@ -109,8 +109,8 @@ pub(super) struct Judged {
     pub score: Score,
 }
 
-/// The models `program` lists now that the boards know, best first for `role`; equal ones keep the order of the catalogue,
-/// the newest first. One whose effort is part of its id is listed once, at the level that suits the work.
+/// The models `program` lists now that the boards know, best first for `role`. One whose effort is part of its id is
+/// listed once, at the level that suits the work.
 pub(super) fn judged(program: &str, role: Role) -> Vec<Judged> {
     let Some(engine) = crate::assistant::actions::launch::engine_for(program) else { return Vec::new() };
     let boards = benchmarks::current();
@@ -128,9 +128,8 @@ pub(super) fn judged(program: &str, role: Role) -> Vec<Judged> {
     }
     // Antigravity also lists Claude's models: they have an agent of their own, and what it is asked for is Gemini.
     if program == "agy" && out.iter().any(|(name, ..)| name.maker() == "gemini") { out.retain(|(name, ..)| name.maker() == "gemini"); }
-    let mut out: Vec<Judged> = out.into_iter().map(|(.., judged)| judged).collect();
-    out.sort_by(|a, b| b.score.points.total_cmp(&a.score.points));
-    out
+    let ranked = super::ranking::best_first(out, |(.., j)| j.score.points, |(name, ..)| Some(name.clone()));
+    ranked.into_iter().map(|(.., judged)| judged).collect()
 }
 
 /// The results behind a score, in a few words: «1.º en Arena WebDev y 3.º en Arena Agent».

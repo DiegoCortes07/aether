@@ -67,13 +67,31 @@ fn a_short_quota_moves_an_agent_down_and_an_empty_one_takes_it_out() {
 }
 
 #[test]
-fn one_model_is_one_answer_whoever_runs_it() {
+fn a_preferred_agent_cannot_hide_a_newer_opus_behind_its_saved_profile() {
     let mut all = every();
     all.profiles = vec![profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-5")];
+    let task = "implementa el parser en Rust con TDD";
+    let r = recommend(task, &all).unwrap();
+    assert_eq!(r.program, "claude");
+    assert_eq!(r.top.iter().map(|p| p.program.as_str()).collect::<Vec<_>>(), ["claude", "codex", "agy"]);
+    assert_eq!(r.top[0].model.as_deref(), Some("claude-opus-5-6"));
+    assert!(r.top[0].estimated && r.top[0].why.contains("se estima por Claude Opus 5.5"));
+
+    // The picker still offers the older profile, and naming its agent respects the saved model.
+    let agents = router::ranked(task, &all);
+    assert_eq!((agents[0].program.as_str(), agents[1].program.as_str()), ("claude", "gentle-shell"));
+    let named = router::choose("gentle-shell", task, &all).unwrap();
+    assert_eq!(named.top[0].model.as_deref(), Some("claude-bridge/claude-opus-5-5"));
+}
+
+#[test]
+fn one_model_is_one_answer_whoever_runs_it() {
+    let mut all = every();
+    all.profiles = vec![profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-6")];
     let top = recommend("implementa el parser en Rust con TDD", &all).unwrap().top;
     assert_eq!(top.iter().map(|p| p.program.as_str()).collect::<Vec<_>>(), ["gentle-shell", "codex", "agy"], "Opus through Gentle Shell, the first agent for backend work");
     assert_eq!((top[0].name.as_str(), top[0].profile.as_deref(), top[0].effort.as_deref()),
-        ("perfil opus-sonnet-deepseek (Claude Opus 5.5)", Some("opus-sonnet-deepseek"), Some("medium")));
+        ("perfil opus-sonnet-deepseek (Claude Opus 5.6)", Some("opus-sonnet-deepseek"), Some("medium")));
 }
 
 #[test]

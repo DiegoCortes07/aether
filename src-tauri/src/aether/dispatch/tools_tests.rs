@@ -1623,9 +1623,18 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
         [(1, "claude", "claude-opus-5-6"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
     assert_eq!((&top[0]["model"], &top[0]["effort"]), (&ui["model"], &ui["effort"]));
     assert_eq!((top[1]["why"].as_str(), ui["sources"].as_str()), (Some("2.º en Arena WebDev y 2.º en Arena Agent"), Some("Arena, 2026-12-15")));
-    // A review starts with Gentle Shell when a saved profile suits it: its orchestrator says which model it would use.
-    r.aether.set_profile_source(Arc::new(|| vec![saved_profile("gemini-anthropic-mix", "claude-bridge/claude-opus-5-6", "medium")]));
-    let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
+    let review_with = |model: &'static str| -> serde_json::Value {
+        r.aether.set_profile_source(Arc::new(move || vec![saved_profile("gemini-anthropic-mix", model, "medium")]));
+        let call = Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) };
+        serde_json::from_str(&result(r.aether.run_tool(&call, 4_000))).unwrap()
+    };
+    // Even when both scores reach 100, a saved profile on the previous version must not displace the successor.
+    let review = review_with("claude-bridge/claude-opus-5-5");
+    assert_eq!((review["program"].as_str(), review["model"].as_str()), (Some("claude"), Some("claude-opus-5-6")), "{review}");
+    assert_eq!(review["top"][0]["model"], review["model"]);
+    assert_eq!(review["top"][0]["estimated"], true);
+    // With the same version, Gentle Shell is still preferred for review.
+    let review = review_with("claude-bridge/claude-opus-5-6");
     assert_eq!((review["program"].as_str(), review["kind"].as_str()), (Some("gentle-shell"), Some("review")), "{review}");
     assert!(result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({}) }, 4_000)).starts_with("refused:"));
 }
@@ -2187,7 +2196,7 @@ fn a_recommendation_names_its_task_and_every_model_and_effort_the_user_may_choos
     assert!(task.chars().count() <= 60 && task.ends_with('…') && task.starts_with("implementa el parser"), "{task}");
     assert!(summary.chars().count() <= 200 && summary.chars().count() > task.chars().count() && summary.ends_with('…'), "{summary}");
     // The suggested effort is the model's own, and every model comes with the efforts it accepts.
-    assert_eq!(ui["effort"].as_str(), crate::assistant::models::default_effort("claude", "claude-opus-5-5"), "{ui}");
+    assert_eq!(ui["effort"].as_str(), crate::assistant::models::default_effort("claude", ui["model"].as_str().unwrap()), "{ui}");
     for answer in [&ui, &api, &rec("implementa el parser con TDD", "gentle-shell")] {
         let program = answer["program"].as_str().unwrap();
         let models = answer["validModels"].as_array().unwrap();
