@@ -589,6 +589,11 @@ impl SystemRunner {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
+        // Git's -G regex must see bytes, including credentials after invalid
+        // UTF-8 in a binary. Scope the locale to this child, not the chat.
+        if matches!(policy, ChildPolicy::ReadOnlyGit) && args.iter().any(|arg| arg.starts_with("-G")) {
+            cmd.env("LC_ALL", "C");
+        }
         if matches!(policy, ChildPolicy::ReadOnlyGit | ChildPolicy::Snapshot(_)) {
             cmd.env_remove("GIT_CONFIG_PARAMETERS").env_remove("GIT_CONFIG").env("GIT_ALLOW_PROTOCOL", "")
                 .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_PAGER", "cat").env("PAGER", "cat")
