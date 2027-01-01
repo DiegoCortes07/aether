@@ -95,10 +95,10 @@ impl Request {
 }
 
 #[cfg(windows)]
-use crate::aether::child_process::trusted_parent;
+pub(in crate::aether) use crate::aether::child_process::trusted_parent;
 
 #[cfg(target_os = "linux")]
-fn trusted_parent(owner: u32) -> bool {
+pub(in crate::aether) fn trusted_parent(owner: u32) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let parent = std::fs::read_to_string("/proc/self/status").ok().and_then(|s|
         s.lines().find_map(|l| l.strip_prefix("PPid:")?.trim().parse::<u32>().ok()));
@@ -110,7 +110,7 @@ fn trusted_parent(owner: u32) -> bool {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn trusted_parent(_: u32) -> bool { false }
+pub(in crate::aether) fn trusted_parent(_: u32) -> bool { false }
 
 fn send(reply: Reply) -> io::Result<()> {
     let mut out = io::stdout().lock();
