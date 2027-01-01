@@ -529,7 +529,7 @@ impl Aether {
             if let Some(related) = d.related_note() { also.push(format!("el encargo habla de otros agentes: {}", clean(&related.replace('\n', " · "), FACT_CHARS))); }
             if let Some(edit) = &d.checkpoint {
                 asks = true;
-                also.push(format!("antes te pregunto en el chat si conservo mi cambio en {}", clean(&edit.path.to_string_lossy(), 200)));
+                also.push(format!("antes te pregunto en el chat si conservo mi cambio en {}", clean(&edit.named(), 200)));
             }
         }
         Facts { place, also, queued: Vec::new(), danger: danger.to_vec(), asks }

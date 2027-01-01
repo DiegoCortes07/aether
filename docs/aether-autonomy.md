@@ -22,7 +22,7 @@ Usa `/autonomy set <nombre> <on|off>`. Para limitar el ajuste a una carpeta, añ
 | `auto_spawn` | Automatización de lanzamientos que admiten esta política. |
 | `auto_kill` | Automatización de la detención de sesiones aptas. No permite matar cualquier proceso del sistema. |
 | `auto_create` | Creación automática cuando la operación y el destino lo permiten. |
-| `edits` | Permite proponer creaciones de archivos, ediciones pequeñas y comandos locales desde el chat. |
+| `edits` | Permite crear, editar, borrar y renombrar archivos, y ejecutar comandos locales, desde el chat. |
 | `auto_verify` | Se puede guardar, pero ningún flujo ejecuta verificaciones por tenerlo activo. |
 
 Los cambios se guardan y auditan localmente. Revisa el estado efectivo tras un cambio: la política tomada para un turno no equivale a modificar retroactivamente las acciones de ese turno.
@@ -35,14 +35,25 @@ El chat local de terminal permite proponer ediciones y operaciones desde el prim
 
 Si las ediciones están desactivadas, pedir un cambio no activa permisos persistentes. Usa `/edits on` si quieres habilitarlas.
 
-Usa `edit_file` para un archivo ya seguido por Git y [`write_file`](aether-write-file.md) para crear uno sin sobrescribir. El límite compartido es **un archivo y hasta 20 líneas cambiadas**, sumando añadidas y retiradas. También cuentan los cambios pendientes del asistente en la conversación. No se admite:
+En el chat local, Aether cambia los archivos que pides sin otra confirmación. Usa `edit_file` para editar, borrar o renombrar un archivo y [`write_file`](aether-write-file.md) para crear uno, con sus carpetas.
 
-- Un archivo con cambios tuyos sin confirmar ni un proyecto con un agente en ejecución.
-- Dependencias, archivos de bloqueo, CI, infraestructura, scripts de compilación, instrucciones para agentes, secretos o rutas bajo `.git`.
-- Archivos bajo `.aether/`: ahí declaras lo que el asistente ejecuta como verificación, así que solo los cambias tú o una misión.
-- Dividir un encargo mayor en varios turnos para sortear el límite.
+**El límite es lo que `/undo` puede devolver**: 40 archivos y 20 MiB por petición, sumando todos los proyectos que toque. No hay límite de líneas: el diff impreso puede salir cortado, el cambio nunca. Un solo `/undo` devuelve la petición entera o no toca nada; si alguien cambió uno de esos archivos después, dice cuál.
 
-Consulta `/tools disponibles` para ver qué se ofreció al modelo en el último turno. Con ediciones activas, `/tools` muestra qué herramientas usó. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
+Algunos archivos piden algo más:
+
+| Archivo | Qué hace Aether |
+|---|---|
+| Dependencias, archivos de bloqueo, YAML, Docker, scripts de compilación, migraciones | Los cambia y te dice cuáles son. |
+| CI, `.aether/`, permisos de las ventanas (`capabilities`), instrucciones para agentes, hooks, `.gitattributes`, `.gitmodules` | Solo si tu mensaje los nombra: por su nombre o por lo que son («la CI», «los hooks»). |
+| Un archivo con cambios tuyos sin confirmar | Solo si tu mensaje lo nombra, o si tiene marcas de conflicto y pides resolverlo. Tus cambios siguen ahí y `/undo` vuelve a tu versión. |
+| Un archivo tuyo que Git no sigue | Lo edita si lo nombras; no lo borra ni lo renombra. |
+| Secretos, `.git`, binarios, rutas fuera del proyecto | Nunca. |
+
+Un «no toques X» vale aunque la frase nombre el archivo, y lo que citas o pegas no cuenta como pedirlo. Si hay un agente trabajando en la carpeta, Aether espera o le manda el cambio a él.
+
+En un chat supervisado por otro programa el límite sigue siendo **un archivo y hasta 20 líneas cambiadas**, con confirmación, sin borrar, renombrar ni crear carpetas; lo demás se delega.
+
+Consulta `/tools disponibles` para ver qué se ofreció al modelo en el último turno. Con ediciones activas, `/tools` muestra qué herramientas usó. Al lanzar un agente, los cambios de Aether que aún no están en un commit se quedan donde están, salvo que elijas revertirlos cuando te lo pregunte. Para un trabajo más grande, pide una [misión aislada](aether-dispatch.md). El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
 
 ### De qué proyecto habla el estado
 

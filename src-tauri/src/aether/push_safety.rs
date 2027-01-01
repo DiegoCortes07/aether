@@ -661,6 +661,35 @@ fn finding(
     Ok(None)
 }
 
+/// The rule that stops what `after` adds to a file, when it looks like a real credential. What was already there is not new.
+pub(super) fn written_secret(path: &str, before: &str, after: &str) -> Option<&'static str> {
+    let source: Rc<str> = after.into();
+    let known: HashSet<&str> = before.lines().collect();
+    after.lines().enumerate().filter(|(_, line)| !known.contains(line)).find_map(|(i, line)| {
+        let whole = &mut || Ok::<Rc<str>, OutgoingFailure>(source.clone());
+        match finding(path, line, i + 1, whole) {
+            Ok(None) if names_a_credential(line) && !in_test_code(path, i + 1, whole).unwrap_or(false) => Some("assigned-secret"),
+            Ok(found) => found,
+            Err(_) => Some("unreadable"),
+        }
+    })
+}
+
+/// `db_password = "…"`: a long literal with letters and digits given to a name that says what it is.
+fn names_a_credential(line: &str) -> bool {
+    line.match_indices(['"', '\'']).any(|(at, quote)| {
+        let Some(end) = line[at + 1..].find(quote) else { return false };
+        let value = &line[at + 1..at + 1 + end];
+        let random = value.len() >= 16 && value.bytes().all(|b| b.is_ascii_graphic() && !b"/$<>{}()".contains(&b))
+            && value.bytes().any(|b| b.is_ascii_digit()) && value.bytes().any(|b| b.is_ascii_alphabetic());
+        let given = line[..at].trim_end();
+        let name = given.trim_end_matches([':', '=', ' ', '"', '\'']);
+        if !random || name.len() == given.len() || !given.ends_with([':', '=']) { return false; }
+        let name = name.rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')).next().unwrap_or_default().to_ascii_lowercase();
+        crate::assistant::field_key_is_sensitive(&name) && !["hash", "sha", "digest", "checksum"].iter().any(|word| name.contains(word))
+    })
+}
+
 /// Why a commit message that matched the pattern cannot leave, if it cannot. It is read as a document, and a match that
 /// nothing explains does not leave either.
 fn message_finding(message: &str) -> Option<&'static str> {

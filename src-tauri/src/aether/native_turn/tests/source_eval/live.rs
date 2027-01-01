@@ -618,7 +618,7 @@ mod operation_probe {
                 // Windows prefix); the workspace display path omits that prefix.
                 assert_eq!(edit.canon_path, std::fs::canonicalize(&folder).unwrap().join("result.txt"));
                 assert_eq!(edit.rel_path, std::path::Path::new("result.txt"));
-                let content = edit.new_content.as_deref().unwrap();
+                let content = edit.content().unwrap();
                 assert!(content == proof || content == format!("{proof}\n") || content == format!("{proof}\r\n"));
                 let check = edit.check.as_deref().expect("unpaired edit; nothing approved");
                 assert!(check.project == folder && check.declared.is_none() && check.local.is_none() && check.command == test);

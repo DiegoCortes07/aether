@@ -299,7 +299,7 @@ fn s4_pending_diff_reads_real_checkpoint_and_refuses_external_change() {
     assert!(rig.aether.autonomy_status_line(Some("radar-1"), &[]).unwrap().contains("src_a.rs (2)"));
     assert_eq!(rig.aether.pending_console_diff("radar-1", &[]).unwrap().as_deref(), Some(diff.as_str()));
     let store = rig.aether.checkpoint_store().unwrap();
-    assert!(store.delegation_checkpoint(&SystemRunner, "tui", &rig.repo.canonicalize().unwrap()).is_err());
+    assert!(store.delegation_checkpoint(&SystemRunner, "tui", &rig.repo.canonicalize().unwrap(), false).is_err());
     let path = rig.repo.join("src_a.rs");
     std::fs::write(&path, "externally modified\n").unwrap();
     assert!(rig.aether.pending_console_diff("radar-1", &[]).unwrap_err().contains("changed_since_proposal"));
@@ -543,8 +543,8 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
             let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
-                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), created: false }
-            ]};
+                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), ..Default::default() }
+            ], ..Default::default() };
             std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         }
         if toggle == "picker" { rig.aether.enable_launch_selection(); }
@@ -1339,8 +1339,8 @@ fn a_listed_launch_that_would_take_back_an_edit_waits_for_its_own_answer() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
     let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
-        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), created: false }
-    ]};
+        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), ..Default::default() }
+    ], ..Default::default() };
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     rig.aether.enable_launch_selection();
     let proposed = rig.aether.say("lanza las dos mejoras").unwrap().reply;
@@ -1511,10 +1511,10 @@ fn turning_edits_off_cancels_pending_edit_and_prevalidation_refusal_hides_secret
 fn run_edit_checks_checkpoint_limit_before_writing_and_undo_audits_before_restoring() {
     let rig = setup_rig(&[], true);
 
-    // Part A: Create a tracked file > 5 MiB with short leading lines so the diff fits in the card,
-    // ensuring run_edit hits the 5 MiB checkpoint limit BEFORE touching disk.
+    // Part A: Create a tracked file > 20 MiB with short leading lines so the diff fits in the card,
+    // ensuring run_edit hits the 20 MiB checkpoint limit BEFORE touching disk.
     let big_path = rig.repo.join("big.txt");
-    let big_content = format!("head\nctx1\nctx2\nctx3\nctx4\n{}\ntail\n", "a".repeat(5 * 1024 * 1024 + 64));
+    let big_content = format!("head\nctx1\nctx2\nctx3\nctx4\n{}\ntail\n", "a".repeat(20 * 1024 * 1024 + 64));
     std::fs::write(&big_path, &big_content).unwrap();
     run_git(&rig.repo, &["add", "big.txt"]);
     run_git(&rig.repo, &["commit", "-m", "big"]);
@@ -1524,7 +1524,7 @@ fn run_edit_checks_checkpoint_limit_before_writing_and_undo_audits_before_restor
     rig.aether.say("edita big").unwrap();
     let turn2 = rig.aether.say("sí").unwrap();
     assert!(
-        turn2.reply.contains("5 MiB") || turn2.reply.contains("límite"),
+        turn2.reply.contains("20 MiB") && turn2.reply.contains("límite"),
         "expected checkpoint limit error, got: {}",
         turn2.reply
     );
@@ -2250,4 +2250,49 @@ fn a_folder_mission_with_a_handoff_is_not_told_to_commit_on_a_branch() {
     assert!(md.contains(super::handoff::TASK_DONE_INSTRUCTION), "{md}");
     assert!(!folder.join(".git").exists());
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The supervised chat still changes one file at a time, and leaves the rest to another agent.
+#[test]
+fn the_supervised_chat_neither_deletes_nor_renames_nor_creates_folders() {
+    let rig = setup_rig(&[], true);
+    for (tool, args, why) in [
+        ("edit_file", serde_json::json!({"folder": rig.repo, "path": "src_a.rs", "delete": true}), "category"),
+        ("edit_file", serde_json::json!({"folder": rig.repo, "path": "src_a.rs", "rename_to": "src_c.rs"}), "category"),
+        ("write_file", serde_json::json!({"folder": rig.repo, "path": "nueva/a.txt", "content": "a\n"}), "path"),
+    ] {
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![serde_json::json!({"calls":[{"tool": tool, "args": args}]}).to_string(), r#"{"say":"ok"}"#.to_owned()]);
+        rig.aether.say("cambia src_a.rs").unwrap();
+        assert!(rig.confirms().is_empty() && rig.prompts().last().unwrap().contains(&format!("] {why} (")), "{why}");
+        assert!(rig.repo.join("src_a.rs").exists() && !rig.repo.join("src_c.rs").exists() && !rig.repo.join("nueva").exists());
+    }
+}
+
+/// Without the picker the interactive chat asks nothing: a launch leaves its pending change where it is.
+#[test]
+fn an_interactive_launch_never_takes_a_pending_edit_back_by_itself() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("local.rs"), "SYNTHETIC_BODY").unwrap();
+    let proposal = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{"repo":repo,"program":"claude","slug":"one","task":"Improve one",
+        "handoff":{"objective":"Improve one","context":"CONTEXT"}}}]}).to_string();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let mut rig = rig_with_runner(root.clone(), repo.clone(), root.join("checkpoints"), &[&proposal, r#"{"say":"Lancé el agente."}"#], true, runner.clone());
+    Arc::get_mut(&mut rig.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(root.join("agent-radar")));
+    let dir = root.join("checkpoints/tui/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
+    let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
+        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), ..Default::default() }
+    ], ..Default::default() };
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let reply = rig.aether.say("lanza un agente que mejore el proyecto").unwrap().reply;
+    assert!(runner.mission.lock().unwrap().is_some(), "{reply}");
+    assert!(rig.confirms().is_empty());
+    assert_eq!(std::fs::read_to_string(repo.join("local.rs")).unwrap(), "SYNTHETIC_BODY");
 }

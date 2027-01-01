@@ -396,19 +396,21 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("repo", text("Absolute repo path")),
         ]),
         // AETHER's own edits and checks; listed only in a turn that has them on.
-        "edit_file" => ("Propose a small edit (<=20 lines) to a tracked file.", &["folder", "path", "edits"], vec![
+        "edit_file" => ("Edit, delete or rename one project file.", &["folder", "path"], vec![
             ("folder", text(REPOSITORY)),
-            ("path", text("Relative tracked file path")),
+            ("path", text("Relative file path")),
             ("edits", list(object(&["old", "new"], &[
                 ("old", text("Unique existing text")),
                 ("new", text("Replacement text")),
-            ], "Replacement"), "Edits totaling <=20 changed lines")),
+            ], "Replacement"), "Replacements; any length")),
+            ("delete", flag("Delete it instead of editing")),
+            ("rename_to", text("New relative path, instead of editing")),
             ("check", text("Optional run_command check (e.g. verify.quick)")),
         ]),
-        "write_file" => ("Propose creating one new UTF-8 file (never overwrites).", &["folder", "path", "content"], vec![
+        "write_file" => ("Create one new UTF-8 file, with its folders; never overwrites.", &["folder", "path", "content"], vec![
             ("folder", text("Absolute allowed project folder")),
             ("path", text("Relative new file path")),
-            ("content", text("Full UTF-8 content (<=5 MiB)")),
+            ("content", text("Full UTF-8 content (<=20 MiB)")),
             ("check", text("Optional run_command check (e.g. verify.quick)")),
         ]),
         "project_process" => ("Run supervised server, build or local Git op.", &["folder", "command"], vec![

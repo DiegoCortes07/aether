@@ -35,13 +35,15 @@ fn reasons_have_exact_codes_and_messages() {
         (Reason::Secret, "secret"),
         (Reason::Binary, "binary"),
         (Reason::DirtyTree, "dirty_tree"),
+        (Reason::Guarded, "needs_naming"),
+        (Reason::GitFailed, "git_failed"),
         (Reason::NoMatch, "no_match"),
         (Reason::AmbiguousMatch, "ambiguous_match"),
         (Reason::NoChange, "no_change"),
         (Reason::ChangedSinceProposal, "changed_since_proposal"),
         (Reason::DiffTooLarge, "diff_too_large"),
     ];
-    assert_eq!(cases.len(), 19);
+    assert_eq!(cases.len(), 21);
     for (reason, expected) in cases {
         assert_eq!(reason.code(), expected);
         assert!(!reason.message().is_empty(), "empty message for {expected}");
@@ -763,4 +765,36 @@ mod aether_data_dirs {
             });
         }
     }
+}
+
+#[test]
+fn what_runs_by_itself_is_told_apart_from_what_only_has_to_be_named() {
+    use paths::{guarded, noted, Guarded};
+    for (path, kind) in [(".github/workflows/ci.yml", Guarded::Ci), (".gitlab-ci.yml", Guarded::Ci), (".aether/project.json", Guarded::Aether), ("src-tauri/capabilities/main.json", Guarded::Capabilities),
+        ("docs/CLAUDE.md", Guarded::AgentRules), (".cursor/rules/a.mdc", Guarded::AgentRules), (".husky/pre-commit", Guarded::Hooks), (".gitattributes", Guarded::GitFiles), ("lib/.gitmodules", Guarded::GitFiles)] {
+        assert_eq!(guarded(Path::new(path)), Some(kind), "{path}");
+    }
+    for path in ["Cargo.toml", "package-lock.json", "compose.yaml", "Dockerfile", "build.rs", "db/migrations/1.sql", "config/app.yml"] {
+        assert!(guarded(Path::new(path)).is_none() && noted(Path::new(path)).is_some(), "{path}");
+    }
+    for path in ["src/main.rs", "docs/agents.txt", "README.md", "src/capabilities.rs"] { assert!(guarded(Path::new(path)).is_none() && noted(Path::new(path)).is_none(), "{path}"); }
+}
+
+/// The interactive chat: no number of lines or files, and only the words open what stays closed.
+#[test]
+fn the_direct_gate_follows_the_words_and_not_the_size() {
+    let ctx = GateContext::new("/w/app", Tier::InPlace).with_direct(true).with_user_dirty([PathBuf::from("mine.rs")].into());
+    let mut ledger = ImpactLedger::default();
+    ledger.record("other.rs", 500);
+    for kind in [ProposalKind::Edit, ProposalKind::Create, ProposalKind::Delete, ProposalKind::Rename] {
+        assert_eq!(check(&ctx, &ledger, &Proposal::edit("Cargo.toml", 900).with_kind(kind)), Verdict::Allow(Tier::InPlace));
+    }
+    let ci = || Proposal::edit(".github/workflows/ci.yml", 1);
+    assert_eq!(check(&ctx, &ledger, &ci()), Verdict::Refuse(Reason::Guarded));
+    assert_eq!(check(&ctx, &ledger, &ci().with_words(true, false)), Verdict::Allow(Tier::InPlace));
+    assert_eq!(check(&ctx, &ledger, &Proposal::edit("mine.rs", 1).with_words(true, false)), Verdict::Refuse(Reason::DirtyTree));
+    assert_eq!(check(&ctx, &ledger, &Proposal::edit("mine.rs", 1).with_words(true, true)), Verdict::Allow(Tier::InPlace));
+    assert_eq!(check(&ctx.clone().with_live_agents(vec!["t".into()]), &ledger, &Proposal::edit("a.rs", 1)), Verdict::Refuse(Reason::LiveAgent));
+    // The supervised host never reads the words.
+    assert_eq!(check(&ctx.with_direct(false), &ImpactLedger::default(), &ci().with_words(true, true)), Verdict::Escalate(Tier::Delegate, Reason::Category));
 }

@@ -579,3 +579,15 @@ fn a_link_out_of_the_folder_is_refused_and_the_mode_is_kept() {
     file::save(&SystemRunner, &lab.0.join("app"), "a.txt", b"one\ntwo\n", b"x\n", &lab.roots()).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
 }
+
+#[test]
+fn what_the_chat_itself_changed_is_signed_by_it_while_git_still_reports_it() {
+    let own = [("/w/app".to_owned(), "x.rs".to_owned(), 7), ("/w/app".to_owned(), "hecho.rs".to_owned(), 9), ("/w/otra".to_owned(), "y.rs".to_owned(), 9)];
+    let mut s = build(&[edit("a", "/w/app", 1, "/w/app/x.rs")], vec![tree_at("/w/app", &[("x.rs", State::Modified), ("y.rs", State::Modified)])], NOW);
+    sign(&mut s, &own);
+    assert_eq!(ties(&s, "x.rs"), [observed("AETHER"), observed("a")]);
+    assert!(ties(&s, "y.rs").is_empty(), "the same name in another folder is another file");
+    assert!(!s.rows.iter().any(|row| row.rel == "hecho.rs"));
+    let author = s.authors.iter().find(|a| a.session == "AETHER").unwrap();
+    assert!(author.last_ts == 7 && !author.live);
+}

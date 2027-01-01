@@ -274,7 +274,8 @@ impl Aether {
                 if let Some(id) = undo_audit_id.as_deref() {
                     let _ = memory.audit_update_status(id, "failed");
                 }
-                return Err("no se pudo deshacer; no se borró nada".to_owned());
+                return Err(if restored_files.is_empty() { "no se pudo deshacer; no se borró nada" }
+                    else { "los archivos ya volvieron, pero no se pudo quitar el mensaje del chat; repite /undo" }.to_owned());
             }
         };
         self.clear_web();

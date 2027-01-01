@@ -6,7 +6,10 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// What a confirmation card can show whole. The supervised chat refuses a longer change: nobody can approve what they cannot read.
 pub(crate) const MAX_CARD_DIFF_CHARS: usize = 4_000;
+/// What is printed of a change. The change itself is never cut.
+pub(crate) const MAX_SHOWN_DIFF_CHARS: usize = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EditReplacement {
@@ -271,15 +274,34 @@ pub(crate) fn plan_edit(
         }
     }
 
-    if diff.chars().count() > MAX_CARD_DIFF_CHARS {
-        return Err(Reason::DiffTooLarge);
-    }
-
     Ok(PlannedEdit {
         new_bytes,
         changed_lines: total_changed,
         diff,
     })
+}
+
+/// A whole file that comes or goes, or one put back: its first and last equal lines are left out. `None`: there is none.
+pub(crate) fn whole_diff(rel: &Path, before: Option<&str>, after: Option<&str>) -> (String, usize) {
+    let name = rel.to_string_lossy().replace('\\', "/");
+    let side = |text: Option<&str>, side: char| text.map_or_else(|| "/dev/null".to_owned(), |_| format!("{side}/{name}"));
+    let mut diff = format!("--- {}\n+++ {}\n", side(before, 'a'), side(after, 'b'));
+    let (a, b): (Vec<_>, Vec<_>) = (before.unwrap_or_default().lines().collect(), after.unwrap_or_default().lines().collect());
+    let head = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    diff.push_str(&format!("@@ -{0},{1} +{0},{2} @@\n", head + 1, a.len(), b.len()));
+    for (prefix, lines) in [('-', a), ('+', b)] {
+        for line in lines { diff.push(prefix); diff.push_str(line); diff.push('\n'); }
+    }
+    (diff, a.len() + b.len())
+}
+
+/// `diff` as it is printed: whole lines up to the limit, and how many are left out.
+pub(crate) fn shown(diff: &str) -> std::borrow::Cow<'_, str> {
+    let Some((limit, _)) = diff.char_indices().nth(MAX_SHOWN_DIFF_CHARS) else { return diff.into() };
+    let end = diff[..limit].rfind('\n').map_or(limit, |at| at + 1);
+    format!("{}… +{} líneas más\n", &diff[..end], diff[end..].lines().count()).into()
 }
 
 #[cfg(windows)]
@@ -334,6 +356,38 @@ pub(crate) fn create_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
+/// The replacement is a new file: it takes the mode of the one it replaces, so an executable script stays one.
+#[cfg(unix)]
+fn keep_mode(old: &Path, new: &Path) -> Result<(), String> {
+    match std::fs::metadata(old) {
+        Ok(meta) => std::fs::set_permissions(new, meta.permissions()).map_err(|_| "No se pudieron conservar los permisos del archivo.".to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("No se pudieron leer los permisos del archivo.".into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_mode(_old: &Path, _new: &Path) -> Result<(), String> { Ok(()) }
+
+/// The permissions of a file, where they are bits: what a deleted script needs to come back as it was.
+pub(crate) fn mode_of(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; std::fs::metadata(path).ok().map(|meta| meta.permissions().mode() & 0o7777) }
+    #[cfg(not(unix))]
+    { let _ = path; None }
+}
+
+pub(crate) fn set_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| format!("no se pudieron poner los permisos del archivo: {e}"));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 /// [`write_atomic`] that asks `ready` right before the replacement, with the new file (its argument) already on disk:
 /// an error leaves `path` as it is and no temp file behind.
 pub(crate) fn write_atomic_when<E: From<String>>(
@@ -360,7 +414,8 @@ pub(crate) fn write_atomic_when<E: From<String>>(
             .map_err(|e| format!("no se pudo escribir archivo temporal: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("no se pudo sincronizar archivo temporal: {e}"))?;
-        Ok(())
+        drop(file);
+        keep_mode(path, &tmp_path)
     })();
 
     if let Err(e) = write_res {
