@@ -4968,8 +4968,8 @@ fn on_orders(p: &layout::Panels, state: &State, content: Option<&Content>, panel
     let on = |area: Rect| area.contains(at);
     panel.orders_area(chat_inside(p)).is_some_and(on)
         && state.modal.is_none()
-        // With no room beside the chat the inspector covers it.
-        && (state.inspector == inspector::View::General || corner_covered(p, state))
+        // With no room beside the chat the inspector covers it, but while a window of the detail is open it is not drawn.
+        && (state.inspector == inspector::View::General || corner_covered(p, state) || content.is_some_and(Content::window_open))
         && !(layout::is_rail(p) && content.is_some_and(Content::sheet_open) && on(p.detail))
         && !state.preview().and_then(|preview| layout::preview_area_with_width(p, preview.rows(), preview.popup_width())).is_some_and(on)
 }
