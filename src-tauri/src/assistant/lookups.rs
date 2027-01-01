@@ -147,11 +147,22 @@ pub(crate) fn secretish_component(name: &str, is_file: impl FnOnce() -> bool) ->
         .iter().any(|k| n.contains(k));
     if !sensitive && !n.contains("history") { return false; }
     let Some((stem, ext)) = n.rsplit_once('.') else { return true };
-    if stem.contains('.') || !matches!(ext, "rs" | "go" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
-        | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "vue" | "svelte") {
+    let source = stem.strip_suffix(".component").unwrap_or(stem);
+    if source.contains('.') || !matches!(ext, "rs" | "go" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
+        | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "vue" | "svelte" | "css" | "scss" | "md" | "mdx") {
         return true;
     }
     if !is_file() { return true; }
+    // A role can be a CamelCase suffix, not just an underscore-separated word.
+    // A stylesheet of design tokens is not a token dump.
+    if matches!(ext, "css" | "scss") && stem == "design-tokens" { return false; }
+    if matches!(ext, "md" | "mdx" | "css" | "scss") && sensitive { return true; }
+    if ["Reset", "Input", "Service", "Form", "Field", "Dialog", "Button", "Controller", "Manager", "Validator", "Provider", "Handler"]
+        .iter().any(|role| name.rsplit_once('.').is_some_and(|(original, _)| original.ends_with(role)))
+        || matches!(source, "resetpassword" | "changepassword" | "forgotpassword")
+    {
+        return false;
+    }
     if !sensitive || matches!(stem, "tokenizer" | "tokeniser" | "tokenize" | "tokenizer_tests") {
         return false;
     }

@@ -168,3 +168,5 @@ El chat de AETHER funciona en automático. Las operaciones que necesitan tu auto
 Una lectura de Git que falló no se repite en esa carpeta hasta que algo actúe en ella: una herramienta que no sea de lectura o un comando de la terminal del proveedor.
 
 Código: [selección del adaptador](../src-tauri/src/aether/native_turn.rs), [reglas/base](../src-tauri/src/aether.rs), [filtro por plan y turno](../src-tauri/src/aether/native_tools.rs), [herramientas MCP externas](../src-tauri/src/aether/mcp_tools.rs), [herramientas Computer Use](../src-tauri/src/aether/computer/policy.rs).
+
+Una pantalla como `ResetPassword.tsx`, un componente de historial, una hoja `design-tokens.css` o una guía `history-cli.md` se pueden consultar por su nombre de archivo ordinario. Esto no habilita directorios privados, volcados de credenciales, copias de seguridad, claves ni archivos de entorno.

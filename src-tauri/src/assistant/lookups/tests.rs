@@ -1223,3 +1223,20 @@ fn non_bom_ff_fe_at_offset_two_is_still_rejected() {
     let out = local::run(&lookup("read_file", &project, "offset2.bin"), &u.known(), Some(&u.memory), RESULT_CHARS);
     assert!(!out.ok && out.text.contains("refused: no es un archivo de texto"), "{}", out.text);
 }
+
+
+/// A name that only speaks of passwords, tokens or history is no secret: a screen, a style sheet and a document are read and
+/// listed like any other.
+#[test]
+fn an_ordinary_file_is_not_a_secret_because_of_a_word_in_its_name() {
+    let p = Project::new();
+    let e = env(&p, None, None);
+    let names = ["HISTORY.md", "history-cli.md", "ResetPassword.tsx", "PasswordInput.vue", "TokenService.java", "design-tokens.css", "order-history.component.ts"];
+    for name in names { std::fs::write(p.root.join(name), "module_marker ordinary\n").unwrap(); }
+    let (listing, _) = one(&e, lookup("list_dir", &p.name(), ""));
+    for name in names {
+        let (text, log) = one(&e, lookup("read_file", &p.name(), name));
+        assert!(log.ok && text.contains("module_marker ordinary"), "{name}: {}", log.note);
+        assert!(listing.lines().any(|line| line == name), "{name} is not in the listing: {listing}");
+    }
+}
