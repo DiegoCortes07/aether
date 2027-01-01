@@ -7637,7 +7637,9 @@ impl Aether {
         }
         // Operation::Plan::check above admits only a host diagnostic or the
         // active interactive request, rechecking the exact workspace in both cases.
-        if op.typed_only() && !approved && !matches!(op, Op::Operation(_)) {
+        // Stop::check does the same for a program of the PC: only one the active request asks to close.
+        let checked = matches!(op, Op::Operation(_)) || matches!(op, Op::StopProcess(plan) if plan.is_program());
+        if op.typed_only() && !approved && !checked {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
