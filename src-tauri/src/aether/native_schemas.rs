@@ -395,6 +395,34 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("id", text("Schedule id")),
             ("repo", text("Absolute repo path")),
         ]),
+        // Orders: agents and everything that comes after them (`orders/chat.rs`).
+        "start_order" => ("Start an order: agents that work by themselves until all of it is joined, checked and left where the user said.", &["repo", "title", "agents"], vec![
+            ("repo", text(REPOSITORY)),
+            ("title", text("Few words, in the user's language")),
+            ("agents", list(object(&["title", "task"], &[
+                ("title", text("Few words")),
+                ("task", text("All it has to know; it reads nothing of this chat")),
+                ("after", list(whole("Number of an earlier agent, from 1"), "Agents it waits for")),
+                ("program", text("Only if the user named it")),
+                ("model", text("Only if the user named it")),
+                ("effort", text("Only if the user named it")),
+                ("profile", text("Gentle Shell profile the user named")),
+            ], "One independent part"), "One per independent part")),
+            ("order", text("Id of an open order, to add these agents to it")),
+            ("into", text("Branch where it ends as you understood it, or apart")),
+            ("where", one_of(&["cloud", "here"], "Where it is checked, as you understood it")),
+            ("build", flag("They asked to build it")),
+            ("ask_before", flag("They want to be asked before it lands")),
+            ("then", text("What else they asked for once it ends")),
+        ]),
+        "order_tell" => ("Give an open order what the user typed in this message.", &["id"], vec![
+            ("id", text("Order id or title")),
+            ("as", one_of(&["words", "agent", "without"], "words: it answers or changes the order (default); agent: for one of its agents; without: leave a step out")),
+            ("step", text("Which agent or step")),
+        ]),
+        "orders_status" => ("Read the orders: steps, agents, problems, decisions and questions.", &[], vec![
+            ("id", text("Order id or title; all if omitted")),
+        ]),
         // AETHER's own edits and checks; listed only in a turn that has them on.
         "edit_file" => ("Edit, delete or rename one project file.", &["folder", "path"], vec![
             ("folder", text(REPOSITORY)),

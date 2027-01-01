@@ -42,17 +42,35 @@ fn every_group_brings_tools_and_an_unknown_one_says_which_there_are() {
     let r = rig(true);
     let fake = Fake::new(|mcp, _, _| {
         let groups = groups(mcp);
-        assert_eq!(groups.len(), 9);
-        for name in &groups {
+        assert_eq!(groups.len(), 10);
+        for name in groups.iter().filter(|name| *name != "encargos") {
             let (text, failed) = group(mcp, name);
             assert!(!failed && text.contains(&format!("Grupo «{name}» encendido")), "{text}");
         }
+        let (text, failed) = group(mcp, "encargos");
+        assert!(failed && text.contains("es solo para el chat donde escribe el usuario"), "{text}");
         let names = mcp.names();
         for tool in ["resolve_worktree_conflicts", "ask_mission_agent", "hidden_agents", "resume_agent", "dispatch_pipeline", "workbench_start", "pr_status", "cloud_machine"] {
             assert!(names.iter().any(|n| n == tool), "{tool}: {names:?}");
         }
         let (text, failed) = group(mcp, "cohetes");
         assert!(failed && text.starts_with("refused: [arguments] ") && groups.iter().all(|name| text.contains(name)), "{text}");
+        answer("listo")
+    });
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+}
+
+#[test]
+fn the_chat_of_the_user_can_turn_on_the_orders() {
+    let mut r = rig(false);
+    Arc::get_mut(&mut r.aether).unwrap().host_access = HostAccess::Interactive;
+    r.aether.attach();
+    let fake = Fake::new(|mcp, _, _| {
+        assert!(!mcp.names().iter().any(|name| name == "start_order"), "nothing in these words asks for one");
+        let (text, failed) = group(mcp, "encargos");
+        assert!(!failed && text.contains("Grupo «encargos» encendido"), "{text}");
+        let names = mcp.names();
+        for tool in ["start_order", "order_tell"] { assert!(names.iter().any(|name| name == tool), "{tool}: {names:?}"); }
         answer("listo")
     });
     r.aether.native_turn(&input("hola", ""), &fake).unwrap();

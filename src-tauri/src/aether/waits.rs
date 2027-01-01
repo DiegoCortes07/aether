@@ -753,12 +753,12 @@ impl Aether {
     pub(super) fn works_apart(&self) -> bool { self.waits.apart.load(Ordering::SeqCst) }
 
     /// Whether something will bring this conversation back without the user: what the model says about coming back is true
-    /// then. What the user asked to be told of counts too (`attention::goals`), and so does an integration taken over from a
-    /// window that closed: the open chat is where its news go.
+    /// then. What the user asked to be told of counts too (`attention::goals`), and so do an integration taken over from a
+    /// window that closed, as the open chat is where its news go, and an order that this chat gave.
     pub(super) fn comes_back(&self) -> bool {
         let here = self.conversation_key();
         let taken_over = || self.scheduled.waiting().iter().any(|item| item.origin.is_none());
-        self.waits.following(here.as_ref()) || taken_over() || here.zip(self.assistant.memory())
+        self.waits.following(here.as_ref()) || taken_over() || self.orders_go_on() || here.zip(self.assistant.memory())
             .is_some_and(|(chat, memory)| memory.goal_watches(&chat).is_ok_and(|watches| !watches.is_empty()))
     }
 

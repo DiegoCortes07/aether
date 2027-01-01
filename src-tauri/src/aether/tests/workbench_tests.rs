@@ -638,7 +638,7 @@ fn the_read_only_tools_are_in_the_read_only_host_list_and_the_others_are_not() {
     assert!(READ_ONLY_TOOLS.contains(&"purpose_read"));
     assert!(!READ_ONLY_TOOLS.contains(&"purpose_record"));
     assert!(READ_ONLY_TOOLS.contains(&"ui_read"));
-    assert_eq!(READ_ONLY_TOOLS.len(), 48);
+    assert_eq!(READ_ONLY_TOOLS.len(), 49);
 }
 
 #[test]

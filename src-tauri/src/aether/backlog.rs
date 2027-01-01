@@ -537,6 +537,9 @@ impl PlanStep {
         Self { was: Some(Errand::of(call, call_text(call, STEP_FULL_CHARS))), ..Self::of(call_label(call), StepKind::Action, None) }
     }
 
+    /// Whether an order of agents takes it with it: who does the work, or what comes after them.
+    fn is_of_an_order(&self) -> bool { self.agents.is_some() || super::orders::chat::is_part(&self.text) }
+
     /// Whether it is part of the plan now.
     pub(super) fn shown(&self) -> bool { !self.latent && self.waits.is_none() }
 
@@ -988,6 +991,88 @@ pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
     }
 }
 
+/// Whether an order of agents is all that a message asks for, when one begins with it. In doubt it is not: the model goes on
+/// then with what it finds left, and nothing the user asked is lost.
+pub(super) fn is_only_an_order(request: &str) -> bool {
+    /// Where the work is, before saying what it is: «En proj, ponte con los pagos».
+    const PLACES: [&str; 6] = ["en", "para", "con", "in", "for", "with"];
+    /// What is asked of AETHER itself, never of an agent in other words.
+    const TO_KNOW: [&str; 21] = ["di", "dime", "muestra", "muestrame", "cuenta", "cuentame", "explica", "explicame", "lista", "listame", "revisa", "averigua", "consulta", "consultame", "resume", "resumeme",
+        "tell", "show", "list", "explain", "check"];
+    let pieces = pieces(request);
+    let said: Vec<Vec<String>> = pieces.iter().map(|piece| said_in(piece)).collect();
+    let opens = |said: &Vec<String>, words: &[&str]| said.first().is_some_and(|first| words.contains(&first.as_str()));
+    // Nothing in it hires anybody in words that are known: then the words it opens with do it in others, «ponte con los pagos».
+    let other = if said.iter().any(|said| hires(said)) { None } else { said.iter().position(|said| !opens(said, &PLACES)) };
+    // What each agent does is listed from there until the message says what comes after them.
+    let mut lists = false;
+    pieces.iter().enumerate().all(|(at, piece)| {
+        if super::orders::chat::is_part(strip_discourse_openers(piece)) { lists = false; return true; }
+        if piece.contains(['¿', '?']) { return false; }
+        if hires(&said[at]) || (other == Some(at) && !opens(&said[at], &TO_KNOW)) { lists = true; return true; }
+        belongs_to_an_order(&said[at], lists)
+    })
+}
+
+/// The words of a part of a message, folded, without what only opens it.
+fn said_in(piece: &str) -> Vec<String> {
+    super::investigation_intent::fold(strip_discourse_openers(piece)).split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_owned).collect()
+}
+
+/// Whoever does it, and what is said of them: «lanza dos agentes», «quiero que un agente».
+fn hires(words: &[String]) -> bool {
+    const AGENTS: [&str; 4] = ["agente", "agentes", "agent", "agents"];
+    const HIRES: [&str; 17] = ["lanz", "encarg", "pon", "crea", "manda", "usa", "abre", "arranca", "inicia", "despacha", "quiero", "necesito", "launch", "start", "spawn", "dispatch", "have"];
+    words.iter().position(|word| AGENTS.contains(&word.as_str())).is_some_and(|at| words[..at].iter().any(|word| HIRES.iter().any(|verb| word.starts_with(verb))))
+}
+
+/// What a message may ask in each of its parts: it is cut at every mark and before every «y», «luego» or «mientras».
+fn pieces(request: &str) -> Vec<&str> {
+    const JOINS: [&str; 17] = ["y", "e", "luego", "despues", "tambien", "ademas", "mientras", "entonces", "pero", "aparte", "and", "then", "also", "but", "while", "meanwhile", "plus"];
+    let (mut found, mut from, mut end) = (Vec::new(), 0, 0);
+    for (at, word, outside) in request_words(request) {
+        let joins = outside && JOINS.contains(&super::investigation_intent::fold(word).trim_end_matches(','));
+        if joins || request[end..at].contains('\n') { found.push(&request[from..at]); from = at; }
+        end = at + word.len();
+        if outside && word.ends_with([',', '.', ';', ':', '!', '?']) { found.push(&request[from..end]); from = end; }
+    }
+    found.push(&request[from..]);
+    found
+}
+
+/// Whether a part of a message goes on with the agents of an order. `lists`: it is where the message says what each one does.
+fn belongs_to_an_order(said: &[String], lists: bool) -> bool {
+    /// What links a part to the one before it, and what an order already waits for.
+    const LINKS: [&str; 51] = ["y", "e", "luego", "despues", "tambien", "ademas", "mientras", "entonces", "pero", "tanto", "finalmente", "al", "final", "por", "ultimo", "ultima", "cuando",
+        "apenas", "una", "vez", "que", "lo", "la", "los", "las", "ellos", "todos", "todas", "ambos", "dos", "tres", "agentes", "haya", "hayan", "esten", "este", "terminado", "listos", "listo",
+        "terminen", "termine", "terminan", "terminar", "acaben", "acabe", "acabar", "and", "then", "when", "they", "finish"];
+    /// How a part goes on with what each agent does: «que arregle el login», «sin tocar main».
+    const GOES_ON: [&str; 55] = ["yo", "hasta", "previa", "tras", "uno", "unos", "unas", "otro", "otra", "otros", "otras", "este", "esta", "ese", "esa", "cada", "ambos", "ambas", "todo", "toda",
+        "todos", "todas", "al", "del", "de", "a", "en", "con", "sin", "para", "que", "no", "ni", "solo", "si", "primero", "segundo", "tercero", "usa", "usen", "use", "usando",
+        "one", "another", "each", "both", "all", "to", "for", "with", "without", "in", "not", "only", "using"];
+    /// Before a name, in the list of what each one does: «y los pagos», «su panel de ventas».
+    const BEFORE_NAMES: [&str; 13] = ["el", "la", "los", "las", "un", "una", "su", "sus", "mi", "mis", "the", "an", "my"];
+    /// They end like a name, and say what the user does or wants.
+    const OF_THE_USER: [&str; 10] = ["tengo", "creo", "pienso", "veo", "espero", "puedo", "debo", "prefiero", "estoy", "pido"];
+    const WANTS: [&str; 12] = ["quiero", "necesito", "quisiera", "gustaria", "puedes", "podrias", "debes", "want", "need", "please", "can", "could"];
+    /// «Uno arregla el login»: what is said of one of them.
+    const ONE_OF_THEM: [&str; 10] = ["uno", "otro", "primero", "segundo", "tercero", "cuarto", "one", "another", "other", "first"];
+    let words: Vec<&str> = said.iter().map(String::as_str).collect();
+    let own: Vec<&str> = words.iter().copied().skip_while(|word| LINKS.contains(word)).collect();
+    let Some(first) = own.first() else { return true };
+    // «Avísame», «arréglalo»: a verb that says to whom or what. The first word may be one that nobody listed.
+    let ends = |word: &str, ends: &[&str]| word.len() > 4 && ends.iter().any(|end| word.ends_with(end));
+    let told = |word: &str| ends(word, &["me", "melo", "mela", "nos"]) || ["los", "las", "les", "lo", "la", "le"].iter().any(|end| word.strip_suffix(end).is_some_and(asks_something));
+    if words.iter().any(|word| WANTS.contains(word) || told(word)) || ends(first, &["lo", "la", "le", "los", "las", "les"]) { return false; }
+    if own.iter().find(|word| !["el", "la", "los"].contains(word)).is_some_and(|word| ONE_OF_THEM.contains(word)) { return true; }
+    if words.iter().any(|word| asks_something(word)) { return false; }
+    // No request ends like these names: «pagos con stripe», «catálogo de la tienda», «notificaciones por correo».
+    let names = !ends(first, &["mos"]) && ends(first, &["o", "os", "ion", "iones", "dad", "dades", "dor", "dores"]) && !OF_THE_USER.contains(first);
+    let before = words.len().checked_sub(own.len() + 1).map(|at| words[at]);
+    if lists && (names || BEFORE_NAMES.contains(first) || before.is_some_and(|word| BEFORE_NAMES.contains(&word))) { return true; }
+    GOES_ON.contains(first) || words.first().is_some_and(|word| GOES_ON.contains(word)) || first.chars().all(char::is_numeric) || own.len() <= 2
+}
+
 /// The calls that only make room for agents: what the user asked is still to do after them.
 const PREPARES: [&str; 2] = ["add_root", "create_project"];
 
@@ -1116,6 +1201,12 @@ impl PlanTracker {
                 if first.is_none() { first = attended; }
             }
             return first;
+        }
+        if call.tool == super::orders::chat::START {
+            // An order takes its agents and everything that comes after them.
+            let (taken, left): (Vec<PlanStep>, Vec<PlanStep>) = std::mem::take(&mut self.steps).into_iter().partition(PlanStep::is_of_an_order);
+            self.steps = left;
+            return taken.iter().find(|s| s.shown()).map(PlanStep::label);
         }
         let attended = self.attend_step(call);
         let taken = |s: &PlanStep| if s.listed.is_some() { plan_steps::is_part_of(&s.text, call) } else {

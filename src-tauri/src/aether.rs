@@ -934,6 +934,7 @@ pub struct Aether {
     native_console: native_console::State,
     /// The news of what the chat left running, until a turn takes them (`waits.rs`).
     waits: waits::State,
+    orders: orders::chat::State,
     /// The projects that already said in this turn how they want their work done (`project_rules.rs`).
     told_rules: project_rules::State,
     integrators: resolve::Integrators,
@@ -1590,13 +1591,13 @@ Tools:
 
 /// The standalone read-only server, restricted continuations and parallel
 /// read batching all use this same allowlist. New tools default to exclusive.
-pub(crate) const READ_ONLY_TOOLS: [&str; 48] = [
+pub(crate) const READ_ONLY_TOOLS: [&str; 49] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "conversation_recall", chat_history::TOOL, purpose::TOOL, visible_context::TOOL, "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents", mission_question::READ,
     "recommend_agent", "mission_status", "mission_handoff", "hidden_agents", "list_workspaces", "git_status", "git",
     "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "agent_integration_status", "pipeline_status", "workbench_status", "workbench_report", live_test_tools::STATUS_TOOL,
-    github_ci::PR_TOOL, github_ci::LOG_TOOL, mcp_tools::LIST_TOOL, mcp_tools::DESCRIBE_TOOL, image_reading::TOOL, pc::TOOL,
+    github_ci::PR_TOOL, github_ci::LOG_TOOL, mcp_tools::LIST_TOOL, mcp_tools::DESCRIBE_TOOL, image_reading::TOOL, pc::TOOL, orders::chat::STATUS,
 ];
 
 /// Local operational memory writes run mid-turn in normal mode without
@@ -2747,7 +2748,7 @@ impl Aether {
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
         let ui_bridge = Arc::new(visible_context::UiBridge::default());
         ui_bridge.set_visual_enabled(assistant.ui_visual_inspect());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), request_scope: Default::default(), steering: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), turn_worktrees_intent: AtomicBool::new(false), turn_hidden_intent: AtomicBool::new(false), projects_cache: Mutex::new(None), chat_media_state: Mutex::new(HashMap::new()), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), told_rules: Default::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), request_scope: Default::default(), steering: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), turn_worktrees_intent: AtomicBool::new(false), turn_hidden_intent: AtomicBool::new(false), projects_cache: Mutex::new(None), chat_media_state: Mutex::new(HashMap::new()), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), orders: Default::default(), told_rules: Default::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2901,9 +2902,9 @@ impl Aether {
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
     fn speak_turn(&self, text: &str, is_final: bool, save_transcript: bool) {
-        // Save and multi-project approvals must display every approved item, not a speech excerpt.
-        let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Batch(_) | Pending::Op { op: Op::MemorySave { .. } | Op::AgentIntegration(_), .. }));
-        let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
+        // Save and multi-project approvals, and the plan of an order, must display every item, not a speech excerpt.
+        let whole = matches!(&*self.pending.lock().unwrap(), Some(Pending::Batch(_) | Pending::Op { op: Op::MemorySave { .. } | Op::AgentIntegration(_), .. })) || self.orders.says(text);
+        let text: String = text.trim().chars().take(if whole { 45_000 } else { 2_000 }).collect();
         self.publish_turn_say(text, is_final, save_transcript);
     }
 
@@ -3003,6 +3004,7 @@ impl Aether {
         drop(self.take_form());
         self.rebind_deferred(|| self.waits.forget(self.conversation_key().as_ref()));
         self.processes.forget(self.waits.chat_id(self.conversation_key().as_ref()));
+        self.orders.forget(self.conversation_key().as_deref());
         self.clear_web();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -3378,6 +3380,12 @@ impl Aether {
         // Control never goes to the model, consumes a pending confirmation, or waits on a busy turn.
         if !voice && paths.is_empty() {
             if let Some(reply) = self.process_control(text) { return Ok(TurnOutcome { reply }); }
+            // Neither do words for an order: it goes on by itself, also while the chat is busy.
+            if let Some(deed) = view.is_none_or(|view| view.typed.is_none()).then(|| self.order_say(text, true)).flatten() {
+                let reply = self.order_done(text, deed);
+                self.emit(AetherEvent::Say { text: reply.clone(), is_final: true });
+                return Ok(TurnOutcome { reply });
+            }
         }
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         if text.trim().is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
@@ -3419,7 +3427,9 @@ impl Aether {
         let _images = TurnImages(&self.turn_images);
         // Pin the conversation key and its temporary model for the complete turn.
         let key = self.conversation_key();
-        let view = view.filter(|v| v.conversation == key && picked.is_none() && paths.is_empty() && !voice);
+        let typed = view.and_then(|view| view.typed.as_deref());
+        // One that only says what was typed is no view of the screen.
+        let view = view.filter(|v| v.conversation == key && (v.typed.is_none() || v.conversation.is_some()) && picked.is_none() && paths.is_empty() && !voice);
         // A question reviewing a file thinks one effort level deeper (S7, L36): the quick level missed defects there.
         let overrides = self.thread.chat_models(key.as_ref());
         let mut engine = self.assistant.chat_snapshot(prefetch::reviews_a_file(user), overrides.clone());
@@ -3580,7 +3590,8 @@ impl Aether {
         });
         if private_api { turns.extend(private); }
         // A spoken answer never allows what cannot be undone.
-        if !woken && !voice && picked.is_none() { self.hear_about_losses(text, request_text, saved_options.as_deref(), &turns); }
+        if picked.is_none() && answers.is_none() { self.orders.heard(key.as_deref(), request_text, typed, crate::collector::now_ms()); }
+        if !woken && !voice && picked.is_none() { self.hear_about_losses(typed.unwrap_or(text), &self.orders.only_typed(request_text), saved_options.as_deref(), &turns); }
         let context = memory.as_ref().map(|m| continuous::prompt_text(m, key.as_deref())).unwrap_or_default();
         let mut projected = portable::Context::assemble(turns, request.as_ref(), context);
         if projected.original.is_none() {
@@ -4436,6 +4447,7 @@ impl Aether {
         let routine = delegation_only.is_none() && processes::direct_tool(original.unwrap_or(user)).is_some();
         let mandatory_launch = initial_results.is_empty() && matches!(gate, backlog::ToolGate::Normal)
             && !self.web_tainted() && processes::requires_agent(original.unwrap_or(user));
+        let an_order = initial_results.is_empty() && matches!(gate, backlog::ToolGate::Normal) && self.asks_for_an_order();
         let mut plan_tracker = backlog::PlanTracker::from_steps(remaining_steps);
         let mut pre_ask_answers: Vec<String> = Vec::new();
         let mut order_nudged = false;
@@ -4838,7 +4850,7 @@ impl Aether {
             let retry = std::mem::take(&mut retry_note);
             let nudge = if !retry.is_empty() { retry.as_str() } else if nudged && routine {
                 processes::NUDGE
-            } else if nudged { LAUNCH_NUDGE } else { "" };
+            } else if nudged && an_order { orders::chat::NUDGE } else if nudged { LAUNCH_NUDGE } else { "" };
             let chain = if (continuing || chain_nudged) && !plan_tracker.is_empty() {
                 backlog::steps_seed(plan_tracker.steps())
             } else { String::new() };
@@ -4860,6 +4872,7 @@ impl Aether {
             // Only when the user speaks of a chain of missions or one is open: the tools cost no byte of the rules otherwise.
             let pipelines = self.pipeline_prompt(user);
             let workbench = self.workbench_prompt(user);
+            let orders = self.orders_prompt(original.unwrap_or(user));
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
             let cloud = cloud_guide::prompt_for(user);
@@ -4891,7 +4904,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{workbench}{github}{cloud}{machine}{local}{resume}{mcp}");
+            let sections = format!("{orders}{live_test}{pipelines}{workbench}{github}{cloud}{machine}{local}{resume}{mcp}");
             let read_only = !inspection.is_empty() || gate.requires_read_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -5147,7 +5160,7 @@ impl Aether {
                 let announced = unlaunched && announces_launch(&said);
                 let offering_agent = routine && !launch_called && said.contains('?') && said.split(|ch: char| !ch.is_alphanumeric())
                     .any(|word| matches!(word.to_ascii_lowercase().as_str(), "agente" | "agent"));
-                if (announced || offering_agent || (unlaunched && (recommended || mandatory_launch))) && !last && !nudged && !self.read_only_host() {
+                if (announced || offering_agent || (unlaunched && (recommended || mandatory_launch || an_order))) && !last && !nudged && !self.read_only_host() {
                     // Ask once more, saying so; the announcement is not shown, and stands only if nothing better comes.
                     nudged = true;
                     last_say = said;
@@ -5352,7 +5365,7 @@ impl Aether {
                 new_calls = true;
                 let read_only_call = READ_ONLY_TOOLS.contains(&call.tool.as_str()) || research::is_web_tool(&call.tool) || is_local_memory_write(&call.tool);
                 let launch = LAUNCH_TOOLS.contains(&call.tool.as_str());
-                launch_called |= launch;
+                launch_called |= launch || call.tool == orders::chat::START;
                 let mut order_refused = false;
                 let mut stamp = None;
                 let outcome = if let Some(why) = gate.block_reason(call) {
@@ -5638,6 +5651,7 @@ impl Aether {
         }) {
             return self.refuse_before_dispatch(&call.tool, "verification_failed: solo se admite delegar en el repositorio comprobado");
         }
+        if let Some(why) = self.order_refuses(call) { return self.refuse_before_dispatch(&call.tool, &why); }
         if call.tool == batch::TOOL {
             return self.propose_batch(call, user, profile, budget, original);
         }
@@ -6458,6 +6472,7 @@ impl Aether {
             chat_history::TOOL => self.chat_history(call, budget),
             purpose::TOOL => self.purpose_read(call, budget),
             purpose::RECORD_TOOL => self.purpose_record(call),
+            orders::chat::START | orders::chat::TELL | orders::chat::STATUS => self.order_tool(call),
             visible_context::TOOL => self.ui_read(call, budget),
             "list_dir" | "read_file" | "search" => self.local_lookup(call, budget, sources.as_deref_mut(), stamp),
             research::TOOL | research::FETCH => self.web_tool(call, original),

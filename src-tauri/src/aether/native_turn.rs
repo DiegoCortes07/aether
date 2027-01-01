@@ -2321,7 +2321,7 @@ impl Aether {
             let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
             // The tool lines of these sections become the tool list; the prose stays in the message.
             let image_guide = self.image_prompt(t.engine, native.id, &native.model);
-            let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
+            let sections = [self.orders_prompt(t.original.unwrap_or(t.user)), super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
                 super::cloud_guide::prompt_for(t.user).to_owned(), self.cloud_machine_prompt(t.user).to_owned(), self.local_checks.guide(t.original).to_owned(),
                 image_guide.to_owned()];
             // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
@@ -2476,7 +2476,7 @@ impl Aether {
             } else {
                 let wants_console = save_transcript && !read_only && (!continuing || stretches)
                     && matches!(gate, backlog::OwnedToolGate::Normal)
-                    && !self.awaits_agent(t.original.unwrap_or(t.user));
+                    && !self.awaits_agent(t.original.unwrap_or(t.user)) && !self.asks_for_an_order();
                 let console_folder = wants_console
                     .then(|| self.console_access_folder(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id))
                     .flatten();

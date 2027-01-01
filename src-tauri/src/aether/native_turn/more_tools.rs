@@ -1,7 +1,7 @@
 //! `more_tools`: the groups of tools a turn does not list, and the way to them. The list of a turn is cut by the words of
 //! the request, and no list of words foresees every way of asking: the model names what it needs instead of answering that
 //! it has no tool for it. It gives no permission: a call for one of them goes through the same gate as any other.
-use super::super::{backlog, cloud_guide, github_ci, investigation_intent, live_test_tools, native_tools, refusal::Because, resume, Aether};
+use super::super::{backlog, cloud_guide, github_ci, investigation_intent, live_test_tools, native_tools, orders, refusal::Because, resume, Aether};
 use super::TurnTools;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,8 @@ pub(super) struct Group {
 }
 
 /// The order and the words are part of the schema the providers cache: they never depend on the turn.
-static GROUPS: [Group; 9] = [
+static GROUPS: [Group; 10] = [
+    Group { name: "encargos", about: "agentes que trabajan solos hasta dejar todo junto, comprobado y en su rama; ver y cambiar los que siguen", base: &[] },
     Group { name: "integracion", about: "integrar las ramas y los worktrees de los agentes, resolver sus conflictos y programar integraciones",
         base: &["worktrees_integrate_plan", "worktrees_integrate_apply", "resolve_worktree_conflicts", "integrate_agent_projects",
             "agent_integration_status", "schedule_worktree_integration", "list_scheduled_integrations", "cancel_scheduled_integration"] },
@@ -89,6 +90,7 @@ impl Group {
     /// The section a turn carries when its words name this group.
     fn guide(&self, aether: &Aether) -> String {
         match self.name {
+            "encargos" => aether.orders_prompt(orders::chat::START),
             "sesiones" => aether.resume_prompt(resume::TOOL).to_owned(),
             "cadenas" => aether.pipeline_prompt("pipeline_").to_owned(),
             "mesa" => aether.workbench_prompt("workbench_").to_owned(),
@@ -144,7 +146,10 @@ impl TurnTools {
             return refused(Because::Arguments, &format!("no hay un grupo «{}». Los que hay: {}.", super::super::clean(&wanted, 40), all.join(", ")));
         };
         let tools = group.tools(&self.aether, read_only, &self.gate);
-        if tools.is_empty() { return refused(Because::State, &format!("en este turno no se puede usar nada del grupo «{}»: solo admite lecturas.", group.name)); }
+        if tools.is_empty() {
+            let why = if read_only { "solo admite lecturas" } else { "es solo para el chat donde escribe el usuario" };
+            return refused(Because::State, &format!("en este turno no se puede usar nada del grupo «{}»: {why}.", group.name));
+        }
         self.more.add(group);
         let list = names(&tools).join(", ");
         // A provider that does not read its list again still has to learn what to call, and how.

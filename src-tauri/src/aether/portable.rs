@@ -425,6 +425,12 @@ impl State {
         active.pending.as_ref().map_or_else(|| !active.attachment && !engine.is_direct_api(), |f| !f.volatile)
     }
 
+    /// The same for a line that no turn writes: between turns no policy is sampled.
+    pub fn saves_lines(&self, engine: &EngineSnapshot, named: bool) -> bool {
+        let active = self.0.lock().unwrap();
+        active.pending.as_ref().map_or_else(|| !active.attachment && engine.saves_chat_text(named), |f| !f.volatile)
+    }
+
     /// The unnamed chat uses a separate row space. Its question only
     /// bounds searches during this turn, never the next turn's history.
     pub fn set_desktop_question(&self, id: Option<i64>) { self.0.lock().unwrap().desktop_question = id; }

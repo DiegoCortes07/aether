@@ -322,6 +322,28 @@ fn a_message_for_the_resumed_agent_is_on_the_card() {
     assert!(question.contains("sigue con el paso 3") && w.card().contains("sigue con el paso 3"), "{question}");
 }
 
+/// Two that go on with one conversation would each write half of it.
+#[test]
+fn a_session_that_an_order_is_using_is_not_opened_beside_it() {
+    let w = world();
+    let dir = w.dir("app");
+    w.claude(CLAUDE, &dir, &dir, "default");
+    let grant = orders::Grant { words: "lanza un agente".into(), later: vec![], land: orders::Land::Apart, build: false, place: None, unchecked: false, strays: false, holds: vec![], then: String::new() };
+    let order = orders::Order::new(&"0123".repeat(8), None, "Tienda", &dir, vec![orders::Hire { title: "Buscador".into(), task: "Hazlo.".into(), ..Default::default() }], grant, 1);
+    let mut stored = serde_json::to_value(&order).unwrap();
+    stored["steps"][0]["state"] = json!("working");
+    stored["steps"][0]["runs"] = json!([{ "mission": "a1b2c3", "errand": { "kind": "task" }, "program": "claude", "phase": "working", "sinceMs": 1, "session": CLAUDE,
+        "tree": { "branch": "aether/buscador-a1b2c3", "path": dir, "base": "0000000" } }]);
+    w.r.memory.order_create(&serde_json::from_value(stored).unwrap(), 1).unwrap();
+    let why = w.refused(json!({"session": CLAUDE}));
+    assert!(why.contains("«Buscador»") && why.contains("encargo «Tienda»") && why.contains("order_tell"), "{why}");
+    // Once the order is over, its session is like any other.
+    let (mut order, _) = w.r.memory.order_with_commands(&order.id).unwrap().unwrap();
+    order.status = orders::Status::Cancelled;
+    w.r.memory.order_save(&mut order, &[], 2).unwrap();
+    w.asked(json!({"session": CLAUDE}));
+}
+
 #[test]
 fn the_tool_is_offered_when_the_turn_is_about_continuing_and_refused_in_read_only_host() {
     let w = world();

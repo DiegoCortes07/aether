@@ -51,7 +51,7 @@ impl Unlaunched {
 pub(super) struct State(Mutex<Vec<Unlaunched>>, AtomicBool);
 
 /// What hands work to an agent, new or already there.
-const HANDS_OVER: [&str; 7] = ["start_agent", "dispatch_mission", "dispatch_pipeline", "workbench_start", "resume_agent", "message_agent", "ask_mission_agent"];
+const HANDS_OVER: [&str; 8] = [super::orders::chat::START, "start_agent", "dispatch_mission", "dispatch_pipeline", "workbench_start", "resume_agent", "message_agent", "ask_mission_agent"];
 
 impl State {
     fn list(&self) -> MutexGuard<'_, Vec<Unlaunched>> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }

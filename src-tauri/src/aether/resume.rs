@@ -154,6 +154,7 @@ impl Aether {
         let saved = self.saved_session(&wanted)?;
         // Again with its whole id: a short one names it too.
         if self.hidden_session_ids().contains(read_progress::bare_session_id(&saved.id)) { return Err(HIDDEN.into()); }
+        if let Some(why) = self.order_with_session(&saved.id) { return Err(why); }
         let now = now_ms();
         let name = launch::label(saved.program).to_owned();
         let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();

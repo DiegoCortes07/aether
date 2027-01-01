@@ -267,7 +267,7 @@ impl MissionRequest {
 /// A worktree refusal with what to do about it.
 /// Gentle Shell, when it can be started and its launch catalog has `model` (a `provider/model` name, in either spelling
 /// of the Antigravity bridge).
-fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::ProgramInfo]) -> Option<String> {
+pub(in crate::aether) fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::ProgramInfo]) -> Option<String> {
     let program = crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
     let canonical = crate::terminal::gentle_profiles::canonical_model(model);
     (programs.iter().any(|p| p.id == program && p.available) && crate::terminal::launch_models::gentle_shell_names().contains(&canonical.as_str())).then(|| program.to_owned())

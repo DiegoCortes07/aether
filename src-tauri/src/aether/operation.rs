@@ -272,7 +272,8 @@ impl Plan {
         let exists = |name: &str| match &self.folder { Some(folder) => folder.join(name).exists(), None => Path::new(name).is_absolute() && Path::new(name).exists() };
         let losses = loss::of(line, &exists);
         if losses.is_empty() { return Ok(()); }
-        let order = chat.requested_words().unwrap_or_default();
+        // What they pasted or quoted asks for nothing of this.
+        let order = chat.orders.only_typed(&chat.requested_words().unwrap_or_default());
         let (own, decided) = (questionnaire::asked_for(&order), questionnaire::decided(&order));
         let left = losses.into_iter().filter(|loss| !loss.asked(own)
             && !decided.iter().any(|(question, answer)| loss.asked(answer) || loss.named_in(question) && loss.agreed(answer))).collect::<Vec<_>>();

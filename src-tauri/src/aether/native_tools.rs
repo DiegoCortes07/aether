@@ -87,6 +87,7 @@ pub(super) const EXTRA_ONLY_READ_ONLY_TOOLS: &[&str] = &[
     "pipeline_status",
     "workbench_status",
     "workbench_report",
+    super::orders::chat::STATUS,
     super::github_ci::PR_TOOL,
     super::github_ci::LOG_TOOL,
     super::mcp_tools::LIST_TOOL,

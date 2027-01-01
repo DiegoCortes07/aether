@@ -44,6 +44,8 @@ pub(crate) struct ChatView {
     pub clarification_needed: bool,
     /// Explicitly marked expired before reaching the engine (e.g. while queued >30s).
     pub expired: bool,
+    /// What the user wrote of the message, when the rest was pasted or quoted: only that can order something.
+    pub typed: Option<String>,
     /// Monotonic capture time, checked again before a queued message reaches the engine.
     pub captured_at: Instant,
 }
@@ -62,6 +64,7 @@ impl Default for ChatView {
             recent_surface: None,
             clarification_needed: false,
             expired: false,
+            typed: None,
             captured_at: Instant::now(),
         }
     }

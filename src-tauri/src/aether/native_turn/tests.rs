@@ -1252,7 +1252,7 @@ fn read_only_host_lists_only_read_only_tools_and_the_effect_free_ones_and_normal
     let inactive_in_rig: &[&str] = &[
         "memory_projects", "memory_context", "memory_search", "memory_observation", "memory_save",
         "purpose_read", "purpose_record", "ui_read", "web_search", "web_fetch",
-        "pipeline_status", "workbench_status", "workbench_report", "pr_status", "ci_failure_log",
+        "pipeline_status", "workbench_status", "workbench_report", "orders_status", "pr_status", "ci_failure_log",
         "mcp_list", "mcp_describe_tool", "look_at_image",
         "worktrees_integrate_plan", "list_scheduled_integrations", "agent_integration_status",
         "mission_followups", "mission_handoff", "hidden_agents",
