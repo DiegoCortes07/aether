@@ -20,6 +20,7 @@ mod trees_tests;
 mod words;
 #[cfg(test)]
 mod words_tests;
+mod world;
 
 pub(crate) use model::{Command, Order, Status, Telling};
 #[cfg(test)]
