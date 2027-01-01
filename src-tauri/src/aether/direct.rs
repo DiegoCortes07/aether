@@ -117,8 +117,8 @@ impl Aether {
             *slot = Some(pending);
             return Err(format!("Esto es peligroso ({why}). Para autorizarlo escribe exactamente {MAX_PHRASE}; o «no» para cancelar."));
         }
-        drop(slot);
         self.question_gone();
+        drop(slot);
         if answer == Answer::No {
             self.discard_prepared(&pending);
             self.note_closed("el usuario dijo «no»", &pending);

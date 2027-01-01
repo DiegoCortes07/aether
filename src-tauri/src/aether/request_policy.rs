@@ -1,12 +1,12 @@
 //! A typed chat request lasts only while the host holds its turn lock.
 //! Only the host can bind a completion to an unchanged project request.
-use super::{dispatch::global::GlobalKind, Aether, HostAccess, Op, Pending, ToolOutcome};
+use super::{dispatch::global::GlobalKind, refusal::Because, Aether, HostAccess, Op, Pending, ToolOutcome};
 use std::cell::Cell;
-use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard, PoisonError};
 
-/// The request of the turn, and whether the open question is of a command that ran beside it.
+/// The request of the turn, whether the open question is of a command that ran beside it, and who is asking one now.
 #[derive(Default)]
-pub(super) struct Scope(Mutex<Option<Input>>, AtomicBool);
+pub(super) struct Scope(Mutex<Option<Input>>, AtomicBool, Mutex<()>);
 
 struct Input {
     conversation: Option<String>,
@@ -132,21 +132,43 @@ impl Aether {
         self.request_scope.0.lock().unwrap().as_ref()?.since.clone()
     }
 
-    /// Only one question is open: what asks now closes an older one. What does not ask leaves the other's alone: a turn
-    /// that goes on must not close the card of a command typed beside it, nor the command the turn's.
+    /// What the turn does without asking closes an older question of its own. The card of a command typed beside it stays,
+    /// and such a command closes nobody's.
     pub(super) fn drop_own_question(&self) {
-        if self.question_is_beside() == beside() {
+        if !beside() && !self.question_is_beside() {
             self.drop_pending();
         }
     }
 
+    /// Held from announcing a card until its question is kept: nobody else asks meanwhile, so an answer always finds the
+    /// question that is on screen.
+    pub(super) fn asking_alone(&self) -> MutexGuard<'_, ()> {
+        self.request_scope.2.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The right to ask now. Only one question is open: the turn's takes the place of any other, and a command typed beside
+    /// it does not ask while one waits.
+    pub(super) fn ask_now(&self) -> Result<MutexGuard<'_, ()>, ToolOutcome> {
+        let asking = self.asking_alone();
+        if beside() && self.question_expires().is_some() {
+            return Err(ToolOutcome::Result(format!("refused: {}", Because::State.says("hay otra pregunta abierta; respóndela y vuelve a pedirlo"))));
+        }
+        self.drop_pending();
+        Ok(asking)
+    }
+
     pub(super) fn open_question(&self, pending: Pending) {
         let mut slot = self.pending.lock().unwrap();
-        self.request_scope.1.store(beside(), Ordering::SeqCst);
+        self.question_is_mine();
         *slot = Some(pending);
     }
 
-    /// The question in the slot was answered or closed.
+    /// The question about to enter the slot, whose lock is held, belongs to who asks it: the turn or a command beside it.
+    pub(super) fn question_is_mine(&self) {
+        self.request_scope.1.store(beside(), Ordering::SeqCst);
+    }
+
+    /// The question in the slot, whose lock is held, was answered or closed.
     pub(super) fn question_gone(&self) {
         self.request_scope.1.store(false, Ordering::SeqCst);
     }
@@ -158,6 +180,12 @@ impl Aether {
     /// Whether the open question is of a command that ran beside the turn: its answer does not wait for the turn.
     pub(crate) fn asks_beside(&self) -> bool {
         self.question_is_beside() && self.question_expires().is_some()
+    }
+
+    /// Whether the turn stopped at a question of its own. The card of a command typed beside it holds nothing of the turn back.
+    pub(super) fn turn_asks(&self) -> bool {
+        let slot = self.pending.lock().unwrap();
+        slot.as_ref().is_some_and(|open| open.expires_at() >= crate::collector::now_ms()) && !self.question_is_beside()
     }
 
     pub(super) fn requested_action(&self) -> bool {

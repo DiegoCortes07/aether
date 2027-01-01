@@ -3757,6 +3757,22 @@ fn a_launch_that_stops_at_its_confirmation_is_a_waiting_row_before_the_card_neve
     assert_eq!(waiting_rows(&r), Vec::<(String, String)>::new());
 }
 
+/// It asks nothing, so it closes nobody's card.
+#[test]
+fn a_typed_mission_leaves_the_card_of_a_command_typed_beside_the_turn_open() {
+    use crate::aether::direct::Direct;
+    let mut r = rig();
+    Arc::get_mut(&mut r.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+    r.host.spawned.lock().unwrap().push(("a1".into(), r.t.root.to_string_lossy().into_owned()));
+    let asked = r.aether.run_beside(&Call { tool: "stop_agent".into(), args: serde_json::json!({"target": "t-a1"}) }).unwrap();
+    assert!(matches!(asked, Direct::Asked(_)), "{asked:?}");
+    let started = r.aether.run_direct(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo": r.repo(), "program": "claude", "task": "agrega un test", "slug": "typed"}) }).unwrap();
+    assert!(matches!(started, Direct::Answer(_)), "{started:?}");
+    r.aether.answer_beside("sí").unwrap();
+    assert!(r.host.log.lock().unwrap().contains(&"kill a1".to_owned()));
+    r.aether.stop_all();
+}
+
 #[test]
 fn a_launch_that_stops_at_the_choice_of_model_is_a_waiting_row_too() {
     let r = rig();

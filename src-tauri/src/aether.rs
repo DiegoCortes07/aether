@@ -3227,8 +3227,11 @@ impl Aether {
 
     /// Takes the open question out of the slot, if there is one, and invalidates a terminal action's token.
     fn take_pending(&self) -> Option<Pending> {
-        let taken = self.pending.lock().unwrap().take();
-        self.question_gone();
+        let taken = {
+            let mut slot = self.pending.lock().unwrap();
+            self.question_gone();
+            slot.take()
+        };
         if let Some(pending) = &taken {
             self.discard_prepared(pending);
             self.note_closed("se descartó (cancelación, parada o una nueva petición)", pending);
@@ -3749,7 +3752,7 @@ impl Aether {
                 }
             }
         };
-        if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none() {
+        if !self.stop.load(Ordering::SeqCst) && !self.turn_asks() {
             if let Some(note) = self.take_web_note() {
                 self.publish_turn_say(note.clone(), true, save_transcript);
                 reply.push_str("\n\n");
@@ -3769,7 +3772,7 @@ impl Aether {
         if !self.stop.load(Ordering::SeqCst) {
             portable.flush_purpose_origins(memory.as_deref(), turn_id);
         }
-        if (!self.stop.load(Ordering::SeqCst) || self.thread.portable.progress_saved()) && self.question_expires().is_none() {
+        if (!self.stop.load(Ordering::SeqCst) || self.thread.portable.progress_saved()) && !self.turn_asks() {
             portable.complete(memory.as_deref(), turn_id);
         }
         self.state("reposo");
@@ -6575,7 +6578,7 @@ impl Aether {
         // The same cleaning every typed message gets: one line, no control or invisible characters.
         let task = crate::assistant::actions::clean_message(raw_task);
         if task.is_empty() {
-            self.drop_pending();
+            self.drop_own_question();
             self.state("esperando");
             return Err(ToolOutcome::Ask("¿Qué tarea quieres que haga el agente?".into()));
         }
@@ -6628,7 +6631,7 @@ impl Aether {
         if !p.danger.is_empty() { return self.act_with(raw, then, vec![], true); }
         match self.assistant.execute_action(&p.token, &p.proposal, None) {
             Ok(done) => {
-                self.drop_pending();
+                self.drop_own_question();
                 let opened = stages::opens(&raw.action, &raw.payload);
                 self.emit_console(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) }, opened, None);
                 if let (Some(then), Some(id)) = (then, done.spawned) {
@@ -6851,8 +6854,10 @@ impl Aether {
             if batch::collecting() {
                 return batch::prepare(what, parts, Pending::Action { token: p.token, proposal: p.proposal, danger, expires_at: p.expires_at, then });
             }
-            // Replace any older question; only one is open at a time.
-            self.drop_pending();
+            let _asking = match self.ask_now() {
+                Ok(asking) => asking,
+                Err(refused) => { self.assistant.withdraw_unshown_action(&p.token); return refused; }
+            };
             self.waiting_row(WAITING_CONFIRMATION);
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), parts, question: question.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
@@ -7200,7 +7205,7 @@ impl Aether {
         if batch::collecting() {
             return batch::prepare(what, parts, Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
         }
-        self.drop_pending();
+        let _asking = match self.ask_now() { Ok(asking) => asking, Err(refused) => return refused };
         self.waiting_row(WAITING_CONFIRMATION);
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts, question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });

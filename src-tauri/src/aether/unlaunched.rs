@@ -143,7 +143,7 @@ impl Aether {
 
     /// With no question left open the batch is over: what earlier replies said did not start, to close this one with.
     pub(super) fn unlaunched_at_the_end(&self) -> Option<String> {
-        if self.pending.lock().unwrap().is_some() { return None; }
+        if self.pending.lock().unwrap().is_some() && !self.question_is_beside() { return None; }
         let lines: Vec<String> = self.unlaunched.list().iter().filter(|item| item.told == Told::Before)
             .map(|item| format!("- «{}» — {}.", name(&item.call), item.reason())).collect();
         // The last question of a batch may have had no backlog behind it to take them out of the pending list.

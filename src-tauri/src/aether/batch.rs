@@ -167,7 +167,7 @@ impl Aether {
         if collecting() || !(2..=LIMIT).contains(&calls.len()) {
             return self.refuse(TOOL, "usa un solo lote de 2 a 16 acciones");
         }
-        self.drop_pending();
+        self.drop_own_question();
         COLLECT.set(Some(Vec::new()));
         let _cleanup = Collection(self);
         for (i, call) in calls.iter().enumerate() {
@@ -222,7 +222,11 @@ impl Aether {
         if self.direct_chat() && !pending.removes_terminal(&self.assistant) {
             return self.run_requested(pending);
         }
-        *self.pending.lock().unwrap() = Some(pending);
+        let _asking = match self.ask_now() {
+            Ok(asking) => asking,
+            Err(refused) => { self.discard_prepared(&pending); return refused; }
+        };
+        self.open_question(pending);
         self.emit(AetherEvent::Confirm { title: "action_batch".into(), what: summary, danger: danger.clone(), parts,
             question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });

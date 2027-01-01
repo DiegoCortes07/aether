@@ -192,7 +192,7 @@ impl Aether {
         let issued = self.assistant.propose_resume(&request)?;
         let then = task.map(|task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false, images: Vec::new() });
         // Replace any older question; only one is open at a time.
-        self.drop_pending();
+        self.drop_own_question();
         if self.direct_chat() {
             if unknown {
                 self.assistant.withdraw_unshown_action(&issued.token);

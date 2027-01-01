@@ -164,6 +164,63 @@ fn interactive_native_console_skips_extra_permission_but_refuses_terminal_contro
 }
 
 #[test]
+fn a_card_typed_beside_the_turn_does_not_close_the_console_of_its_engine() {
+    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+    /// One agent, open in another folder.
+    struct OneAgent(String);
+    impl crate::assistant::actions::Terminals for OneAgent {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+            Ok(vec![SessionInfo {
+                id: "gs1".into(), program: "claude".into(), title: "t".into(), cwd: self.0.clone(), linked_session_id: Some("radar-1".into()),
+                started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+            }])
+        }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Err(TermError::not_found()) }
+        fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(TermError::io()) }
+    }
+    /// The user types `/stop t-gs1` before the engine runs a command of its own.
+    struct Typed(Mutex<std::sync::Weak<Aether>>);
+    impl NativeRunner for Typed {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("expected interactive chat session");
+        }
+
+        fn run_chat(&self, _: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let access = session.console.as_ref().expect("workspace not attached");
+            let chat = self.0.lock().unwrap().upgrade().expect("the chat is open");
+            let typed = chat.run_beside(&Call { tool: "stop_agent".into(), args: json!({"target": "t-gs1"}) });
+            assert!(matches!(typed, Ok(crate::aether::direct::Direct::Asked(_))), "{typed:?}");
+            assert!(access.approve("Bash", "git status", access.folder(), cancel).is_ok());
+            assert!(access.observed_provider_read("git config --file local.ini --get display.language", cancel));
+            answer("Revisado.")
+        }
+    }
+
+    let provider = Envelope::new(&[]);
+    let mut r = rig_with(false, provider.clone());
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    let chat = &r.aether;
+    chat.attach();
+    chat.bind_conversation("tui");
+    chat.assistant.set_claude(provider);
+    chat.assistant.set_engine("claude", false, 1).unwrap();
+    let fixture = dispatch::worktree_tests::temp_repo();
+    let folder = workspace::real_path(&fixture.repo).unwrap();
+    std::fs::write(folder.join("local.ini"), "[display]\nlanguage = es\n").unwrap();
+    r.memory.aether_add_root(&fixture.root.to_string_lossy(), 1).unwrap();
+    chat.assistant.set_terminals(Arc::new(OneAgent(r.folder())));
+    chat.set_edits_enabled(true).unwrap();
+    let _console = chat.console_events();
+    let runner: Arc<dyn NativeRunner> = Arc::new(Typed(Mutex::new(Arc::downgrade(chat))));
+    chat.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+    let reply = chat.say(&format!("Comprueba el estado de este repositorio: {}", folder.display())).unwrap().reply;
+    assert!(reply.contains("Revisado.") && chat.asks_beside(), "{reply}");
+}
+
+#[test]
 fn native_console_first_use_never_overrides_a_saved_denial_or_enables_automation() {
     let (r, _) = saved_chat();
     let chat = &r.aether;

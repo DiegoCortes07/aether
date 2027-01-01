@@ -496,6 +496,7 @@ impl Aether {
             format!("{} Ojo: el encargo {}. Elegir en la pantalla de inicio también autoriza ese riesgo.", view.choose_text(), danger.join("; "))
         };
         let asked = match &view.note { Some(why) => format!("{} {choose}", clean(why, 400)), None => choose };
+        let _asking = self.asking_alone();
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.read_only_host() || self.stop.load(Ordering::SeqCst) {
             drop(slot);
@@ -505,6 +506,7 @@ impl Aether {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
             return ToolOutcome::Result(format!("refused: {STALE}"));
         }
+        self.question_is_mine();
         let old = slot.replace(Pending::Selection(Box::new(Selection { backlog_id: id.clone(), view, asked: asked.clone(), catalog, catalogs, request, danger, expires_at: crate::assistant::actions::NO_DEADLINE })));
         drop(slot);
         *self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;

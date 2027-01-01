@@ -1996,17 +1996,18 @@ impl Aether {
     }
 
     /// Keeps `backlog` behind the question open now. With no question open nothing would ever take it up, so what it
-    /// held is noted for the model instead.
+    /// held is noted for the model instead. The card of a command typed beside the turn is none of it: its yes starts
+    /// nothing else.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
+        let question = self.question_identity().filter(|_| !self.question_is_beside());
         // The user's own words say what they are after; around them a turn may carry some of AETHER's (`Answered::brief`).
         let backlog = backlog.map(|mut b| { b.means = self.open_question_is_means(&questionnaire::chosen(&b.request)); b.listed.clear(); b });
         let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished() || b.means) else {
             // A launch of the batch that did not start stays in sight while one of its questions is open.
-            let asking = self.question_identity().is_some();
-            self.publish_tasks(if asking { self.with_unlaunched(Vec::new()) } else { Vec::new() });
+            self.publish_tasks(if question.is_some() { self.with_unlaunched(Vec::new()) } else { Vec::new() });
             return;
         };
-        match self.question_identity() {
+        match question {
             Some(question) => {
                 backlog.question = question;
                 if backlog.images.is_empty() {
@@ -2157,8 +2158,9 @@ impl Aether {
     pub(super) fn resume_backlog(&self, mut backlog: Backlog, resume: Resume) -> String {
         let Resume { head, head_spoken, ran, expired, yes, evidence, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
         let say_head = || if !head_spoken { self.speak_turn(&head, true, save_transcript); };
-        // A question the answered task opened itself (the delegation after a failed check) is the one open now.
-        if self.pending.lock().unwrap().is_some() {
+        // A question the answered task opened itself (the delegation after a failed check) is the one open now. The card of
+        // a command typed beside the turn is not: nothing waits behind it.
+        if self.pending.lock().unwrap().is_some() && !self.question_is_beside() {
             self.keep_backlog(Some(backlog));
             say_head();
             return head;
