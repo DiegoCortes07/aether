@@ -801,3 +801,15 @@ fn a_key_or_a_token_in_a_commit_message_is_blocked() {
         assert_eq!(inspect_outgoing_detailed(&SystemRunner, &repo.0, &[tip], &[base]), Err(OutgoingFailure::SecretInMessage { commit, rule }));
     }
 }
+
+#[test]
+fn what_an_edit_writes_is_stopped_only_when_it_looks_like_a_real_credential() {
+    let value = "a1b2c3d4".repeat(3);
+    let stops = |path: &str, before: &str, after: &str| written_secret(path, before, after).is_some();
+    assert!(stops("conf.py", "", &format!("db_password = \"{value}\"\n")) && stops("conf.json", "", &format!("{{ \"api_key\": \"{value}\" }}\n")));
+    let same = format!("db_password = \"{value}\"\n");
+    assert!(!stops("conf.py", &same, &format!("{same}x = 1\n")), "it was already there");
+    for text in ["password = input('password')\n".to_owned(), "api_key = os.environ['SERVICE_API_KEY_1234']\n".into(), format!("password_hash = \"{value}\"\n"), "let token = next_token();\n".into(), format!("id = \"{value}\"\n")] {
+        assert!(!stops("conf.py", "", &text), "{text}");
+    }
+}
