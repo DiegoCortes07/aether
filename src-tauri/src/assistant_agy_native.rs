@@ -1357,6 +1357,7 @@ impl AcpSession {
                                     self.command_traces.insert(id.to_owned(), trace);
                                 }
                                 self.approved_console_calls.insert(id.to_owned(), (command, cwd));
+                                access.opened(id);
                                 self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "selected", "optionId": opt}}}))?;
                                 idle.pulse();
                                 continue;
@@ -1521,6 +1522,7 @@ impl AcpSession {
                                     }
                                     if !approved { self.pending_console_updates.insert(id.to_owned()); }
                                     if approved && matches!(status, "completed" | "failed" | "cancelled") {
+                                        access.closed(id);
                                         self.approved_console_calls.remove(id);
                                         self.finished_console_calls.insert(id.to_owned());
                                     }
@@ -1543,6 +1545,7 @@ impl AcpSession {
                                 return Err(AssistantError::tool_use("AGY actualizó una llamada nativa no coincidente", "run_command", "update"));
                             }
                             if matches!(update["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
+                                if let Some(access) = console.and_then(ConsoleSlot::current) { access.closed(id); }
                                 self.approved_console_calls.remove(id);
                                 self.finished_console_calls.insert(id.to_owned());
                             }

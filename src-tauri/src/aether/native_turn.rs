@@ -372,7 +372,10 @@ impl Guardrails {
     fn record(&mut self, call: &Call, text: &str, stamp: Option<crate::assistant::lookups::local::FileStamp>) -> Option<String> {
         let refused = text.starts_with("refused: ");
         // One that did not work is still to be done.
-        if !refused && !text.starts_with("failed: ") && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) && !super::is_local_memory_write(&call.tool) { self.made.push(call.clone()); }
+        if !refused && !super::READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !research::is_web_tool(&call.tool) && !super::is_local_memory_write(&call.tool) {
+            if !text.starts_with("failed: ") { self.made.push(call.clone()); }
+            self.failed_git.acted_by(call);
+        }
         let attended = if refused { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.reads.record_plain(call, stamp, text);
@@ -457,6 +460,8 @@ struct TurnTools {
     gate: backlog::OwnedToolGate,
     /// Non-security action refusals, for the backlog and the final launch status.
     unrun: Arc<Mutex<Vec<(String, String)>>>,
+    /// The provider's own terminal, when this turn lent it.
+    console: Option<Arc<super::native_console::Access>>,
     tool_log: Mutex<ToolLog>,
 }
 
@@ -783,6 +788,10 @@ impl mcp_rpc::ToolHost for TurnTools {
             let effective_left = if overhead_exhausted { 0 } else { left };
             if let Some(note) = page_brake::left_note(effective_left, "calls") { text.push_str(&format!(" {note}")); }
         }
+        // Only Claude carries why a command of its terminal was refused: with the others the model saw a bare refusal.
+        if let Some(why) = self.console.as_ref().and_then(|access| access.take_refusal()) {
+            text.push_str(&format!(" [AETHER: your last terminal command did not run. refused: {why}]"));
+        }
         (text, failed)
     }
 }
@@ -864,6 +873,10 @@ impl TurnTools {
             && self.guards.lock().unwrap_or_else(|e| e.into_inner()).reads.plain_candidate(&call);
         // Do not hold the guard lock across file validation; check against the records still held after it returns.
         let validation = plain_candidate.then(|| read_progress::ReadProgress::revalidate_plain(&call, &self.aether));
+        // What the provider's terminal ran does not come through here.
+        if let Some(access) = self.console.as_ref().filter(|access| access.take_ran()) {
+            self.guards.lock().unwrap_or_else(|e| e.into_inner()).failed_git.acted(&access.folder().to_string_lossy());
+        }
         if let Some(skip_text) = self.guards.lock().unwrap_or_else(|e| e.into_inner())
             .skip(&call, &self.aether, validation.as_ref().map(Option::as_ref), observation) {
             *skipped = true;
@@ -958,6 +971,8 @@ impl TurnTools {
 // The actual capabilities and approvals are still decided by the new turn's bridge.
 const CODEX_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use only the tools on the `aether` MCP server listed for this turn. Do not use built-in commands, plans, file tools or other servers. If a step is unavailable, explain what is missing. Do not claim a step ran without its result.\n";
 const AGY_TOOL_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call. Use ONLY `call_mcp_tool` with `ServerName: \"aether\"` and an exact `ToolName` from the catalog listed for this turn. Do not call built-in tools, bare tool names without `call_mcp_tool`, or any other MCP server. If a step is unavailable, respond in plain text explaining what is missing without inventing results.\n";
+/// What the provider's own terminal did is in none of AETHER's results.
+const TERMINAL_WORKED: &str = "[AETHER] You also ran commands in your own terminal in this turn. They are done: never repeat one. If they already did a step that is listed as left, just say so in your answer.\n";
 const MARKUP_RECOVERY: &str = "\n[AETHER] Continue the original request. The prior attempt was discarded before any AETHER tool call because raw tool-call markup was printed in assistant text. Never print raw tool-call markup or pseudo-XML/JSON tool invocations in assistant text: invoke tools through the active MCP transport or respond in plain text.\n";
 
 enum NativeOutcome {
@@ -1100,6 +1115,7 @@ impl Aether {
             order_nudged: AtomicBool::new(false),
             gate: input.gate.clone(),
             unrun: input.unrun.clone(),
+            console: binding.as_ref().and_then(|chat| chat.session.console.clone()),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
                 answer_reads: ((input.engine == "openai" || (matches!(input.engine, "opencode" | "agy") && (!input.continuing || web_nudged)))
@@ -1195,7 +1211,8 @@ impl Aether {
                 while !*guard {
                     if let Some(access) = &console {
                         if !access.active() { cancel.store(true, Ordering::SeqCst); }
-                        if access.waiting() { host.idle.renew(); }
+                        // While the user decides, or while a command that was approved works, the silence is not the model's.
+                        if access.waiting() || access.running(super::native_console::COMMAND_LIMIT) { host.idle.renew(); }
                     }
                     if let Some(at) = host.idle.heard() { self.tell_sign(at, &mut told); }
                     if self.stop.load(Ordering::SeqCst)
@@ -1507,6 +1524,7 @@ impl Aether {
                 return NativeOutcome::Done(Ok(text));
             }
         }
+        let worked = console.as_ref().is_some_and(|access| access.worked());
         if let Some(reason) = closing.filter(|_| result.is_err() && !stopped_by_user) {
             if self.has_web_evidence() {
                 if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
@@ -1538,7 +1556,7 @@ impl Aether {
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
                 let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left) && questions.is_empty();
-                let chained = !native_used && allow_nudge && questions.is_empty() && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
+                let chained = allow_nudge && questions.is_empty() && !input.continuing && (worked || host.calls.load(Ordering::SeqCst) > 0) && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
                 if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.read_only_host() {
@@ -1555,6 +1573,7 @@ impl Aether {
                         }
                         tool_results.push(format!("[AETHER] Partial note before remaining steps: {}\n", super::clean(&answer.text, 300)));
                     }
+                    if worked { tool_results.push(TERMINAL_WORKED.to_owned()); }
                     self.publish_tasks(remaining.labels());
                     return NativeOutcome::Continue {
                         tool_results,
@@ -1673,7 +1692,7 @@ impl Aether {
                     && launches.is_empty();
                 let mend = unkept.filter(|sure| {
                     !(*sure == super::promises::Promise::Doubtful && pure_read_only_obs)
-                        && !native_used && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
+                        && allow_nudge && !input.continuing && turn.is_some() && suggestions.is_empty()
                         && self.goes_on_alone() && !self.web_tainted() && matches!(input.gate, backlog::OwnedToolGate::Normal)
                 });
                 if mend.is_none() && unkept == Some(super::promises::Promise::Clear) { said = format!("{said}\n\n{}", super::promises::note(self.server_up())); }

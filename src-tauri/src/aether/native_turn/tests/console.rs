@@ -164,6 +164,50 @@ fn interactive_native_console_skips_extra_permission_but_refuses_terminal_contro
 }
 
 #[test]
+fn work_in_the_provider_terminal_does_not_drop_the_steps_that_are_left() {
+    #[derive(Default)]
+    struct FirstStep(Mutex<Vec<String>>);
+    impl NativeRunner for FirstStep {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("expected interactive chat session");
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _ = Mcp::open(&req.mcp_config).names();
+            let turn = { let mut prompts = self.0.lock().unwrap(); prompts.push(req.prompt.to_owned()); prompts.len() };
+            session.observe("10101010-0011-4111-8212-223344556677");
+            if turn > 1 { return answer("El resumen ya está escrito en resumen.md, con el resultado de la compilación."); }
+            let access = session.console.as_ref().expect("workspace not attached");
+            assert!(access.approve("Bash", "git status", access.folder(), cancel).is_ok());
+            access.opened("call-1");
+            access.closed("call-1");
+            answer("La compilación terminó bien.")
+        }
+    }
+
+    let provider = Envelope::new(&[]);
+    let mut r = rig_with(false, provider.clone());
+    Arc::get_mut(&mut r.aether).expect("fresh Aether fixture").host_access = crate::aether::HostAccess::Interactive;
+    let chat = &r.aether;
+    chat.attach();
+    chat.bind_conversation("tui");
+    chat.assistant.set_claude(provider);
+    chat.assistant.set_engine("claude", false, 1).unwrap();
+    chat.assistant.set_terminals(Arc::new(NoTerminals));
+    let fixture = dispatch::worktree_tests::temp_repo();
+    let folder = workspace::real_path(&fixture.repo).unwrap();
+    r.memory.aether_add_root(&fixture.root.to_string_lossy(), 1).unwrap();
+    chat.set_edits_enabled(true).unwrap();
+    let _console = chat.console_events();
+    let steps = Arc::new(FirstStep::default());
+    let runner = steps.clone();
+    chat.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+    chat.say(&format!("Compila en mi PC el proyecto {}, y luego crea un archivo resumen.md con el resultado", folder.display())).unwrap();
+    let prompts = steps.0.lock().unwrap();
+    assert_eq!(prompts.len(), 2, "the second step of the order is still to do");
+    assert!(prompts[1].contains("You also ran commands in your own terminal") && prompts[1].contains("resumen.md"), "{}", prompts[1]);
+}
+
+#[test]
 fn native_console_first_use_never_overrides_a_saved_denial_or_enables_automation() {
     let (r, _) = saved_chat();
     let chat = &r.aether;

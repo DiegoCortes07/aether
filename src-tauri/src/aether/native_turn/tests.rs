@@ -10,6 +10,7 @@ mod ask_user;
 mod codex_continuity;
 mod console;
 mod message_calls;
+mod provider_terminal;
 mod several_agents;
 mod opencode;
 mod promises;

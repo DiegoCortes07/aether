@@ -656,7 +656,7 @@ mod processes;
 mod operation;
 mod operation_host;
 mod request_policy;
-mod refusal;
+pub(crate) mod refusal;
 pub(crate) mod orders;
 mod promises;
 mod waits;
@@ -5284,6 +5284,7 @@ impl Aether {
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
                         reads.record_plain(call, stamp, &text);
+                        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !text.starts_with("refused: ") { failed_git.acted_by(call); }
                         failed_git.record(call, &text);
                         missing_sessions.record(call, &text);
                         page_brake.record(call, &text);

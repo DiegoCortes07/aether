@@ -589,6 +589,55 @@ fn native_console_refusal_does_not_accept_a_success_result_from_claude() {
     assert!(access.used(), "the refused native permission request must be recorded as used");
 }
 
+/// The fake asks for `input`, sends the host's reason back as the CLI does, and ends with `denials` in its result.
+fn refused_then_done(input: Value, allow: bool, denials: &str) -> (Result<NativeAnswer, AssistantError>, std::sync::Arc<crate::aether::native_console::Access>, Tmp) {
+    let call = json!({"type":"assistant", "message":{"id":"message-1", "content":[{"type":"tool_use", "id":"toolu-1", "name":"Bash", "input":input}]}});
+    let ask = json!({"type":"control_request", "request_id":"request-1", "request":{"subtype":"can_use_tool", "tool_name":"Bash", "tool_use_id":"toolu-1", "input":input}});
+    let body = format!("init(['Bash', 'mcp__aether__echo']); emit({call}); emit({ask});
+      const wait = setInterval(() => {{
+        const line = buf.split('\\n').find(l => l.includes('control_response'));
+        if (!line || !buf.endsWith('\\n')) return;
+        clearInterval(wait);
+        const told = JSON.parse(line).response.response;
+        emit({{type: 'user', message: {{content: [{{type: 'tool_result', tool_use_id: 'toolu-1', is_error: true, content: told.message}}]}}}});
+        done(told.behavior + ' ' + told.message, {{permission_denials: {denials}}});
+      }}, 10);");
+    let (runner, dir, _) = fake_with_args(&body);
+    let access = crate::aether::native_console::Access::fixture(runner.workspace.clone(), allow);
+    let mut session = NativeSession::new(None);
+    session.console = Some(access.clone());
+    let result = runner.run_chat(&request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false), &|_| {}, &session);
+    (result, access, dir)
+}
+
+const OWN_DENIAL: &str = "[{tool_name: 'Bash', tool_use_id: 'toolu-1', tool_input: {}}]";
+
+#[test]
+fn a_command_the_host_refuses_comes_back_with_its_reason_and_the_run_goes_on() {
+    let elsewhere = std::env::temp_dir();
+    for (input, allow, kind) in [
+        (json!({"command":"echo no"}), false, "[state] "),
+        (json!({"command":"npm run dev", "run_in_background":true}), true, "[arguments] "),
+        (json!({"command":"echo x", "env":{"A":"b"}}), true, "[arguments] "),
+        (json!({"command":"echo x", "cwd":elsewhere.to_string_lossy()}), true, "[access] "),
+    ] {
+        let (result, access, _dir) = refused_then_done(input.clone(), allow, OWN_DENIAL);
+        let answer = result.unwrap_or_else(|e| panic!("{input}: {} {}", e.code, e.message));
+        assert!(answer.text.starts_with(&format!("deny refused: {kind}")), "{input}: {}", answer.text);
+        assert_eq!(access.take_refusal(), None, "Claude already has the reason");
+        assert!(!access.worked(), "nothing ran");
+    }
+}
+
+#[test]
+fn a_denial_the_host_did_not_give_still_ends_the_run() {
+    for denials in ["[{tool_name: 'Bash', tool_use_id: 'toolu-9', tool_input: {}}]", "[{tool_name: 'Bash'}]", "'toolu-1'",
+        "[{tool_name: 'Bash', tool_use_id: 'toolu-1'}, {tool_name: 'Write', tool_use_id: 'toolu-9'}]"] {
+        let (result, _, _dir) = refused_then_done(json!({"command":"echo no"}), false, denials);
+        assert_eq!(result.err().map(|e| e.code), Some("tool_use"), "{denials}");
+    }
+}
+
 #[test]
 fn an_ungranted_native_tool_request_fails_closed_without_console_access() {
     let body = format!("init(['Bash', 'mcp__aether__echo']); {}; done('must not be accepted');",
@@ -1498,7 +1547,7 @@ fn warm_pool_supports_console_resumable_and_enforces_fail_closed_console_slot() 
     assert_eq!(spawns.len(), 1, "console_resumable Turn 2 must reuse same live process");
     assert!(!spawns[0]["argv"].as_array().unwrap().iter().any(|a| a == "--no-session-persistence"));
 
-    // Turn 3 with denied console access: fails closed AND immediately evicts worker.
+    // Turn 3 with denied console access: a refused call that comes back as if it had run fails closed AND evicts the worker.
     let listed3 = Arc::new(AtomicBool::new(false));
     runner.watch_listing(&listed3);
     runner.attach_host(TaggedHost::new("c3", None, listed3.clone()));
@@ -1508,7 +1557,7 @@ fn warm_pool_supports_console_resumable_and_enforces_fail_closed_console_slot() 
     s3.console_resumable = true;
     let req3 = request(&config(), 8, Duration::from_secs(15));
     let err = runner.run_chat(&req3, &cancel, &|_| {}, &s3).unwrap_err();
-    assert_eq!(err.code, "permission_denied");
+    assert_eq!(err.code, "tool_use");
     assert!(access3.used());
     assert!(claude_warm_pool().state.lock().unwrap().workers.is_empty(), "denied console turn must evict worker");
 }
