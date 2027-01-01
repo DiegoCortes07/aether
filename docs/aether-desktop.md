@@ -61,6 +61,7 @@ Si Aether no reconoce que hablas del computador, empieza por ahí («usa mi comp
 | **Esc** dos veces | Detiene la tarea. El control sigue abierto. |
 | **Ctrl+Alt+Shift+Retroceso** | Cierra el control desde cualquier aplicación. |
 | **Ctrl+X** en el chat, `/computer para` | Detiene la tarea. Si hay otro agente usando el control, le retira el permiso. |
+| Escribir «para» en el chat | Lo mismo. Si el chat también está trabajando, corta su turno, como Ctrl+X. |
 | `/computer pausa` y `/computer sigue` | Lo deja quieto y lo reanuda. |
 | `/computer off` | Cierra el control. |
 

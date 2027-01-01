@@ -24,7 +24,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use session::Trail;
 #[cfg(test)]
-pub(crate) use tests::at_work;
+pub(crate) use tests::{asks, at_work};
 
 use super::*;
 use aether_desktop::control::Stop;
@@ -378,6 +378,8 @@ impl Aether {
     /// Whether the user is talking to the desktop, so the microphone stays open.
     pub(crate) fn pilot_listens_aloud(&self) -> bool { self.pilot.live().is_some_and(|s| s.listens_aloud()) }
     pub(crate) fn pilot_working(&self) -> bool { self.pilot.live().is_some_and(|s| s.working()) }
+    /// Whether it waits for the user's yes or no.
+    pub(crate) fn pilot_asks(&self) -> bool { self.pilot.live().is_some_and(|s| s.control().reviewing()) }
     /// Whether the user pressed Ctrl+Shift+Space since the last time.
     pub(crate) fn pilot_take_talk(&self) -> bool { self.pilot.live().is_some_and(|s| s.take_talk()) }
     /// What a task asked aloud wants read aloud.

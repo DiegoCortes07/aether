@@ -428,6 +428,31 @@ fn seeing_writing_to_interrupting_and_stopping_an_agent_do_not_wait_for_the_turn
     settle(&mut r.panel);
 }
 
+/// What is typed while the desktop is open is for it, but «para» is Ctrl+X, which stops both.
+#[test]
+fn a_typed_stop_cuts_the_turn_while_the_desktop_is_open() {
+    let mut r = rig_held();
+    let aether = r.panel._backend.as_ref().unwrap().aether.clone();
+    assert_eq!(r.panel.submit("hola"), Submit::Sent);
+    until(&mut r, "the turn reached the model", |r| r.calls() == 1);
+    aether::pilot::at_work(&aether, "ordena mis notas", &[]);
+    assert_eq!(r.panel.submit("para"), Submit::Sent);
+    settle(&mut r.panel);
+    until(&mut r, "the desktop stops too", |_| !aether.pilot_working());
+
+    // Open to talk to it, and with nothing of its own to stop.
+    assert_eq!(r.panel.submit("hola otra vez"), Submit::Sent);
+    until(&mut r, "the next turn reached the model", |r| r.calls() == 2);
+    assert!(aether.pilot_command("on").unwrap().contains("es para el escritorio"));
+    // What it asks comes first: there «para» is the «no».
+    let asked = aether::pilot::asks(&aether);
+    assert_eq!(r.panel.submit("para"), Submit::Sent);
+    assert!(!asked.join().unwrap() && r.panel.busy() && !r.panel.cancelling);
+    assert_eq!(r.panel.submit("para"), Submit::Sent);
+    settle(&mut r.panel);
+    aether.pilot_command("off");
+}
+
 #[test]
 fn the_choice_of_a_launch_closes_the_card_of_a_command_typed_beside_the_turn() {
     use crate::tui::{chat::Card, keys::Question};

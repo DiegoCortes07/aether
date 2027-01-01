@@ -3114,9 +3114,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 }
             }
         }
+        let cuts = halt == Some(Halt::Turn) && self.turn.is_some();
         // While the desktop is open, what the user says is for it, at once and also in the middle of a turn. An image and the
-        // answer to a question of the chat are still the chat's.
-        if images.is_empty() && !self.question_waits() && self._backend.as_ref().is_some_and(|b| b.aether.pilot_hears(text, voice)) {
+        // answer to a question of the chat are still the chat's. So is the word that cuts the turn, which stops the desktop
+        // too, as Ctrl+X does, unless it is the «no» to what the desktop asks.
+        let desktop = self._backend.as_ref().filter(|b| images.is_empty() && !self.question_waits() && (!cuts
+            || b.aether.pilot_asks() && crate::aether::protocol::parse_answer(text) == crate::aether::protocol::Answer::No));
+        if desktop.is_some_and(|b| b.aether.pilot_hears(text, voice)) {
             self.show_desktop_words(text, voice);
             return Submit::Sent;
         }
@@ -3127,7 +3131,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         // A word that only says stop cuts the turn at once, like Ctrl+X. With no turn it answers the card that waits, or is
         // a message like any other.
-        if halt == Some(Halt::Turn) && self.turn.is_some() {
+        if cuts {
             if let Some(origin) = prompt_save { let _ = origin.set(false); }
             self.show_desktop_words(text, voice);
             self.escape();
