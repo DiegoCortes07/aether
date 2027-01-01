@@ -46,7 +46,10 @@ impl Aether {
         let plan = match Plan::read(self, call) { Ok(plan) => plan, Err(why) => return self.refuse(TOOL, &why) };
         let (op, title) = (Op::Operation(Box::new(plan.clone())), plan.activity_label());
         let start = Start { kind: Kind::Operation, title: title.clone(), folder: plan.place(), approved: false, patience: plan.background().then_some(Duration::ZERO) };
-        let told = self.run_job(&op, start, || Ok(Command { diagnostic: plan.diagnostic(true), trace: Some(plan.activity(self)), runner: self.runner.clone(), plan }));
+        let diagnostic = plan.diagnostic(true);
+        let before = (diagnostic.is_none() && !plan.project().as_os_str().is_empty()).then(|| self.own_command_before(plan.project())).flatten();
+        let changes = self.own_command_changes.clone();
+        let told = self.run_job(&op, start, || Ok(Command { diagnostic, trace: Some(plan.activity(self)), runner: self.runner.clone(), plan, before, changes }));
         let (ok, summary, duration, answer) = match told {
             Err(why) => return self.refuse(TOOL, &refusal::of_kind(Because::State, &why)),
             Ok(Told::Running { id, last }) => (true, format!("{id} sigue en marcha"), None, job::goes_on(&id, &title, &last)),
@@ -95,24 +98,28 @@ impl Aether {
     /// Its card is closed by now: nobody waits for it, and its end brings the model back.
     fn start_operation(&self, op: &Op, plan: &Plan) -> Result<String, String> {
         let start = Start { kind: Kind::Operation, title: plan.target(), folder: plan.place(), approved: true, patience: Some(Duration::ZERO) };
-        let told = self.run_job(op, start, || Ok(Command { diagnostic: None, trace: Some(plan.activity(self)), runner: self.runner.clone(), plan: plan.clone() }))?;
+        let told = self.run_job(op, start, || Ok(Command { diagnostic: None, trace: Some(plan.activity(self)), runner: self.runner.clone(), plan: plan.clone(), before: None, changes: self.own_command_changes.clone() }))?;
         let (Told::Running { id, .. } | Told::Ended { id, .. }) = told;
         Ok(format!("Operación registrada. {} Cuando termine, seguiré con tu petición.", processes::controls(&id)))
     }
 }
 
 /// A command as the work of a job. A `diagnostic` needs no shell.
-struct Command { plan: Plan, diagnostic: Option<Diagnostic>, trace: Option<Trace>, runner: Arc<dyn Runner> }
+struct Command { plan: Plan, diagnostic: Option<Diagnostic>, trace: Option<Trace>, runner: Arc<dyn Runner>, before: Option<super::OwnCommandBefore>, changes: Arc<std::sync::Mutex<Vec<super::OwnCommandChange>>> }
 
 impl Work for Command {
     type End = exec::Run;
 
     fn run(&mut self, task: &Running) -> Result<exec::Run, String> {
         let trace = self.trace.take().ok_or("este comando ya se ejecutó")?;
-        Ok(match self.diagnostic.take() {
+        let run = match self.diagnostic.take() {
             Some(diagnostic) => self.plan.look(diagnostic, &*self.runner, trace),
             None => self.plan.execute(&task.stop, trace, &format!("PC · {}", task.id())),
-        })
+        };
+        if let Some(before) = self.before.take() {
+            Aether::own_command_after(before, &*self.runner, &self.changes);
+        }
+        Ok(run)
     }
 
     fn state(&self, end: &Result<exec::Run, String>) -> (bool, String) {

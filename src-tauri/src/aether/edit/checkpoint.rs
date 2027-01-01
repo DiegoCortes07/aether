@@ -356,7 +356,7 @@ pub(crate) fn drop_empty(project: &Path, dirs: &[String]) {
 }
 
 /// Git's hash of each file as it is on disk, in their order.
-fn hash_files(runner: &dyn Runner, project: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+pub(crate) fn hash_files(runner: &dyn Runner, project: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut hashes = Vec::with_capacity(files.len());
     for some in files.chunks(BATCH) {
         let mut args = vec!["hash-object".to_owned(), "--no-filters".to_owned(), "--".to_owned()];

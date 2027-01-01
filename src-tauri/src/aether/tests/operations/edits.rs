@@ -271,3 +271,45 @@ fn the_status_line_counts_every_pending_file_of_the_chat() {
     let files = chat.r.aether.pending_edits(&store, &chat.repo.repo, "interactive").files;
     assert_eq!(files.into_iter().collect::<Vec<_>>(), [(Path::new("README.md").to_path_buf(), 2), (Path::new("nuevo.txt").to_path_buf(), 2)]);
 }
+
+
+/// Only the user's work is the user's: what a formatter, an install or a scaffolder that AETHER ran left in the files is
+/// AETHER's, in those it had edited before and in those that only the command touched.
+#[test]
+fn what_its_own_command_changed_is_not_unsaved_work_of_the_user() {
+    let chat = Chat::new(&[("a.txt", "uno\n"), ("b.txt", "uno\n")]);
+    let format = if cfg!(windows) { "Set-Content a.txt dos; Set-Content b.txt dos" } else { "echo dos > a.txt; echo dos > b.txt" };
+    let steps = [
+        chat.replace("a.txt", "uno", "uno  "),
+        chat.call("run_operation", json!({ "command": format, "purpose": "Dar formato" })),
+        chat.replace("a.txt", "dos", "tres"),
+        chat.replace("b.txt", "dos", "tres"),
+    ];
+    let before = chat.r.prompts().len();
+    *chat.r.seq.replies.lock().unwrap() = steps.iter().map(|step| json!({ "say": "", "calls": [step] }).to_string())
+        .chain([r#"{"say":"Listo."}"#.to_owned()]).collect();
+    chat.r.aether.say("formatea el proyecto y arregla lo que quede").unwrap();
+    let seen = chat.r.prompts().split_off(before).join("\n");
+    assert!(seen.contains("] run_operation -> Operación local: código 0;"), "the command did not run: {seen}");
+    assert!(!seen.contains("dirty_tree"), "{seen}");
+    assert_eq!((chat.read("a.txt").trim(), chat.read("b.txt").trim()), ("tres", "tres"), "{seen}");
+}
+
+/// What the user changed by hand before the command stays theirs, whatever the command did next to it.
+#[test]
+fn what_the_user_had_unsaved_stays_theirs_after_a_command() {
+    let chat = Chat::new(&[("a.txt", "uno\n"), ("b.txt", "uno\n")]);
+    chat.write("b.txt", "lo que estoy escribiendo\n");
+    let format = if cfg!(windows) { "Set-Content a.txt dos" } else { "echo dos > a.txt" };
+    let steps = [
+        chat.call("run_operation", json!({ "command": format, "purpose": "Dar formato" })),
+        chat.replace("b.txt", "escribiendo", "borrando"),
+    ];
+    let before = chat.r.prompts().len();
+    *chat.r.seq.replies.lock().unwrap() = steps.iter().map(|step| json!({ "say": "", "calls": [step] }).to_string())
+        .chain([r#"{"say":"Listo."}"#.to_owned()]).collect();
+    chat.r.aether.say("formatea el proyecto y arregla lo que quede").unwrap();
+    let seen = chat.r.prompts().split_off(before).join("\n");
+    assert!(seen.contains("refused: [permission] dirty_tree"), "{seen}");
+    assert_eq!(chat.read("b.txt"), "lo que estoy escribiendo\n");
+}

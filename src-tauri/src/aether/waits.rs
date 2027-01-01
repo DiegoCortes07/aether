@@ -112,6 +112,7 @@ impl Origin {
 
     /// The conversation it belongs to, for as long as this engine lives and whatever name it takes.
     pub(super) fn chat_id(&self) -> u64 { self.chat }
+    pub(super) fn order_id(&self) -> Option<u64> { (self.order != 0).then_some(self.order) }
 
     /// `resting`, once the job goes on.
     pub(super) fn awake(&self, engine: &Weak<Aether>) -> Self { self.holding(engine, |chat| &chat.live) }

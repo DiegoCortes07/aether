@@ -475,6 +475,21 @@ impl RunOp {
     }
 }
 
+struct OwnCommandBefore {
+    project: PathBuf,
+    conversation: String,
+    order: u64,
+    protected: std::collections::BTreeSet<PathBuf>,
+}
+
+struct OwnCommandChange {
+    project: PathBuf,
+    conversation: String,
+    order: u64,
+    path: PathBuf,
+    hash: String,
+}
+
 /// Things AETHER does itself (not through the terminal host): each is audited before it runs.
 #[derive(Clone)]
 enum Op {
@@ -856,6 +871,8 @@ pub struct Aether {
     read_cursors: crate::assistant::lookups::local::Cursors,
     /// Checkpoint store for per-turn in-place edit backups and `/undo`.
     checkpoints: Mutex<Option<edit::checkpoint::CheckpointStore>>,
+    /// Exact content hashes changed by an interactive command, scoped to its request and project.
+    own_command_changes: Arc<Mutex<Vec<OwnCommandChange>>>,
     handoff_store: Mutex<Option<edit::handoff::HandoffStore>>,
     comparison_state: Mutex<comparison::State>,
     web: Mutex<research::State>,
@@ -2751,7 +2768,7 @@ impl Aether {
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
         let ui_bridge = Arc::new(visible_context::UiBridge::default());
         ui_bridge.set_visual_enabled(assistant.ui_visual_inspect());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), request_scope: Default::default(), steering: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), turn_worktrees_intent: AtomicBool::new(false), turn_hidden_intent: AtomicBool::new(false), projects_cache: Mutex::new(None), chat_media_state: Mutex::new(HashMap::new()), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), orders: Default::default(), told_rules: Default::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), ui_bridge, mcp: mcp_tools::State::default(), computer: Default::default(), pilot: Default::default(), request_scope: Default::default(), steering: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), host_access, #[cfg(test)] restricted_fixture: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), turn_worktrees_intent: AtomicBool::new(false), turn_hidden_intent: AtomicBool::new(false), projects_cache: Mutex::new(None), chat_media_state: Mutex::new(HashMap::new()), user_cut: AtomicUsize::new(0), local_checks: cloud_policy::Requests::default(), cloud_offers: Mutex::default(), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), own_command_changes: Arc::new(Mutex::new(Vec::new())), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), web: Mutex::default(), mission_web_brokers: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), #[cfg(test)] test_web_fallback: Mutex::default(), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), unlaunched: Default::default(), aside: Mutex::new(None), accepting_batch: AtomicBool::new(false), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), forms: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), cloud_warm: Mutex::new(None), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), processes: processes::Registry::default(), native_console: Default::default(), waits: waits::State::default(), orders: Default::default(), told_rules: Default::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] local_fixture_roots: Mutex::new(None), #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] cloud_link: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -3210,6 +3227,56 @@ impl Aether {
         if !self.direct_chat() { return store.reconstruct_ledger(&*self.runner, project, conversation); }
         let pending = store.pending(&*self.runner, conversation, project).unwrap_or_default();
         edit::checkpoint::ledger_of(project, pending.iter())
+    }
+
+
+    /// Local commands do not create /undo entries. Only remember the resulting fingerprints
+    /// while the same typed request is active, never the contents of arbitrary files.
+    fn command_dirty(runner: &dyn Runner, project: &Path) -> Option<std::collections::BTreeSet<PathBuf>> {
+        let mut paths: std::collections::BTreeSet<_> = edit::checkpoint::git_modified_paths(runner, project).ok()?.into_iter().collect();
+        let args = ["ls-files", "--others", "--exclude-standard", "-z"].map(str::to_owned);
+        let (code, untracked) = runner.run_long("git", &args, project).ok()?;
+        if code != 0 { return None; }
+        paths.extend(untracked.split('\0').filter(|path| !path.is_empty()).map(PathBuf::from));
+        Some(paths)
+    }
+
+    fn own_command_before(&self, project: &Path) -> Option<OwnCommandBefore> {
+        if !self.direct_chat() { return None; }
+        let conversation = self.conversation_key()?;
+        let order = self.origin().order_id()?;
+        let pending = self.checkpoint_store()?.pending(&*self.runner, &conversation, project).ok()?;
+        let mut protected = Self::command_dirty(&*self.runner, project)?;
+        // pending() includes only files whose current hash still matches our checkpoint.
+        protected.retain(|path| !pending.iter().any(|f| !f.yours && edit::paths::same_rel_path(&f.path, path))
+            && !self.is_own_command_path(project, &conversation, order, path));
+        Some(OwnCommandBefore { project: project.to_owned(), conversation, order, protected })
+    }
+
+    fn own_command_after(before: OwnCommandBefore, runner: &dyn Runner, changes: &Mutex<Vec<OwnCommandChange>>) {
+        let project = &before.project;
+        let Some(dirty) = Self::command_dirty(runner, project) else { return };
+        let paths: Vec<_> = dirty.into_iter().filter(|path| {
+            !before.protected.contains(path) && !Self::is_secret_or_unsafe_for_audit(&path.to_string_lossy())
+                && std::fs::symlink_metadata(project.join(path)).is_ok_and(|m| m.is_file())
+                && workspace::real_path(&project.join(path)).is_ok_and(|full| full.starts_with(project))
+        }).take(2_000).collect();
+        let Ok(hashes) = edit::checkpoint::hash_files(runner, project, &paths) else { return };
+        let mut saved = changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (path, hash) in paths.into_iter().zip(hashes) {
+            saved.retain(|entry| !(entry.project == *project && entry.conversation == before.conversation
+                && entry.order == before.order && edit::paths::same_rel_path(&entry.path, &path)));
+            saved.push(OwnCommandChange { project: project.clone(), conversation: before.conversation.clone(), order: before.order, path, hash });
+        }
+        let excess = saved.len().saturating_sub(2_000);
+        saved.drain(..excess);
+    }
+
+    fn is_own_command_path(&self, project: &Path, conversation: &str, order: u64, path: &Path) -> bool {
+        let saved = self.own_command_changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter().find(|entry| entry.project == project && entry.conversation == conversation
+                && entry.order == order && edit::paths::same_rel_path(&entry.path, path)).map(|entry| entry.hash.clone());
+        saved.is_some_and(|hash| edit::checkpoint::hash_file(&*self.runner, project, path).is_ok_and(|current| current == hash))
     }
 
     /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
@@ -8758,7 +8825,9 @@ impl Aether {
 
         // What Git does not track and this chat did not write is the user's too.
         let untracked = (direct && !creating && !tracked).then(|| canon_rel.clone());
-        let user_dirty: std::collections::BTreeSet<PathBuf> = modified.into_iter().chain(untracked).filter(|p| own(p).is_none()).collect();
+        let order = direct.then(|| self.origin().order_id()).flatten();
+        let user_dirty: std::collections::BTreeSet<PathBuf> = modified.into_iter().chain(untracked)
+            .filter(|p| own(p).is_none() && !order.is_some_and(|id| self.is_own_command_path(&project, &conversation, id, p))).collect();
 
         let terminals = self.snapshot.get().terminals;
         let live_agents = edit::live_agents_in_project(&project, &terminals);
