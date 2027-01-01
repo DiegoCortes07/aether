@@ -734,7 +734,17 @@ pub(super) fn is_sha(s: &str) -> bool {
 
 pub(in crate::aether) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    match runner.run("git", &owned, dir)? {
+    answer(args, runner.run("git", &owned, dir)?)
+}
+
+/// The same when the answer may have a line for each file of the project.
+pub(in crate::aether) fn git_long(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    answer(args, runner.run_long("git", &owned, dir)?)
+}
+
+fn answer(args: &[&str], ended: (i32, String)) -> Result<String, String> {
+    match ended {
         (0, out) => Ok(out),
         (_, out) => {
             let sub = args

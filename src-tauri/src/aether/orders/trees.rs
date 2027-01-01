@@ -4,7 +4,7 @@
 use super::driver::{Landed, Merged, Snag};
 use super::model::{Aim, Problem, Tip, Tree};
 use super::stopped::Left;
-use crate::aether::compute::auto::delivery::{advance_branch, branch_tip, conflicted_files, git, git_with_identity, is_ancestor, Advance};
+use crate::aether::compute::auto::delivery::{advance_branch, branch_tip, conflicted_files, git, git_long, git_with_identity, is_ancestor, Advance};
 use crate::aether::dispatch::worktree;
 use crate::aether::workspace::{worktree_project, Runner};
 use std::path::{Path, PathBuf};
@@ -55,9 +55,9 @@ pub(super) fn name(runner: &dyn Runner, repo: &Path, from: Option<&str>, title: 
     plan(&slug).or_else(|why| if why.starts_with("ya existe la carpeta") { plan(&worktree::slugify(&format!("{id} {title}"))) } else { Err(why) })
 }
 
-/// What no commit of that folder holds. Git puts its own warnings among them.
+/// What no commit of that folder holds; a new folder is one line, whatever it has inside. Git puts its own warnings among them.
 fn loose(runner: &dyn Runner, path: &Path) -> Result<Vec<String>, Snag> {
-    let list = git(runner, path, &["status", "--porcelain", "--untracked-files=all"]).map_err(local)?;
+    let list = git_long(runner, path, &["status", "--porcelain", "--untracked-files=normal"]).map_err(local)?;
     Ok(list.lines().filter_map(|line| {
         let (state, file) = (line.get(..3)?, line.get(3..)?);
         let listed = state.ends_with(' ') && state != "   " && state[..2].bytes().all(|c| b" MTADRCU?!".contains(&c));
@@ -80,7 +80,7 @@ pub(super) fn carry(runner: &dyn Runner, from: &Tree, to: &Tree) -> Result<bool,
     let here = folder(to);
     let run = |args: &[&str]| git(runner, &here, args).map_err(local);
     // Git reads the files of the other folder with the index of this one.
-    run(&[&format!("--work-tree={}", from.path), "add", "--all"])?;
+    git_long(runner, &here, &[&format!("--work-tree={}", from.path), "add", "--all"]).map_err(local)?;
     let written = run(&["write-tree"])?;
     let content = written.lines().map(str::trim).rfind(|line| worktree::is_commit_id(line)).ok_or_else(|| local("no pude leer lo que el otro agente dejó sin commit"))?;
     // Back to the commit, then on to what was read: that is what writes the files here, and removes the ones it removed.
@@ -125,11 +125,11 @@ fn tidy(runner: &dyn Runner, repo: &Path, tree: &Tree) -> Result<(), Snag> {
         if age < LOCK_IS_OLD { return Err(Snag::Busy("Git todavía trabaja en la carpeta del encargo".into())); }
         std::fs::remove_file(&lock).map_err(|e| local(e.to_string()))?;
     }
-    let changes = git(runner, &path, &["status", "--porcelain", "--untracked-files=all"]).map_err(local)?;
+    let changes = git_long(runner, &path, &["status", "--porcelain", "--untracked-files=normal"]).map_err(local)?;
     let joining = aether_worktrees::status::operation_in(&path).is_some();
     if changes.trim().is_empty() && !joining { return Ok(()); }
     if !changes.trim().is_empty() {
-        git(runner, &path, &["add", "--all"]).map_err(local)?;
+        git_long(runner, &path, &["add", "--all"]).map_err(local)?;
         let kept = git_with_identity(runner, &path, &["stash", "create", "AETHER: un encargo que se cortó"]).map_err(local)?;
         // Nothing to keep when the join had only come to what the branch already has.
         if let Some(sha) = kept.lines().map(str::trim).rfind(|line| worktree::is_commit_id(line)) {
@@ -138,7 +138,7 @@ fn tidy(runner: &dyn Runner, repo: &Path, tree: &Tree) -> Result<(), Snag> {
         }
     }
     git(runner, &path, &["reset", "--hard", "HEAD"]).map_err(local)?;
-    git(runner, &path, &["clean", "-fd"]).map(|_| ()).map_err(local)
+    git(runner, &path, &["clean", "-fdq"]).map(|_| ()).map_err(local)
 }
 
 /// Joins a commit into the order's own branch. What clashes leaves it as it was.
@@ -178,7 +178,8 @@ pub(super) fn strays(runner: &dyn Runner, repo: &Path, branch: &str, starts: &[S
 pub(super) fn land(runner: &dyn Runner, repo: &Path, aim: &Aim) -> Result<Landed, Snag> {
     let tip = end_of(runner, repo, &aim.branch)?;
     if is_ancestor(runner, repo, &aim.to, &tip).map_err(local)? { return Ok(Landed::Yes); }
-    if tip != aim.from { return Ok(Landed::Moved); }
+    // What passed may lack commits of that branch: they came while it was checked, or it was joined for another branch.
+    if tip != aim.from || !is_ancestor(runner, repo, &tip, &aim.to).map_err(local)? { return Ok(Landed::Moved); }
     match advance_branch(runner, repo, &aim.branch, &aim.from, &aim.to).map_err(local)? {
         Advance::Done => Ok(Landed::Yes),
         Advance::Moved => Ok(Landed::Moved),

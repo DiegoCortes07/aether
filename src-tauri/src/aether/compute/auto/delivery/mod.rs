@@ -28,7 +28,7 @@ pub(super) mod store;
 pub(in crate::aether::compute::auto) mod tests;
 
 /// The Git of a delivery, which the orders of the chat join and move their branches with.
-pub(in crate::aether) use candidate::{branch_tip, conflicted_files, git, git_with_identity, is_ancestor};
+pub(in crate::aether) use candidate::{branch_tip, conflicted_files, git, git_long, git_with_identity, is_ancestor};
 pub(in crate::aether) use integrate::{advance_branch, Advance};
 pub(in crate::aether::compute) use loop_runner::{
     cancel_delivery, delivery_files, delivery_owned_run_ids, delivery_status, find_delivery,

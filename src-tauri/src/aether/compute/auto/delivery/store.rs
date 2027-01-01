@@ -17,6 +17,9 @@ use std::path::PathBuf;
 const CHANGED: &str = "la entrega cambió en otra ventana; vuelve a consultarla";
 const INVALID: &str = "no se pudo leer el registro de entregas en la nube";
 const NOT_FOUND: &str = "no encuentro esa entrega en la nube en este proyecto";
+const ACTIVE: &str = "phase NOT IN ('completed','preserved_on_branch','failed','cancelled')";
+/// Why a delivery that another process or window goes on with is not taken up here.
+const FOLLOWED: &str = "otra ventana ya está siguiendo esta entrega en la nube";
 
 /// Immutable Delivery Contract pinned at upfront user confirmation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,19 +272,9 @@ pub(super) fn create(
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("{INVALID}: {e}"))?;
-    let active: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM compute_deliveries
-             WHERE project_id=?1 AND phase NOT IN ('completed','preserved_on_branch','failed','cancelled')",
-            [project_id],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("{INVALID}: {e}"))?;
-    if active > 0 {
-        return Err(
-            "ya hay una entrega en la nube en curso en este proyecto; consulta su estado o cancélala antes de iniciar otra"
-                .into(),
-        );
+    let sources = contract.included_branches.iter().map(|source| source.branch.as_str());
+    if let Some(why) = in_the_way(&tx, project_id, &contract.target_branch, sources)? {
+        return Err(why);
     }
     tx.execute(
         "INSERT INTO compute_deliveries
@@ -303,6 +296,33 @@ pub(super) fn create(
     .map_err(|e| format!("{INVALID}: {e}"))?;
     tx.commit().map_err(|e| format!("{INVALID}: {e}"))?;
     lookup(db, project_id, delivery_id)
+}
+
+/// Why a delivery of these branches cannot start yet: another one of the project that goes on has one of them. Two that
+/// share none move nothing of each other.
+pub(super) fn in_the_way<'a>(
+    conn: &Connection,
+    project_id: &str,
+    target: &'a str,
+    sources: impl Iterator<Item = &'a str>,
+) -> Result<Option<String>, String> {
+    let wanted: std::collections::HashSet<&str> = sources.chain([target]).collect();
+    let mut stmt = conn
+        .prepare(&format!("SELECT delivery_id, contract_json FROM compute_deliveries WHERE project_id=?1 AND {ACTIVE}"))
+        .map_err(|e| format!("{INVALID}: {e}"))?;
+    let mut rows = stmt.query([project_id]).map_err(|e| format!("{INVALID}: {e}"))?;
+    while let Some(row) = rows.next().map_err(|e| format!("{INVALID}: {e}"))? {
+        let text = |at: usize| row.get::<_, String>(at).map_err(|e| format!("{INVALID}: {e}"));
+        let (id, contract) = (text(0)?, text(1)?);
+        let contract: DeliveryContract = serde_json::from_str(&contract).map_err(|e| format!("{INVALID}: {e}"))?;
+        let held = contract.included_branches.iter().map(|source| source.branch.as_str()).chain([contract.target_branch.as_str()]);
+        if let Some(branch) = held.into_iter().find(|branch| wanted.contains(branch)) {
+            return Ok(Some(format!(
+                "ya hay una entrega en la nube en curso con la rama «{branch}» ({id:.8}); consúltala o cancélala antes de lanzar otra"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn lookup(db: &Store, project_id: &str, prefix: &str) -> Result<DeliveryRecord, String> {
@@ -494,5 +514,13 @@ pub(super) fn lock_delivery(db: &Store, delivery_id: &str) -> Result<PrivateLock
         return Err(private::UNSAFE.into());
     }
     private::lock(&db.dir.join(format!(".delivery-{delivery_id}.lock")))
-        .map_err(|_| "otra ventana ya está siguiendo esta entrega en la nube".into())
+        .map_err(|_| FOLLOWED.into())
 }
+
+/// Whether some process goes on with it now. One that took it only to look gives it back at once.
+pub(super) fn followed(db: &Store, delivery_id: &str) -> bool {
+    lock_delivery(db, delivery_id).is_err_and(|why| why == FOLLOWED)
+}
+
+/// Whether that is the reason why it was not taken up.
+pub(super) fn is_followed(why: &str) -> bool { why == FOLLOWED }

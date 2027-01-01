@@ -271,8 +271,8 @@ pub enum Errand {
     Task,
     /// To join a branch that clashes with what the order already has.
     Merge { branch: String, sha: String, files: Vec<String> },
-    /// To make a check pass.
-    Fix { check: String, output: String },
+    /// To make a check pass. `slow`: nothing says that the code is wrong, and it was cut by its time limit again and again.
+    Fix { check: String, output: String, #[serde(default)] slow: bool },
 }
 
 /// A check that was started, over which commit.
@@ -326,6 +326,8 @@ pub enum Problem {
     Conflict,
     /// A check said no.
     Failed,
+    /// A check was cut by its time limit: it said nothing.
+    Slow,
     /// The machine, the way to it or what runs there.
     Cloud,
     /// The target went on while this was being checked.
@@ -346,6 +348,7 @@ impl Problem {
             Self::Launch => "no arrancó",
             Self::Conflict => "choque entre ramas",
             Self::Failed => "falló",
+            Self::Slow => "tardó demasiado",
             Self::Cloud => "falló la nube",
             Self::Moved => "la rama de destino avanzó",
             Self::Local => "falló en este PC",
@@ -824,6 +827,10 @@ impl Order {
     /// As if nothing had failed yet, with what the user adds.
     fn try_again(&mut self, at: usize, advice: &str, now: u64) {
         let step = &mut self.steps[at];
+        // What they say of a check that never ends is for somebody who can look at it: the check alone would be cut again.
+        if let Some(slow) = step.troubles.iter().find(|trouble| trouble.problem == Problem::Slow && !advice.trim().is_empty()) {
+            step.todo = Some(Errand::Fix { check: slow.about.clone(), output: slow.said.clone(), slow: true });
+        }
         step.troubles.clear();
         step.note.clear();
         (step.question, step.not_before_ms) = (None, 0);

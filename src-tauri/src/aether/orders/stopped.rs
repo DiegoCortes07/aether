@@ -50,7 +50,7 @@ pub fn closed(errand: &Errand, left: &Left, text: &str, asks: bool) -> Look {
         Close::Nothing(why) if why.is_empty() => return Look::Unfinished("dijo que no cambió nada, sin decir por qué".to_owned()),
         Close::Nothing(why) if gave_up(why) => return Look::Unfinished(format!("no cambió nada: {}", cut(why, REASON_CHARS))),
         // Nothing to change is a result too. One that was sent to repair something has to change something.
-        Close::Nothing(_) if *errand == Errand::Task => {}
+        Close::Nothing(_) if matches!(errand, Errand::Task | Errand::Fix { slow: true, .. }) => {}
         _ if left.head == left.base => return Look::Unfinished("no dejó ningún commit en su rama".to_owned()),
         _ => {}
     }

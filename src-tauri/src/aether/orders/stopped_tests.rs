@@ -63,7 +63,7 @@ fn nothing_to_change_is_a_result_when_it_says_why() {
     assert!(missing(none(&Errand::Task, "SIN CAMBIOS")).contains("sin decir por qué"));
     assert!(missing(none(&Errand::Task, "SIN CAMBIOS: no pude leer el repositorio")).contains("no pude leer"));
     // Whoever was sent to repair something has to repair it.
-    let fix = Errand::Fix { check: "tests".into(), output: String::new() };
+    let fix = Errand::Fix { check: "tests".into(), output: String::new(), slow: false };
     assert!(missing(none(&fix, "SIN CAMBIOS — la prueba ya pasaba")).contains("ningún commit"));
 }
 

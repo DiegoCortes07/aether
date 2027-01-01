@@ -408,7 +408,8 @@ impl Crew {
                 Ok(Some(end)) if end != start(order, run) => Look::Ready(end),
                 _ => Look::Gone { fault: true },
             },
-            Err(Snag::Busy(why) | Snag::Yours(why) | Snag::Trouble { said: why, .. }) => Look::Unseen(why),
+            Err(Snag::Busy(why) | Snag::Yours(why)) => Look::Unseen(why),
+            Err(Snag::Trouble { said, .. }) => Look::Unread(said),
         }
     }
 

@@ -170,7 +170,7 @@ fn advance(repo: &Checkout<'_>, r: &Record, old: &Mark, tree: &str, generation: 
     if tip.len() != 40 || !tip.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(UNSAFE.into()); }
     worktree::registered(runner, &plan)?;
     // status alone hides skip-worktree and assume-unchanged entries.
-    let tracked = git(runner, &plan.path, &["ls-files", "-v", "-z"])?;
+    let tracked = delivery::git_long(runner, &plan.path, &["ls-files", "-v", "-z"])?;
     if tracked.split_terminator('\0').any(|entry| !entry.starts_with("H ")) { return Err(UNSAFE.into()); }
     clean_at(runner, &plan.path, parent)?;
     if git(runner, &plan.path, &["symbolic-ref", "HEAD"])?.trim() != format!("refs/heads/{}", plan.branch) {

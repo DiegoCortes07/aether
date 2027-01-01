@@ -69,6 +69,8 @@ pub enum Look {
     Never,
     /// It cannot be seen now.
     Unseen(String),
+    /// It ended, and Git could not say what it left.
+    Unread(String),
 }
 
 /// What somebody else says of the work of an agent, compared with what was asked.
@@ -93,6 +95,8 @@ pub enum Checking {
     Going(String),
     Passed(Report),
     Failed { check: String, output: String },
+    /// It was cut by its time limit, which says nothing of the code.
+    Slow { check: String, said: String },
     /// It was started and is not there any more. `fault`: and not because the PC went off.
     Lost { fault: bool },
     /// The project says nothing of how it is checked.
@@ -273,7 +277,7 @@ fn crew(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Crew, Hal
     }
     works(order, at, &mut run);
     let goes = |order: &mut Order, note: String| { order.steps[at].note = note; Ok(Crew::Busy(Next::In(AGENT_MS))) };
-    if !matches!(look, Look::Asks { .. } | Look::Unseen(_)) {
+    if !matches!(look, Look::Asks { .. } | Look::Unseen(_) | Look::Unread(_)) {
         // It goes on, so what it asked was answered: here, or by the user in its terminal.
         let step = &mut order.steps[at];
         if step.state == State::Asking { (step.state, step.question) = (State::Working, None); }
@@ -289,6 +293,7 @@ fn crew(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Crew, Hal
     match look {
         Look::Busy(note) => goes(order, note),
         Look::Unseen(why) => goes(order, why),
+        Look::Unread(said) => trouble(order, at, world, Snag::new(Problem::Local, "", said)).map(Crew::Busy),
         Look::Asks { what, here } => {
             if run.asked.as_ref() != Some(&what) {
                 let (now, title) = (world.now(), order.steps[at].title.clone());
@@ -438,6 +443,8 @@ fn hire(order: &mut Order, at: usize, world: &mut dyn World, errand: Errand) -> 
 fn join(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Halt> {
     if let Some(next) = with_strays(order, at, world)? { return Ok(next); }
     if order.tree.is_none() {
+        // From what the order before this one leaves there.
+        if let Err(snag) = world.turn_to_land(order) { return trouble(order, at, world, snag); }
         match world.plant(order) {
             Ok(tree) => { order.tree = Some(tree); world.save(order)?; }
             Err(snag) => return trouble(order, at, world, snag),
@@ -556,7 +563,19 @@ fn check(order: &mut Order, at: usize, world: &mut dyn World) -> Result<Next, Ha
                 return Ok(Next::Never);
             };
             note(order, at, world.now(), Problem::Failed, &format!("{check}; lo arregla un agente"), n);
-            hire(order, at, world, Errand::Fix { check, output })
+            hire(order, at, world, Errand::Fix { check, output, slow: false })
+        }
+        Ok(Checking::Slow { check, said }) => {
+            *kept = None;
+            match step.again(Problem::Slow, &check, &said) {
+                // What it built so far is still there, and that may be enough.
+                Some(1) => { note(order, at, world.now(), Problem::Slow, "la lanzo otra vez", 1); Ok(Next::Now) }
+                Some(n) if n < TRIES => {
+                    note(order, at, world.now(), Problem::Slow, "un agente mira por qué", n);
+                    hire(order, at, world, Errand::Fix { check, output: said, slow: true })
+                }
+                _ => { give_up(order, at, world.now(), Problem::Slow); Ok(Next::Never) }
+            }
         }
         // One that waits for its turn is still the same one.
         Err(snag) => { if matches!(snag, Snag::Trouble { .. }) { *kept = None; } trouble(order, at, world, snag) }

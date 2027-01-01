@@ -4,7 +4,7 @@
 
 use super::{
     candidate::{
-        branch_tip, check_target_worktree_ready, git, git_with_identity, is_ancestor,
+        branch_tip, check_target_worktree_ready, git, git_long, git_with_identity, is_ancestor,
         unpin_delivery_refs, verify_candidate_ancestry,
     },
     store::DeliveryRecord,
@@ -41,7 +41,7 @@ pub(in crate::aether) enum Advance {
     Failed(String),
 }
 
-/// Moves `branch` from `from` to `to`, which descends from it, together with the folder where it is checked out if
+/// Moves `branch` from `from` to `to`, which has to descend from it, together with the folder where it is checked out if
 /// there is one. Never forces, stashes, rebases or overwrites anything.
 pub(in crate::aether) fn advance_branch(
     runner: &dyn crate::aether::workspace::Runner,
@@ -50,7 +50,8 @@ pub(in crate::aether) fn advance_branch(
     from: &str,
     to: &str,
 ) -> Result<Advance, String> {
-    if branch_tip(runner, root, branch)?.as_deref() != Some(from) {
+    // What `from` has and `to` lacks would be in no branch any more.
+    if branch_tip(runner, root, branch)?.as_deref() != Some(from) || !is_ancestor(runner, root, from, to)? {
         return Ok(Advance::Moved);
     }
     // Locate whether the branch is checked out in any worktree.
@@ -241,7 +242,7 @@ fn ensure_target_worktree_safe(
         return Err(format!("HEAD cambió ({:.7} -> {:.7})", expected_base, head));
     }
     // Check ls-files -v -z for hidden skip-worktree / assume-unchanged flags.
-    let tracked = git(runner, base_wt, &["ls-files", "-v", "-z"])?;
+    let tracked = git_long(runner, base_wt, &["ls-files", "-v", "-z"])?;
     if tracked.split_terminator('\0').any(|entry| !entry.starts_with("H ")) {
         return Err("hay entradas marcadas con skip-worktree o assume-unchanged".into());
     }

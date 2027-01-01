@@ -192,6 +192,8 @@ enum Reply { Note(String), Ended(Verdict) }
 enum Verdict {
     Passed(Vec<Checked>),
     Failed { check: String, output: String },
+    /// It was cut by its time limit.
+    Slow { check: String, said: String },
     Nothing,
     /// The folder is not at that commit any more.
     Moved,
@@ -206,6 +208,7 @@ impl Verdict {
         match self {
             Self::Passed(checks) => Ok(Checking::Passed(Report { commit: job.commit.clone(), checks, files: Vec::new() })),
             Self::Failed { check, output } => Ok(Checking::Failed { check, output }),
+            Self::Slow { check, said } => Ok(Checking::Slow { check, said }),
             Self::Nothing => Ok(Checking::Nothing),
             Self::Moved => Ok(Checking::Lost { fault: false }),
             Self::Broken(why) => Err(local(why)),
@@ -376,10 +379,11 @@ fn failed(result: &StepResult, plan: &Plan) -> Verdict {
     let check = result.step.command_line();
     // It was not the code: the program is not there, or its folder.
     if result.status == StepStatus::Failed && result.exit_code.is_none() { return Verdict::Broken(result.output_tail.clone()); }
-    let mut lines = vec![match result.exit_code {
-        Some(code) => format!("Salió con el código {code}."),
-        None => format!("Tardó más de {} minutos y se cortó.", plan.timeout.as_secs() / 60),
-    }];
+    if result.status == StepStatus::TimedOut {
+        let said = match plan.timeout.as_secs() { secs if secs % 60 == 0 => format!("{} min", secs / 60), secs => format!("{secs} s") };
+        return Verdict::Slow { check, said: format!("pasó de {said} y se cortó") };
+    }
+    let mut lines: Vec<String> = result.exit_code.map(|code| format!("Salió con el código {code}.")).into_iter().collect();
     if !result.failed_tests.is_empty() {
         let more = result.failed_tests.len().saturating_sub(MOST_TESTS);
         let more = if more > 0 { format!(" y {more} más") } else { String::new() };

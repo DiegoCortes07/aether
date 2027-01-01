@@ -60,14 +60,6 @@ pub(in crate::aether::compute) fn prepare_delivery(
     machines::initialize(&db.conn)?;
     delivery_store::initialize(&db.conn)?;
 
-    if let Some(existing) = delivery_store::open(db, project)?.into_iter().next() {
-        return Err(format!(
-            "ya hay una entrega en la nube en curso ({:.8} · {}); consúltala o cancélala antes de lanzar otra",
-            existing.delivery_id,
-            existing.state.phase.label_es(),
-        ));
-    }
-
     // Normalize platforms (default: both Windows + Linux).
     let mut platforms = Vec::new();
     let requested_platforms = if req.platforms.is_empty() {
@@ -121,6 +113,10 @@ pub(in crate::aether::compute) fn prepare_delivery(
 
     // Resolve target branch + 1..N source branches read-only.
     let resolved = resolve_sources(repo, req)?;
+    let sources = resolved.included_branches.iter().map(|source| source.branch.as_str());
+    if let Some(why) = delivery_store::in_the_way(&db.conn, project, &resolved.target_branch, sources)? {
+        return Err(why);
+    }
 
     // Ensure at least target or one included branch carries scripts/verify.mjs.
     let has_script = repo.holds(&resolved.target_base_sha, SCRIPT)
