@@ -2,10 +2,17 @@
 //! that the rest of it already knows how to handle. An order outlives the window that started it: the user may go on with
 //! something else, close the program or turn the PC off.
 //!
-//! `model` is what an order is made of and what the user may do with it; `driver` moves it one look at a time over a
-//! `World`, which a test can stop anywhere; `says` is every text.
+//! `model` is what an order is made of and what the user may do with it; `words` reads what they allowed from what they
+//! typed; `driver` moves it one look at a time over a `World`, which a test can stop anywhere; `says` is every text.
 mod driver;
 #[cfg(test)]
 mod driver_tests;
 mod model;
 mod says;
+mod words;
+#[cfg(test)]
+mod words_tests;
+
+pub(crate) use model::{Command, Order, Status, Telling};
+#[cfg(test)]
+pub(crate) use model::{Asks, Grant, Hire, Job, Land, Place, Reply};

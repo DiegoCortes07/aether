@@ -330,6 +330,14 @@ fn classify_request_shape(request: &str) -> RequestShape<'_> {
     RequestShape::Plain(trimmed)
 }
 
+/// What the user tells AETHER to do, without the material pasted with it. `None`: all of it is a document.
+pub(super) fn instruction(request: &str) -> Option<&str> {
+    match classify_request_shape(request) {
+        RequestShape::Plain(text) | RequestShape::WithMaterial { instruction: text } => Some(text),
+        RequestShape::PastedDocument => None,
+    }
+}
+
 /// Only explicit sequence markers divide a request; numbers elsewhere (such as «crea 2 agentes») do not.
 pub(super) fn split_chained_request(request: &str) -> Vec<String> {
     match classify_request_shape(request) {
