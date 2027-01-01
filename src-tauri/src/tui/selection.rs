@@ -44,6 +44,8 @@ pub(crate) struct Selection {
     held: bool,
     /// The press was beside the transcript, on the chat's border or margins: a click there is on no message.
     beside: bool,
+    /// What floats over the transcript: the rows go on under it, but its cells are not theirs.
+    over: Option<Rect>,
 }
 
 fn line_text(line: &ratatui::text::Line<'_>) -> String {
@@ -85,7 +87,7 @@ fn anchor_intact(old: &[ratatui::text::Line<'static>], new: &[ratatui::text::Lin
 impl Selection {
     /// A selection anchored at `at`, still empty.
     pub(crate) fn new(at: Position) -> Self {
-        Self { anchor: at, head: at, bounds: None, logical: None, composer: None, held: true, beside: false }
+        Self { anchor: at, head: at, bounds: None, logical: None, composer: None, held: true, beside: false, over: None }
     }
 
     /// A selection anchored inside the chat composer's editable draft.
@@ -100,6 +102,7 @@ impl Selection {
             composer: Some(Composer { layout, anchor: pt, head: pt, dragged: false }),
             held: true,
             beside: false,
+            over: None,
         }
     }
 
@@ -172,6 +175,9 @@ impl Selection {
         }
     }
 
+    /// `over` floats over the transcript in this frame: nothing is marked there. What is under it is copied all the same.
+    pub(crate) fn covered(&mut self, over: Option<Rect>) { self.over = over; }
+
     /// Moves the free end to `to`; true when it moved.
     pub(crate) fn extend(&mut self, to: Position) -> bool {
         if let Some(comp) = &mut self.composer {
@@ -238,7 +244,7 @@ impl Selection {
         if let (Some(log), Some(area)) = (&self.logical, self.bounds) {
             let point = (log.top + usize::from(p.y - area.y), p.x - area.x);
             return point >= log.anchor.min(log.head) && point <= log.anchor.max(log.head)
-                && point.0 < log.rows.len();
+                && point.0 < log.rows.len() && !self.over.is_some_and(|over| over.contains(p));
         }
         let (start, end) = self.ordered();
         if p.y < start.y || p.y > end.y {
@@ -381,6 +387,26 @@ mod transcript_tests {
             }
             assert_eq!(count, cells);
         }
+    }
+
+    #[test]
+    fn what_floats_over_the_transcript_is_not_marked_and_what_is_under_it_is_copied() {
+        let area = Rect::new(2, 1, 4, 3);
+        let rows = std::rc::Rc::new(["abcd", "efgh", "ijkl"].map(ratatui::text::Line::from).to_vec());
+        let mut selection = Selection::beside(Position::new(2, 1), area);
+        selection.bind(rows, 0);
+        selection.extend(Position::new(5, 3));
+        let marked = |selection: &Selection| {
+            let mut painted = Buffer::empty(Rect::new(0, 0, 8, 5));
+            selection.paint(&mut painted);
+            (0..5u16).flat_map(|y| (0..8u16).map(move |x| (x, y))).filter(|at| painted[*at].modifier.contains(Modifier::REVERSED)).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&selection).len(), 12);
+        selection.covered(Some(Rect::new(4, 1, 2, 2)));
+        assert_eq!(marked(&selection), [(2, 1), (3, 1), (2, 2), (3, 2), (2, 3), (3, 3), (4, 3), (5, 3)]);
+        assert_eq!(selection.transcript_text(usize::MAX).as_deref(), Some("abcd\nefgh\nijkl"));
+        selection.covered(None);
+        assert_eq!(marked(&selection).len(), 12, "once it goes away");
     }
 
     #[test]

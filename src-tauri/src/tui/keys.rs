@@ -206,6 +206,10 @@
 //!    pasted text is an answer in the user's words (`FormPaste`), and the line break a paste ends with answers nothing.
 //!    Two or three keys that come together are quick typing, not a paste.
 //!
+//! 28. The list of the orders in the chat (`chat::orders`): Ctrl+T opens and closes it from navigation and the input alike,
+//!    whatever is being written there, also with the history search or the form of rule 27 on screen. It never takes the
+//!    focus nor any other key. A modal, the secret entry, the radar filter and the chat search keep it for themselves.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -421,6 +425,8 @@ pub(crate) enum Action {
     ToggleDetail,
     ToggleMergeActivity,
     DraftMergeAction,
+    /// Ctrl+T (rule 28).
+    ToggleOrders,
     /// Mouse (T18b, S25): a click on tree line `line` of the radar selects it; `fold` (a click on a project header's own
     /// text) also folds or unfolds its group, like Space.
     Pick { line: usize, fold: bool },
@@ -1486,6 +1492,9 @@ impl State {
             && matches!(key.code, KeyCode::Char('x' | 'X'))
         {
             return Action::CancelTurn;
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('t' | 'T')) {
+            return if key.kind == KeyEventKind::Press { Action::ToggleOrders } else { Action::None };
         }
         if self.form_takes(key) {
             return if self.burst_break { Action::None } else { Action::Form(key) };

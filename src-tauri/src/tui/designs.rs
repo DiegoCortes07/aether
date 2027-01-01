@@ -160,11 +160,6 @@ fn cells_of(area: Rect, x: i32, y: i32, width: i32, height: i32) -> Option<Rect>
     (left < right && top < bottom).then(|| Rect::new(area.x + left as u16, area.y + top as u16, (right - left) as u16, (bottom - top) as u16))
 }
 
-/// The inside of the chat, given one cell larger on every side (`panels`).
-fn chat_inside(p: &layout::Panels) -> Rect {
-    theme::block(AETHER_TITLE).inner(p.aether)
-}
-
 /// The list of agents over the right side of the chat `aether`, where the design has no column for it: only while the
 /// keys move in it, and never in concentration. It leaves the row of the answer's actions, the last one, free.
 fn floating(aether: Rect, chat: bool) -> Rect {
@@ -186,7 +181,11 @@ fn render_floating(frame: &mut Frame, view: &View) {
 
 /// The conversation.
 fn render_chat(frame: &mut Frame, view: &View) {
-    if let Some(panel) = view.panel { chat::render(frame, chat_inside(view.p), panel); }
+    if let Some(panel) = view.panel {
+        let inside = chat_inside(view.p);
+        let taken = if layout::floats(view.p) { inside.right().saturating_sub(view.p.radar.x) } else { 0 };
+        chat::render_beside(frame, inside, panel, taken);
+    }
     render_modes(frame, Rect { height: 1, ..view.p.aether }, view.panel);
 }
 

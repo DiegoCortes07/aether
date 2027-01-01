@@ -14,7 +14,9 @@
 //!    chat `WHEEL_LINES` rows per notch. One exception (chat-decision-selector S2b, `act_choosing`): a click on a button
 //!    of the chat's open selector chooses it, whatever the focus: `Submit` of what the button sends, exactly as its
 //!    digit does (keys rule 25), or, for a button that only focuses the input («Otra respuesta»),
-//!    the focus as before. Rules 2 and 3 still come first: nothing drawn over a button lets a click through to it.
+//!    the focus as before. Rules 2 and 3 still come first: nothing drawn over a button lets a click through to it. The
+//!    list of orders floats over the chat and keeps every click on it, also from the focus (`tui::on_orders`, in the loop);
+//!    the wheel there is the chat's.
 //! 5. Radar: a click on the row of a session or of a listed sub-agent picks that line; on a project name it
 //!    picks and folds it; on an empty cell it does nothing. The rows are those of the last frame (`radar_view`, the
 //!    same list and the same scroll the radar drew). The wheel moves the selection one line.

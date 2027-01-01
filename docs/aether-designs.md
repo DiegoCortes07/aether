@@ -53,6 +53,7 @@ Son los mismos atajos de [Riel](aether-tui.md). Lo propio de los diseños:
 
 - En Horizonte y Colonia, **Esc** en el compositor abre la lista de agentes sobre el lado derecho del chat, con su filtro y sus carpetas; **i** vuelve a escribir y la cierra.
 - Un clic en una luna, en un nombre de la línea de Horizonte o en una cúpula abre su ficha, como las lunas de Riel. Desde la lista, **Enter** abre su terminal alojada.
+- La [lista de encargos](aether-tui.md#lista-de-encargos) está en la misma esquina del chat en los tres. Si la lista de agentes la ocupa, se pone a su izquierda.
 - **F7** deja solo el chat y el compositor en los tres.
 - **F4** abre el inspector: en la columna derecha en Órbita, sobre el chat en los otros dos.
 - **F8** cambia las cuotas por tus equipos en los tres. En Órbita también sirve un clic en **CUOTAS** o **EQUIPOS**.

@@ -99,6 +99,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+C", RADAR_Y_ENTRADA, "borrar la entrada; vacía, cancelar el turno de AETHER; si no, dos veces para salir"),
     row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),
     row("Ctrl+F", RADAR_Y_ENTRADA, "buscar en la conversación, también en detalles plegados"),
+    row("Ctrl+T", RADAR_Y_ENTRADA, "desplegar o plegar la lista de encargos, arriba a la derecha del chat (también con un clic en ella)"),
     row("Alt+S / Alt+O", ENTRADA, "recorrer títulos / abrir o cerrar la sección marcada (también con clic) o los detalles de la respuesta elegida"),
     row("Alt+M", ENTRADA, "elegir un mensaje, y cada vez el anterior (también con un clic en él); Esc lo suelta"),
     row("Alt+C", ENTRADA, "citar la selección o la respuesta elegida; sin ellas, quitar la cita (también con Ctrl+C)"),

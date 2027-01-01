@@ -8520,6 +8520,8 @@ fn dragging_in_composer_copies_soft_wrapped_text_without_prompt_and_ctrl_c_prese
 
 #[path = "choices_tests.rs"]
 mod choices_tests;
+#[path = "orders_tests.rs"]
+mod orders_tests;
 
 /// Keys rule 27: while the form of AETHER's questions has the keys, a paste is its own and the bar says its keys.
 #[test]
