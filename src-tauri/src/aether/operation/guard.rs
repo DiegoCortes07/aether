@@ -47,7 +47,7 @@ fn leaf(path: &str) -> String { path.trim_matches(['"', '\'', '@']).trim_end_mat
 
 /// What `text` names of `held`: a variable anywhere in it, as a whole word.
 fn mentioned<'a>(text: &str, held: &'a Held) -> Option<&'a str> {
-    let text = text.to_lowercase();
+    let text = text.to_lowercase().replace("${", "$");
     held.iter().filter(|(name, _)| name.starts_with('$'))
         .find(|(name, _)| text.match_indices(name.as_str()).any(|(at, _)| !text[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')))
         .map(|(_, what)| what.as_str())

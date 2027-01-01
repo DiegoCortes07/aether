@@ -112,12 +112,14 @@ fn what_only_looks_is_known_wherever_it_looks() {
         "Get-Content README.md -TotalCount 20", "gh run list --limit 5", "gh pr view 12 --json state", "git diff | Select-String TODO", "Get-Service | Where-Object { $_.Status -eq 'Running' }",
         "$x = 3; Write-Output $x", "netstat -ano 2>$null", "Get-Date", "if (Test-Path dist) { 'existe' } else { 'no existe' }",
         "Get-ChildItem C:\\Users", "Get-Content ..\\otro\\notas.md", "ls ~", "Get-Content $env:USERPROFILE\\notas.txt", "type C:\\temp\\x.log",
+        "$m = Get-CimInstance Win32_OperatingSystem; \"{0:N1} GB libres\" -f ($m.FreePhysicalMemory/1MB)", "Get-ChildItem | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,1)}}", "(Get-ChildItem | Measure-Object Length -Sum).Sum/1GB",
+        "node --version; npm -v; cargo --version", "Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", "Get-WinEvent -LogName System -MaxEvents 5", "Get-ScheduledTask | Select-Object TaskName",
         "$r = @(Get-Process node); $r.Count", "$p = @{ Name='node' }; Get-Process @p", "[pscustomobject]@{\n  Libre = Get-PSDrive C\n  CPU = (Get-CimInstance Win32_Processor).LoadPercentage\n  Hoy=Get-Date\n}",
         "git --version", "git --no-pager log -3", "git -C C:\\otro status --short", "Get-ChildItem .ssh", "Get-ChildItem | % Name", "Get-ChildItem | ForEach-Object -MemberName FullName", "'a b' | % Split ' '", "ipconfig /all",
     ] { assert!(power(command).only_looks(), "{command}"); }
     for command in [
         "Get-Process > lista.txt", "Get-Content .env", "cat .ssh/id_rsa", "Remove-Item x", "git fetch", "npm test", "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
-        "@{ Hecho = Remove-Item x }", "$r = @{ Hecho=npm test }", "Get-ChildItem | % { $_.Delete() }", "gh pr merge 12", "gh release create v1", "iex (Get-Content x.ps1)", "powershell -EncodedCommand aGk=", "curl https://example.com",
+        "pytest -v", "npx otro --version", "npm --version run build", "$env:HOME/tool --x", "@{ Hecho = Remove-Item x }", "$r = @{ Hecho=npm test }", "Get-ChildItem | % { $_.Delete() }", "gh pr merge 12", "gh release create v1", "iex (Get-Content x.ps1)", "powershell -EncodedCommand aGk=", "curl https://example.com",
         "git log --output=x", "git show HEAD:..\\x", "ssh host ls", "& $programa", "git log $opciones", "git -C C:\\otro commit -m x", "git -C",
         "$f = Get-Item a.txt; $f.IsReadOnly = $false", "Get-ChildItem .ssh | Get-Content", "$x = '.env'; Get-Content $x",
         "Get-ChildItem *.log | % Delete", "Get-ChildItem *.log | foreach Delete", "Get-Service x | % Stop", "Get-ChildItem | % CopyTo C:\\x", "ipconfig /flushdns", "sort.exe /o a.txt b.txt", "rg --pre=cat x", "nvidia-smi --gpu-reset",

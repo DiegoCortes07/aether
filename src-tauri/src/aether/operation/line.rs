@@ -1,6 +1,7 @@
 //! Reads a command the way its shell will: which programs it runs, with which arguments. Only what stands as a program
 //! counts; a word inside quotes, a message or a pattern is text. It reads what a model writes in good faith and is no
 //! sandbox: what runs is contained by `verify::exec`.
+use super::loss::{reaching, temporary};
 use crate::aether::git_tools::read_only_args;
 use crate::assistant::{lookups::secretish, policy};
 use std::path::{Component, Path, PathBuf};
@@ -111,6 +112,11 @@ impl Step {
             || matches!(self.name.as_str(), "tasklist" | "systeminfo") && self.has(&["/s"])
     }
 
+    /// `node --version`: all it does is say which one it is.
+    fn says_its_version(&self) -> bool {
+        TOOLS.contains(&self.name.as_str()) && matches!(self.args.as_slice(), [word] if matches!(word.text.as_str(), "--version" | "-V") || word.text == "-v" && TOOLS[..5].contains(&self.name.as_str()))
+    }
+
     fn writes_a_file(&self) -> bool {
         self.writes.iter().any(|to| !["$null", "nul", "/dev/null"].iter().any(|nothing| to.eq_ignore_ascii_case(nothing)))
     }
@@ -182,8 +188,13 @@ const LOOKS: &[&str] = &[
     "get-process", "gps", "ps", "tasklist", "get-service", "gsv", "get-ciminstance", "gcim", "get-wmiobject", "gwmi", "get-counter", "get-computerinfo",
     "systeminfo", "hostname", "whoami", "ver", "get-date", "date", "uptime", "get-host", "get-command", "gcm", "which", "where.exe", "get-nettcpconnection",
     "get-netadapter", "get-netipaddress", "get-netipconfiguration", "netstat", "ipconfig", "ss", "lsof", "df", "du", "free", "get-volume", "get-psdrive",
-    "get-disk", "get-physicaldisk", "get-location", "pwd", "gl", "get-childitem", "gci", "ls", "dir", "tree", "get-item", "gi", "test-path", "resolve-path",
+    "get-disk", "get-physicaldisk", "get-itemproperty", "get-winevent", "get-scheduledtask", "uname", "id", "stat", "file", "realpath", "basename", "dirname", "get-location", "pwd", "gl", "get-childitem", "gci", "ls", "dir", "tree", "get-item", "gi", "test-path", "resolve-path",
     "split-path", "join-path", "get-filehash", "nvidia-smi", "start-sleep", "sleep", "cd", "chdir", "set-location", "sl", "push-location", "pushd", "pop-location", "popd", "find",
+];
+/// What people ask the version of; of the first ones also with `-v`, which for others means something else.
+const TOOLS: &[&str] = &[
+    "node", "npm", "pnpm", "yarn", "bun", "deno", "python", "python3", "py", "pip", "cargo", "rustc", "rustup", "java", "dotnet", "gcc", "clang", "cmake", "make", "docker", "php", "ruby", "perl",
+    "ffmpeg", "gcloud", "claude", "codex",
 ];
 /// Where the next commands work.
 const GOES: &[&str] = &["cd", "chdir", "set-location", "sl", "push-location", "pushd"];
@@ -221,10 +232,18 @@ pub(super) struct Line {
     deep: usize,
     /// How many tables of PowerShell (`@{ … }`) what is being read stands in.
     tables: usize,
+    /// What the line itself says that its variables hold; nothing when only running it would tell.
+    held: Vec<(usize, String, Option<Vec<String>>)>,
+    case_sensitive: bool,
+    /// It has functions of its own, and what they are given may have the name of another variable.
+    functions: bool,
 }
 
 /// Most texts inside one another that are read; deeper is nobody's command.
 const DEEPEST: usize = 10;
+/// Most values of a text with variables, and the longest one.
+const VALUES: usize = 50;
+const VALUE_CHARS: usize = 1_024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum To { #[default] Args, Reads, Writes }
@@ -262,8 +281,8 @@ impl Open {
     /// Its first word as it stands, unless it is text.
     fn first(&self) -> Option<String> { self.words.first().or(self.word.as_ref()).filter(|w| !w.quoted).map(|w| w.text.to_lowercase()) }
 
-    /// The variable before a `=` of PowerShell (`$x =`, `$x +=`, `[int]$x =`).
-    fn variable(&self) -> Option<String> {
+    /// The variable before a `=` of PowerShell (`$x =`, `$x +=`, `[int]$x =`), and whether what follows is all it will hold.
+    fn variable(&self) -> Option<(String, bool)> {
         let (name, sign) = match (self.words.as_slice(), &self.word) {
             ([], Some(word)) => (word, None),
             ([name], sign) => (name, sign.as_ref()),
@@ -272,15 +291,16 @@ impl Open {
         if name.quoted || sign.is_some_and(|s| !matches!(s.text.as_str(), "+" | "-" | "*" | "/" | "%" | "??")) { return None; }
         let text = name.text.trim_end_matches(['+', '-', '*', '/']);
         let at = if text.starts_with('$') { 0 } else { text.find("]$").filter(|_| text.starts_with('['))? + 1 };
-        Some(text[at..].to_lowercase())
+        Some((text[at..].to_owned(), sign.is_none() && text.len() == name.text.len()))
     }
 }
 
 /// To PowerShell a text, a number, a variable, a type, a list or a table is a value, no program.
 fn is_value(word: &Word) -> bool {
-    let text = word.text.as_str();
-    let number = text.starts_with(|c: char| c.is_ascii_digit()) && !text.trim_end_matches(['k', 'm', 'g', 'b', 'K', 'M', 'G', 'B']).contains(char::is_alphabetic);
-    word.quoted || text.contains('=') || number
+    let number = |text: &str| text.starts_with(|c: char| c.is_ascii_digit()) && !text.trim_end_matches(['k', 'm', 'g', 'b', 'K', 'M', 'G', 'B']).contains(char::is_alphabetic);
+    // `$_.Length/1MB` divides.
+    let text = word.text.rsplit_once('/').filter(|(_, by)| number(by.split(',').next().unwrap_or_default())).map_or(word.text.as_str(), |(of, _)| of);
+    word.quoted || text.contains('=') || number(text)
         || text != "." && !text.contains(['/', '\\']) && text.starts_with(['$', '-', '[', '.', ',', '!', '+', '*', '@'])
 }
 
@@ -330,23 +350,95 @@ impl Line {
     }
 
     pub(super) fn written_for(command: &str, shell: Shell) -> Self {
-        let mut line = Self::default();
+        let mut line = Self { case_sensitive: shell == Shell::Posix, ..Self::default() };
         line.nested(command, shell, false, &[]);
         line.walk();
         line
+    }
+
+    /// `text` with what the line itself says that its variables hold, once for each thing. A variable that only running it
+    /// would tell stays as it is.
+    pub(super) fn said(&self, text: &str, before_step: usize) -> Vec<String> {
+        let whole = || vec![text.to_owned()];
+        let Some((before, rest)) = text.split_once('$').filter(|_| !self.functions && text.len() <= VALUE_CHARS && text.matches('$').count() <= 16) else { return whole() };
+        let inside = rest.strip_prefix('{').unwrap_or(rest);
+        let name = &inside[..inside.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(inside.len())];
+        let after = &inside[name.len()..];
+        // `${name}`. `$made.FullName` is the path of a folder that was made, and any other member something else.
+        let after = if inside.len() < rest.len() { after.strip_prefix('}') } else if after.to_ascii_lowercase().starts_with(".fullname") { Some(&after[".fullname".len()..]) }
+            else { Some(after).filter(|after| !after.starts_with(['.', '[', ':'])) };
+        // Later assignments cannot tell us what an earlier command used.
+        let given = self.held.iter().filter(|(at, held, _)| {
+            *at < before_step && if self.case_sensitive { held == name } else { held.eq_ignore_ascii_case(name) }
+        }).map(|(_, _, values)| values.clone()).collect::<Option<Vec<_>>>().unwrap_or_default().concat();
+        let (values, after) = after.filter(|_| !given.is_empty()).map_or_else(|| (vec!["$".to_owned()], rest), |after| (given, after));
+        let ends = self.said(after, before_step);
+        if values.len() * ends.len() > VALUES || values.iter().chain(&ends).any(|one| one.len() > VALUE_CHARS) { return whole(); }
+        values.iter().flat_map(|value| ends.iter().map(move |end| format!("{before}{value}{end}"))).collect()
+    }
+
+    /// `text` when its variables hold one thing each.
+    fn one(&self, text: &str, before_step: usize) -> String {
+        match self.said(text, before_step).as_mut_slice() { [one] => std::mem::take(one), _ => text.to_owned() }
+    }
+
+    /// The texts that the last of `steps` gives, when the line itself says them. The others must be part of it.
+    pub(super) fn gives(&self, steps: &[usize]) -> Option<Vec<String>> {
+        let (last, others) = steps.split_last()?;
+        let step = &self.steps[*last];
+        let parts = reaching(self, step);
+        if !others.iter().all(|at| parts.contains(at)) { return None; }
+        let sign = |w: &Word| !w.quoted && matches!(w.text.as_str(), "+" | "@");
+        let sum = step.args.iter().any(|w| sign(w) && w.text == "+");
+        match step.name.as_str() {
+            "mktemp" => (step.has(&["-t"]) || step.args.iter().all(|w| w.option() && !w.text.contains('='))).then(|| vec!["/tmp/mktemp".into()]),
+            "" if !sum => {
+                let mut words = step.args.iter().filter(|w| !sign(w)).collect::<Vec<_>>();
+                if let [word] = words.as_slice() { if word.text.starts_with("$(") && word.text.ends_with(')') { return self.gives(&step.from); } }
+                // `@('a', 'b')`: the list is inside.
+                let list = words.is_empty() && parts.iter().all(|at| self.steps[*at].name.is_empty());
+                if list { words = parts.iter().flat_map(|at| &self.steps[*at].args).filter(|w| !sign(w)).collect(); }
+                let plain = |w: &&Word| w.quoted || !(w.option() || w.text.starts_with(['[', '.', '!', '*', '?']));
+                let told = list || parts.is_empty() || words.iter().any(|w| w.text.contains("$("));
+                if words.is_empty() || !told || !words.iter().all(plain) { return None; }
+                Some(words.iter().flat_map(|w| w.text.split(',')).map(str::trim).filter(|text| !text.is_empty()).flat_map(|text| self.said(text, *last)).collect())
+            }
+            // What is made of a temporary folder and something else is in that folder, unless it climbs out.
+            "" | "join-path" | "new-item" | "ni" => {
+                let text = |w: &Word| if w.text.to_lowercase().ends_with("::gettemppath") { "$env:TEMP".to_owned() } else { self.one(&w.text, *last) };
+                let words = parts.iter().map(|at| &self.steps[*at]).filter(|s| matches!(s.name.as_str(), "" | "join-path")).chain([step]).flat_map(|s| &s.args);
+                let mut texts = words.filter(|w| w.quoted || !(w.option() || sign(w))).map(text).collect::<Vec<_>>();
+                let first = texts.iter().position(|text| temporary(text));
+                if let Some(at) = first { let first = texts.remove(at); texts.insert(0, first); }
+                (first.is_some() || step.name == "join-path" && parts.is_empty() && texts.len() == 2).then(|| vec![texts.join("/")])
+            }
+            _ => None,
+        }
+    }
+
+    /// A variable gets what `from` gives; `whole`: that is all it will hold.
+    fn set(&mut self, name: &str, from: Vec<usize>, whole: bool, away: bool) -> usize {
+        let holds = Some(&from).filter(|_| whole).and_then(|from| self.gives(from));
+        let name = name.trim_start_matches('$');
+        self.steps.push(Step { name: "=".into(), args: vec![Word::bare(&format!("${}", name.to_lowercase()))], from, away, ..Step::default() });
+        // `$script:x` is `$x`.
+        self.held.push((self.steps.len() - 1, name.rsplit(':').next().unwrap_or_default().to_owned(), holds));
+        self.steps.len() - 1
     }
 
     /// Gives each step the folder it works in.
     fn walk(&mut self) {
         let go = |at: &Path, to: &str| absolute(to).map_or_else(|| at.join(to), PathBuf::from);
         let (mut at, mut left) = (PathBuf::new(), Vec::new());
-        for step in self.steps.iter_mut().filter(|step| !step.away) {
-            step.at = step.sent_to().into_iter().fold(at.clone(), |at, to| go(&at, to));
+        let mut steps = std::mem::take(&mut self.steps);
+        for (index, step) in steps.iter_mut().enumerate().filter(|(_, step)| !step.away) {
+            step.at = step.sent_to().into_iter().fold(at.clone(), |at, to| go(&at, &self.one(to, index)));
             let name = step.name.as_str();
             if matches!(name, "push-location" | "pushd") { left.push(at.clone()); }
             if matches!(name, "pop-location" | "popd") { at = left.pop().unwrap_or_default(); }
-            else if let Some(to) = step.args.iter().find(|w| GOES.contains(&name) && !(w.option() || w.text == "-" || w.is("/d"))) { at = go(&at, &to.text); }
+            else if let Some(to) = step.args.iter().find(|w| GOES.contains(&name) && !(w.option() || w.text == "-" || w.is("/d"))) { at = go(&at, &self.one(&to.text, index)); }
         }
+        self.steps = steps;
     }
 
     fn nested(&mut self, text: &str, shell: Shell, away: bool, fed: &[usize]) -> Vec<usize> {
@@ -366,16 +458,13 @@ impl Line {
         self.deep += 1;
         let power = shell == Shell::Power;
         let (mut all, mut stage, mut open, mut piped) = (Vec::new(), fed.to_vec(), Open::default(), false);
-        // The variable this sentence sets, and where in `all` its value begins.
-        let mut set: Option<(String, usize)> = None;
+        // The variable this sentence sets, whether it is all it will hold, and where in `all` its value begins.
+        let mut set: Option<(String, bool, usize)> = None;
         let mut documents: Vec<String> = Vec::new();
         macro_rules! end_command { () => { self.close(std::mem::take(&mut open), &mut stage, &mut all, shell, away) } }
         macro_rules! end_pipe { () => {{
             end_command!();
-            if let Some((name, from)) = set.take() {
-                self.steps.push(Step { name: "=".into(), args: vec![Word::bare(&name)], from: all[from..].to_vec(), away, ..Step::default() });
-                all.push(self.steps.len() - 1);
-            }
+            if let Some((name, whole, from)) = set.take() { all.push(self.set(&name, all[from..].to_vec(), whole, away)); }
         }} }
         macro_rules! end_sentence { () => {{ end_pipe!(); stage = fed.to_vec(); piped = false; }} }
         while let Some(&c) = text.get(at) {
@@ -530,7 +619,7 @@ impl Line {
                 }
                 '<' => { open.end_word(); open.to = To::Reads; }
                 '=' if power && open.variable().is_some() => {
-                    set = open.variable().map(|name| (name, all.len()));
+                    set = open.variable().map(|(name, whole)| (name, whole, all.len()));
                     open = Open::default();
                 }
                 c => open.push(c),
@@ -614,6 +703,7 @@ impl Line {
             else if let Some(given) = given { if given.is_empty() { words.remove(0); } else { words[0].text = given; } }
         }
         // What the shell says for itself is no program: `if`, `then`, `NAME=value program`.
+        let mut settings: Vec<(String, Vec<Word>)> = Vec::new();
         while let Some(first) = words.first() {
             let sets = |word: &Word| word.text.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
             let setting = shell == Shell::Posix && sets(first);
@@ -621,15 +711,31 @@ impl Line {
                 || shell == Shell::Power && first.quoted && !open.called && words.len() > 1 && is_a_shell(&program(&first.text));
             if first.quoted && !setting { break; }
             let lower = first.text.to_lowercase();
-            if setting && !open.nested.is_empty() {
-                let name = Word::bare(&format!("${}", first.text.split('=').next().unwrap_or_default()));
-                self.steps.push(Step { name: "=".into(), args: vec![name], from: open.nested.clone(), away, ..Step::default() });
-                all.push(self.steps.len() - 1);
+            if setting {
+                let mut word = words.remove(0);
+                let value = word.text.split_off(word.text.find('=').unwrap_or_default() + 1);
+                settings.push((word.text.trim_end_matches('=').to_owned(), vec![Word { text: value, quoted: word.quoted }]));
             }
-            if BEFORE.contains(&lower.as_str()) || setting { words.remove(0); }
+            // `export NAME=value`.
+            else if shell == Shell::Posix && matches!(lower.as_str(), "export" | "local") && words[1..].iter().any(sets) { words.remove(0); words.retain(sets); }
+            // The one of Unix is given a text to run at the end.
+            else if BEFORE.contains(&lower.as_str()) && !(shell == Shell::Posix && lower == "trap") { words.remove(0); }
             // `foreach` and `where` also name programs of a pipe.
-            else if shell.names_things(&lower) && (stage.is_empty() || lower != "foreach") { words.clear(); }
+            else if shell.names_things(&lower) && (stage.is_empty() || lower != "foreach") {
+                // `for one in a b`.
+                if shell == Shell::Posix && lower == "for" && words.get(2).is_some_and(|w| w.is("in")) { settings.push((words[1].text.clone(), words.split_off(3))); }
+                self.functions |= shell == Shell::Power && matches!(lower.as_str(), "function" | "filter" | "param");
+                words.clear();
+            }
             else { break; }
+        }
+        for (name, values) in settings {
+            // Before a program it is only for that one.
+            let whole = words.is_empty();
+            let from = if whole { self.add(Step { args: values, from: open.nested.clone(), away, ..Step::default() }) } else { open.nested.clone() };
+            if from.is_empty() { continue; }
+            all.extend(from.iter().filter(|_| whole));
+            all.push(self.set(&name, from, whole, away));
         }
         // `foreach ($one in Get-ChildItem)`: what gives the values runs too.
         let each = (shell == Shell::Power && words.len() > 2 && words[0].text.starts_with('$') && !words[1].quoted && words[1].is("in")).then(|| words.drain(..2).next()).flatten();
@@ -639,11 +745,10 @@ impl Line {
         let value = shell == Shell::Power && !open.called && (words.first().is_some_and(|w| !w.quoted && w.text == "=") || is_value(&first));
         let name = if value { String::new() } else { program(&first.text) };
         if value { words.insert(0, first); }
+        // `while read -r name`: what it gets, nobody knows here.
+        if name == "read" { self.held.extend(words.iter().filter(|w| !w.option()).map(|w| (self.steps.len(), w.text.clone(), None))); }
         let made = self.start(Step { name, args: words, reads: open.reads, writes: open.writes, from, away, ..Step::default() }, shell, open.given);
-        if let Some(one) = each {
-            self.steps.push(Step { name: "=".into(), args: vec![Word::bare(&one.text.to_lowercase())], from: made.clone(), away, ..Step::default() });
-            all.push(self.steps.len() - 1);
-        }
+        if let Some(one) = each { all.push(self.set(&one.text, made.clone(), true, away)); }
         stage.extend(&made);
         all.extend(made);
     }
@@ -714,6 +819,7 @@ impl Line {
             }
             "invoke-expression" | "iex" => Some((joined(usize::from(step.has(&["-command"]))), shell, step.away)),
             "eval" => Some((joined(0), shell, step.away)),
+            "trap" => arg(0).filter(|w| !matches!(w.text.as_str(), "" | "-")).map(|w| (w.text.clone(), shell, step.away)),
             shell_name if SHELLS.contains(&shell_name) => match step.args.iter().position(|w| w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('c')) {
                 Some(at) => arg(at + 1).map(|w| (w.text.clone(), Shell::Posix, step.away)),
                 None => given.clone().map(|text| (text, Shell::Posix, step.away)),
@@ -842,7 +948,7 @@ impl Line {
                 // A variable may hold an option that writes.
                 "git" => step.git_words(true).is_some_and(|words| !words.iter().any(|w| w.contains('$')) && (words == ["--version"] || read_only_args(&words[0], &words[1..]).is_ok())),
                 "gh" => github_reads(step),
-                _ => (is(step, SHOWS) || is(step, LOOKS) || is(step, PICKS)) && !acts(step),
+                _ => (is(step, SHOWS) || is(step, LOOKS) || is(step, PICKS)) && !acts(step) || step.says_its_version(),
             }
         })
     }
@@ -853,7 +959,7 @@ impl Line {
         !self.calls && !self.encoded && !self.steps.is_empty() && self.steps.iter().all(|step| {
             if step.away { return true; }
             if step.writes_a_file() || step.sets_a_property() { return false; }
-            if step.name.is_empty() || step.name == "=" || [PICKS, LOOKS, OPENS].iter().any(|list| list.contains(&step.name.as_str())) && !acts(step) { return true; }
+            if step.name.is_empty() || step.name == "=" || [PICKS, LOOKS, OPENS].iter().any(|list| list.contains(&step.name.as_str())) && !acts(step) || step.says_its_version() { return true; }
             // What carries a command to another machine.
             if matches!(step.name.as_str(), "ssh" | "plink") || step.name == "gcloud" && step.has(&["ssh"]) { return true; }
             if step.name == "gh" { return !github_touches_files(step); }
@@ -868,7 +974,7 @@ impl Line {
     pub(super) fn builds_nothing_here(&self) -> bool {
         !self.calls && !self.encoded && !self.steps.is_empty() && self.here().all(|step| {
             let name = step.name.as_str();
-            name.is_empty() || name == "=" || name == "git" || [LOOKS, PICKS, SHOWS, HANDLES, OPENS].iter().any(|list| list.contains(&name))
+            name.is_empty() || name == "=" || name == "git" || [LOOKS, PICKS, SHOWS, HANDLES, OPENS].iter().any(|list| list.contains(&name)) || step.says_its_version()
         })
     }
 

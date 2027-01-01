@@ -26,7 +26,7 @@ fn what_cannot_be_undone_is_known_and_named() {
         ("Remove-Item -Recurse -Force src", vec!["Folder src"]), ("Remove-Item src\\viejo -r", vec!["Folder src\\viejo"]), ("rmdir /s /q src", vec!["Folder src"]),
         ("del /s /q *.log", vec!["Folder *.log"]), ("rm -rf C:\\datos", vec!["Folder C:\\datos"]), ("Remove-Item *", vec!["Folder *"]),
         ("Get-ChildItem docs -Recurse | Remove-Item -Force", vec!["Folder docs"]), ("Remove-Item node_modules\\..\\src -Recurse", vec!["Folder node_modules\\..\\src"]),
-        ("$carpeta = 'src'; Remove-Item $carpeta -Recurse", vec!["Folder $carpeta"]), ("npx rimraf src", vec!["Folder src"]), ("robocopy vacia src /MIR", vec!["Folder src"]), ("Get-ChildItem docs | ForEach-Object { Remove-Item $_.FullName -Recurse }", vec!["Folder docs"]),
+        ("$carpeta = 'src'; Remove-Item $carpeta -Recurse", vec!["Folder src"]), ("npx rimraf src", vec!["Folder src"]), ("robocopy vacia src /MIR", vec!["Folder src"]), ("Get-ChildItem docs | ForEach-Object { Remove-Item $_.FullName -Recurse }", vec!["Folder docs"]),
         ("node -e \"fs.rmSync('src', { recursive: true })\"", vec!["Folder src"]), ("python -c \"import shutil; shutil.rmtree('datos')\"", vec!["Folder datos"]),
         ("psql -c 'DROP TABLE clientes'", vec!["Data clientes"]), ("redis-cli FLUSHALL", vec!["Data"]), ("sqlite3 app.db \"drop table if exists ventas\"", vec!["Data ventas"]),
         ("format D: /q", vec!["Disk D:"]), ("gh repo delete diego/prueba --yes", vec!["Elsewhere diego/prueba"]), ("gcloud compute instances delete maquina", vec!["Elsewhere maquina"]),
@@ -54,6 +54,26 @@ fn what_cannot_be_undone_is_known_and_named() {
     ] { assert_eq!(lost(Shell::Posix, command), expected, "{command}"); }
 }
 
+/// What a variable holds is known when the same line says it, all of it.
+#[test]
+fn a_folder_that_goes_by_a_variable_is_named_by_what_the_line_gave_it() {
+    for (command, expected) in [
+        ("$d = 'docs'; Remove-Item -Recurse $d", vec!["Folder docs"]), ("$d = 'dist'; $d = 'docs'; Remove-Item -Recurse $d", vec!["Folder docs"]), ("foreach ($d in 'dist','docs') { Remove-Item -Recurse $d }", vec!["Folder docs"]),
+        ("'dist','docs' | % { Remove-Item -Recurse $_ }", vec!["Folder docs"]), ("$r = 'docs'; Remove-Item -Recurse \"$r\\viejo\"", vec!["Folder docs\\viejo"]), ("$t = Join-Path 'docs' 'viejo'; Remove-Item -Recurse $t", vec!["Folder docs/viejo"]),
+        ("cd $env:TEMP; Remove-Item -Recurse ..\\docs", vec!["Folder ..\\docs"]), ("cd dist; Remove-Item -Recurse C:\\docs", vec!["Folder C:\\docs"]), ("$t = \"$env:TEMP\\..\\docs\"; Remove-Item -Recurse $t", vec!["Folder $env:TEMP\\..\\docs"]),
+        // Nobody can read these.
+        ("$d = Read-Host; Remove-Item -Recurse $d", vec!["Folder $d"]), ("$d = 'do' + 'cs'; Remove-Item -Recurse $d", vec!["Folder $d"]), ("$d = 'dist'; $d = Get-Location; Remove-Item -Recurse $d", vec!["Folder $d"]), ("$t = Join-Path (Get-Location) 'x'; Remove-Item -Recurse $t", vec!["Folder $t"]),
+        ("$d = 'dist'; $d += 's'; Remove-Item -Recurse $d", vec!["Folder $d"]), ("$d = 'dist', (Get-Content lista.txt); Remove-Item -Recurse $d", vec!["Folder $d"]), ("$d = if ($x) { 'docs' } else { 'dist' }; Remove-Item -Recurse $d", vec!["Folder $d"]),
+        ("$d = 'dist'; function Limpia($d) { Remove-Item -Recurse $d }; Limpia 'docs'", vec!["Folder $d"]), ("$d = 'dist'; Remove-Item -Recurse $d.Parent", vec!["Folder $d.Parent"]), ("cd C:\\dev\\build\\web; Remove-Item -Recurse src", vec!["Folder src"]),
+        ("cd $env:TEMP; Clear-RecycleBin -Force", vec!["Folder papelera"]), ("$d = 'dist'; $script:d = 'docs'; Remove-Item -Recurse $d", vec!["Folder docs"]),
+        ("(Get-Content lista.txt), 'dist' | % { Remove-Item -Recurse $_ }", vec!["Folder"]), ("Remove-Item (Get-Item docs).FullName -Recurse", vec!["Folder docs"]), ("foreach ($b in 'una', 'otra') { git branch -D $b }", vec!["Branch una", "Branch otra"]),
+    ] { assert_eq!(lost(Shell::Power, command), expected, "{command}"); }
+    for (command, expected) in [
+        ("D=docs; rm -rf \"$D\"", vec!["Folder docs"]), ("for d in dist docs; do rm -rf \"$d\"; done", vec!["Folder docs"]), ("D=dist; D=$(pwd); rm -rf $D", vec!["Folder $D"]), ("d=dist; ls | while read d; do rm -rf \"$d\"; done", vec!["Folder $d"]),
+        ("T=$(mktemp -d docs/XXXX); rm -rf $T", vec!["Folder $T"]), ("D=dist cargo check; rm -rf $D", vec!["Folder $D"]), ("trap 'rm -rf docs' EXIT", vec!["Folder docs"]), ("for d in $(ls -d viejo/*/); do rm -rf \"$d\"; done", vec!["Folder viejo/*/"]),
+    ] { assert_eq!(lost(Shell::Posix, command), expected, "{command}"); }
+}
+
 #[test]
 fn what_is_made_again_or_kept_somewhere_is_not_a_loss() {
     for command in [
@@ -68,6 +88,17 @@ fn what_is_made_again_or_kept_somewhere_is_not_a_loss() {
         "Get-ChildItem *.log | % { $_.Delete() }", "(Get-Item a.txt).Delete()", "foreach ($f in Get-ChildItem *.log) { Remove-Item $f }", "Remove-Item src -Recurse -WhatIf", "node -e \"fs.rmSync('a.txt')\"", "node -e \"console.log('rm -rf src')\"",
     ] { assert_eq!(lost(Shell::Power, command), Vec::<String>::new(), "{command}"); }
     assert_eq!(lost(Shell::Posix, "rm -rf /tmp/prueba node_modules"), Vec::<String>::new());
+    // Nor is it one when the line itself says what its variable holds, or where it works.
+    for command in [
+        "Remove-Item (Join-Path $env:TEMP 'prueba') -Recurse -Force", "$t = $env:TEMP + '\\prueba'; Remove-Item -Recurse $t", "$t = New-Item -ItemType Directory (Join-Path $env:TEMP 'x'); Remove-Item $t.FullName -Recurse", "$t = \"$env:TEMP\\x-$(Get-Random)\"; Remove-Item $t -Recurse",
+        "'dist', 'build' | Where-Object { Test-Path $_ } | % { Remove-Item $_ -Recurse }", "$t = \"$env:TEMP\\prueba\"; New-Item -ItemType Directory $t; Remove-Item $t -Recurse -Force", "$t = Join-Path $env:TEMP 'prueba'; Remove-Item -Recurse \"$t\\a\"", "$t = Join-Path $env:TEMP (\"x-\" + [guid]::NewGuid()); Remove-Item $t -Recurse",
+        "$t = Join-Path ([IO.Path]::GetTempPath()) 'x'; Remove-Item -Recurse $t", "$t = New-Item -ItemType Directory -Path \"$env:TEMP\\x\"; Remove-Item -Recurse $t", "$a = $env:TEMP; $t = \"$a\\x\"; rm -r $t",
+        "foreach ($d in 'node_modules','dist') { Remove-Item -Recurse -Force $d }", "'node_modules', 'dist' | % { Remove-Item -Recurse -Force $_ }", "$todo = @('dist', 'build'); $todo | Remove-Item -Recurse", "cd $env:TEMP; Remove-Item -Recurse prueba", "cd dist; Remove-Item -Recurse assets",
+    ] { assert_eq!(lost(Shell::Power, command), Vec::<String>::new(), "{command}"); }
+    for command in [
+        "tmp=$(mktemp -d); cp a.txt \"$tmp\"; rm -rf \"$tmp\"", "T=\"$(mktemp -d)\" && ls \"$T\" && rm -rf \"$T\"", "T=/tmp/prueba; mkdir -p $T; rm -rf ${T}/a", "export T=/tmp/prueba; rm -rf $T", "for d in node_modules dist; do rm -rf \"$d\"; done", "cd /tmp && rm -rf prueba",
+        "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT", "rm -rf \"${TMPDIR:-/tmp}/prueba\"",
+    ] { assert_eq!(lost(Shell::Posix, command), Vec::<String>::new(), "{command}"); }
     assert_eq!(lost(Shell::Posix, "rm -rf /tmp/../etc"), ["Folder /tmp/../etc"]);
 }
 
@@ -310,7 +341,22 @@ fn the_question_names_what_goes_and_that_it_does_not_come_back() {
 #[test]
 fn what_goes_by_a_variable_cannot_be_asked_about() {
     let hidden = |command: &str| there(Shell::Power, command).iter().any(|loss| loss.hidden().is_some());
-    for command in ["$carpeta = 'src'; Remove-Item $carpeta -Recurse", "$todo | ForEach-Object { Remove-Item $_ -Recurse }", "git branch | % { git branch -D $_ }",
-        "cd $otro; git reset --hard", "foreach ($uno in 'a', 'b') { git -C $uno clean -fd }", "ssh $maquina 'rm -rf /srv/app'"] { assert!(hidden(command), "{command}"); }
-    for command in ["Remove-Item src -Recurse", "Remove-Item $HOME\\docs -Recurse", "Remove-Item \"$env:USERPROFILE\\docs\" -Recurse", "terraform destroy", "cd $HOME\\docs; git reset --hard", "cd $PWD; git clean -fd", "ssh uno 'rm -rf /srv/app'"] { assert!(!hidden(command), "{command}"); }
+    for command in ["$carpeta = Read-Host; Remove-Item $carpeta -Recurse", "$todo | ForEach-Object { Remove-Item $_ -Recurse }", "git branch | % { git branch -D $_ }",
+        "cd $otro; git reset --hard", "foreach ($uno in 'a', 'b') { git -C $uno clean -fd }", "$otro = Get-Location; cd $otro; git reset --hard", "ssh $maquina 'rm -rf /srv/app'"] { assert!(hidden(command), "{command}"); }
+    for command in ["Remove-Item src -Recurse", "Remove-Item $HOME\\docs -Recurse", "Remove-Item \"$env:USERPROFILE\\docs\" -Recurse", "terraform destroy", "cd $HOME\\docs; git reset --hard", "cd $PWD; git clean -fd", "$otro = '../b'; cd $otro; git reset --hard", "ssh uno 'rm -rf /srv/app'"] { assert!(!hidden(command), "{command}"); }
+}
+
+/// Never transfer a disposable path to a different variable, earlier command or sibling.
+#[test]
+fn a_disposable_name_only_applies_where_it_is_known() {
+    for (shell, command) in [
+        (Shell::Posix, "rm -rf \"$D\"; D=dist"),
+        (Shell::Posix, "D=dist; rm -rf \"$d\""),
+        (Shell::Power, "Remove-Item -Recurse $d; $d = 'dist'"),
+        (Shell::Power, "Get-ChildItem docs,dist | Remove-Item -Recurse"),
+        (Shell::Power, "Remove-Item -Recurse $env:TEMP"),
+        (Shell::Posix, "rm -rf /tmp"),
+    ] {
+        assert!(!lost(shell, command).is_empty(), "{command}");
+    }
 }

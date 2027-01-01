@@ -70,6 +70,7 @@ impl Asked {
 const REBUILT: &[&str] = &["node_modules", "target", "dist", "build", ".next", "__pycache__", "coverage"];
 const DELETERS: &[&str] = &["rm", "del", "erase", "rd", "rmdir", "ri", "remove-item", "rimraf", "del-cli"];
 const LISTS: &[&str] = &["get-childitem", "gci", "ls", "dir", "get-item", "gi", "find"];
+const PICK: &[&str] = &["where-object", "where", "?", "select-object", "select"];
 const DATABASES: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "mongosh", "mongo", "redis-cli", "clickhouse-client"];
 const EMPTIES: &[&str] = &["drop table", "drop database", "drop schema", "truncate table", "truncate ", "dropdatabase(", "flushall", "flushdb"];
 
@@ -127,13 +128,15 @@ pub(super) fn questions(losses: &[Loss], elsewhere: bool) -> String {
 /// `project`: the one that holds a folder. Both get paths from where the line starts.
 pub(super) fn of(line: &Line, exists: &dyn Fn(&Path) -> bool, project: &dyn Fn(&Path) -> String) -> Vec<Loss> {
     let mut found: Vec<Loss> = Vec::new();
-    for step in &line.steps {
+    for (index, step) in line.steps.iter().enumerate() {
         let there = |name: &str| exists(&step.at.join(name)) || exists(Path::new(name));
         let losses = match step.git() {
             Some((sub, args)) => of_git(sub, args, &there),
             None => of_program(line, step),
         };
-        for mut loss in losses {
+        // What a variable holds goes by its own name, when the line says it.
+        for mut loss in losses.iter().flat_map(|loss| line.said(&loss.target, index).into_iter().map(|target| Loss { target, ..loss.clone() })) {
+            if loss.what == What::Folder && step.name != "clear-recyclebin" && remade(&step.at, &loss.target) { continue; }
             // A yes is for the place it was asked about, unless the name says it all: a whole path, a repository of a service.
             let whole = absolute(&loss.target).is_some() || matches!(loss.what, What::Disk | What::Elsewhere) && !loss.target.is_empty();
             let at = step.at.to_string_lossy();
@@ -279,8 +282,8 @@ fn deleted(line: &Line, step: &Step) -> Vec<Loss> {
     };
     let from = reaching(line, step);
     let mut targets = names(step);
-    // `$_` is what the list gives.
-    targets.retain(|t| !t.starts_with("$_") && !t.to_ascii_lowercase().starts_with("$psitem"));
+    // `$_` is what the list gives, and `(Get-Item x).FullName` what stands before it.
+    targets.retain(|t| !t.starts_with("$_") && !t.to_ascii_lowercase().starts_with("$psitem") && !t.eq_ignore_ascii_case(".fullname"));
     // So is the variable that holds it: `foreach ($f in …)`, `$todo | Remove-Item`.
     let variable = |text: &str| text.starts_with('$').then(|| text.split(['.', '[']).next().unwrap_or(text).to_lowercase());
     let given = if targets.is_empty() { from.iter().filter(|at| line.steps[**at].name.is_empty()).flat_map(|at| names(&line.steps[*at])).collect() } else { targets.clone() };
@@ -293,32 +296,58 @@ fn deleted(line: &Line, step: &Step) -> Vec<Loss> {
     let lists = sources().filter(|from| LISTS.contains(&from.name.as_str())).collect::<Vec<_>>();
     let listed = targets.is_empty();
     if listed { targets = lists.iter().flat_map(|list| names(list)).collect(); }
+    // `'dist', 'docs' | % { Remove-Item $_ }`: the texts themselves, whatever picks among them.
+    if listed && lists.is_empty() {
+        let mut given = from.iter().copied().filter(|at| !PICK.contains(&line.steps[*at].name.as_str()) && line.steps[*at].name != "test-path").collect::<Vec<_>>();
+        given.sort_unstable();
+        targets = line.gives(&given).unwrap_or_default();
+    }
     let recursive = matches!(step.name.as_str(), "rimraf" | "del-cli") || deep(step) || lists.iter().any(|list| list.name == "find" || deep(list));
     if !recursive {
         let leaf = |t: &str| t.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
         let every = |t: &str| matches!(leaf(t).as_str(), "*" | "*.*");
         // `Get-ChildItem docs | Remove-Item` takes all that docs has, unless something picks among it.
         let whole = listed && lists.iter().any(|list| !matches!(list.name.as_str(), "get-item" | "gi" | "find")) && !targets.iter().any(|t| !every(t) && t.contains(['*', '?']))
-            && !sources().any(|s| ["where-object", "where", "?", "select-object", "select"].contains(&s.name.as_str()));
+            && !sources().any(|s| PICK.contains(&s.name.as_str()));
         if whole && targets.is_empty() { targets.push(".".into()); }
         targets.retain(|t| every(t) || whole && (matches!(leaf(t).as_str(), "." | "..") || !leaf(t).contains('.')));
         if targets.is_empty() { return Vec::new(); }
     }
     if targets.is_empty() { return vec![Loss::new(What::Folder, "")]; }
     // A list narrowed to what is rebuilt (`-Filter node_modules`) deletes only that.
-    if listed && targets.iter().any(|t| rebuilt(t)) { return Vec::new(); }
+    if listed && !lists.is_empty() && lists.iter().all(|list| list.args.windows(2).any(|pair| pair[0].is("-filter") && rebuilt(&pair[1].text))) { return Vec::new(); }
     targets.into_iter().filter(|t| !rebuilt(t)).map(|t| Loss::new(What::Folder, &t)).collect()
 }
 
-/// Inside a folder that is made again, or in the temporary one of the system, without climbing out of it.
+/// A path in one way of writing it.
+fn even(target: &str) -> String { target.trim_matches(['"', '\'']).replace('\\', "/").to_lowercase() }
+
+fn climbs(path: &str) -> bool { path.split('/').any(|part| part == "..") }
+
+/// In the temporary folder of the system, without climbing out of it.
+pub(super) fn temporary(target: &str) -> bool { in_temp(target, true) }
+
+// A temporary root can contain other users' work. Only its children are disposable.
+fn in_temp(target: &str, allow_root: bool) -> bool {
+    let (path, own) = (even(target), even(&std::env::temp_dir().to_string_lossy()));
+    [own.trim_end_matches('/'), "$env:temp", "$env:tmp", "${env:temp}", "%temp%", "%tmp%", "$tmpdir", "${tmpdir}", "${tmpdir:-/tmp}", "/tmp", "/var/tmp"].iter()
+        .any(|folder| folder.len() > 3 && path.strip_prefix(folder).is_some_and(|rest| (allow_root && rest.is_empty() || rest.starts_with('/') && rest.split('/').any(|p| !matches!(p, "" | "."))) && !climbs(rest)))
+}
+
+/// Inside a folder that is made again, or in the temporary one.
 fn rebuilt(target: &str) -> bool {
-    let path = target.trim_matches(['"', '\'']).replace('\\', "/").to_lowercase();
-    let inside = |rest: &str| !rest.split('/').any(|part| part == "..");
-    let temporary = std::env::temp_dir().to_string_lossy().replace('\\', "/").to_lowercase();
-    if [temporary.trim_end_matches('/'), "$env:temp", "$env:tmp", "${env:temp}", "%temp%", "%tmp%", "$tmpdir", "${tmpdir}", "/tmp", "/var/tmp"].iter()
-        .any(|folder| folder.len() > 3 && path.strip_prefix(folder).is_some_and(|rest| (rest.is_empty() || rest.starts_with('/')) && inside(rest))) { return true; }
+    let path = even(target);
     let parts = path.split('/').collect::<Vec<_>>();
-    parts.iter().position(|part| REBUILT.contains(part)).is_some_and(|at| inside(&parts[at..].join("/")))
+    in_temp(target, false) || parts.iter().position(|part| REBUILT.contains(part)).is_some_and(|at| !climbs(&parts[at..].join("/")))
+}
+
+/// The same, also when it is the folder where the line works that says so.
+fn remade(at: &Path, target: &str) -> bool {
+    let there = at.to_string_lossy();
+    if there.is_empty() || target.is_empty() || absolute(target).is_some() || target.starts_with(['/', '\\', '$', '%', '~']) { return rebuilt(target); }
+    let whole = format!("{there}/{target}");
+    // The name of a folder that has the whole project in it says nothing of this.
+    rebuilt(target) || in_temp(&whole, false) || !(at.is_absolute() || there.starts_with(['/', '$'])) && rebuilt(&whole)
 }
 
 /// A word of the order, folded, with what follows it. What stands in quotes is one.
