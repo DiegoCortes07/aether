@@ -336,6 +336,39 @@ fn build_env_passes_the_listed_names_only_and_adds_the_fixed_ones() {
     assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len(), "no name twice");
 }
 
+#[test]
+fn a_command_of_the_user_gets_their_environment_but_no_key_or_token_of_a_provider() {
+    let (mut spec, f) = fake("userenv", "");
+    let file = f.folder.join("agent.js").to_string_lossy().into_owned();
+    spec.host_env = [
+        ("JAVA_HOME", "C:\\java"), ("TEMP", "C:\\suyo"), ("HTTPS_PROXY", "http://proxy:80"), ("DATABASE_URL", "postgres://localhost/x"), ("GIT_EDITOR", "code --wait"), ("TERM", "xterm"),
+        ("GOOGLE_APPLICATION_CREDENTIALS", &file), ("DEEPSEEK_API_KEY", "x"), ("GH_TOKEN", "y"), ("AWS_SECRET_ACCESS_KEY", "z"), ("ANTHROPIC_BASE_URL", "https://x"), ("DB_PASSWORD", "hunter2"),
+        ("ALGO", "sk-proj-abcdefghijklmnop1234"), ("PSModulePath", "C:\\modulos"), ("=C:", "C:\\x"),
+    ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let env = user_env(&spec);
+    let value = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    for (name, expected) in [("JAVA_HOME", "C:\\java"), ("TEMP", "C:\\suyo"), ("HTTPS_PROXY", "http://proxy:80"), ("DATABASE_URL", "postgres://localhost/x"), ("GIT_EDITOR", "code --wait"), ("GOOGLE_APPLICATION_CREDENTIALS", &file), ("TERM", "dumb"), ("CI", "1")] {
+        assert_eq!(value(name), Some(expected), "{name}");
+    }
+    for hidden in ["DEEPSEEK_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_BASE_URL", "DB_PASSWORD", "ALGO", "PSModulePath", "=C:"] { assert_eq!(value(hidden), None, "{hidden}"); }
+}
+
+#[test]
+fn who_follows_a_run_reads_it_while_it_goes_on_and_more_of_it_than_the_run_keeps() {
+    let script = "console.log('primera'); const t = setInterval(() => { if (require('fs').existsSync('ya')) { clearInterval(t); for (let i = 0; i < 4000; i++) console.log('linea ' + i + ' ' + 'y'.repeat(40)); } }, 20);";
+    let (spec, f) = fake("live", script);
+    let live = Live::default();
+    let run = std::thread::spawn({ let live = live.clone(); move || followed(&live, || run(&spec, &*real_job(), &no_stop())) });
+    let waited = Instant::now();
+    while !live.text().contains("primera") { assert!(waited.elapsed() < Duration::from_secs(20), "it was never heard"); std::thread::sleep(Duration::from_millis(20)); }
+    assert!(!run.is_finished(), "it is read while it runs");
+    std::fs::write(f.folder.join("ya"), "").unwrap();
+    let run = run.join().unwrap();
+    assert!(run.truncated && !run.output.contains("linea 2000 "), "the run keeps its two ends");
+    assert!(live.text().contains("linea 2000 ") && live.text().contains("linea 3999 "));
+    assert!(follower().is_none(), "nobody follows what this thread runs");
+}
+
 // ---- it never runs without a container ---------------------------------------------------------------------------
 
 struct Refuses;
@@ -679,7 +712,8 @@ fn an_allowed_command_runs_end_to_end_with_the_real_path_whatever_the_case_of_it
 
 #[test]
 fn a_token_wrapped_in_escape_codes_is_still_redacted_because_control_characters_go_first() {
-    let script = r"const hex='0123456789abcdef0123456789abcdef01234567';const aws='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';process.stdout.write('\x1b[31m'+hex+'\x1b[0m\n'+aws+'\x1b[0m\n'+'0123456789abcdef\x1b0123456789abcdef01234567\n');";
+    // A hexadecimal run of 48: one of 40 is the id of a commit (`run_text`).
+    let script = r"const hex='0123456789abcdef0123456789abcdef0123456789abcdef';const aws='wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';process.stdout.write('\x1b[31m'+hex+'\x1b[0m\n'+aws+'\x1b[0m\n'+'0123456789abcdef\x1b0123456789abcdef0123456789abcdef\n');";
     let (spec, _f) = fake("ansi", script);
     let r = run(&spec, &*real_job(), &no_stop());
     assert!(!r.output.contains("0123456789abcdef0123") && !r.output.contains("wJalrXUtnFEMI"), "{}", r.output);

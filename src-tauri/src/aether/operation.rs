@@ -231,7 +231,7 @@ impl Plan {
         }
         let containment = || exec::job_containment();
         let mut detail = host.to_owned();
-        let result = exec::run_observed(&spec, &containment, stop, |pid| {
+        let result = exec::run_observed(&spec, exec::build_env(&spec), &containment, stop, |pid| {
             detail = format!("{host} · PID {pid}");
             trace.running(&detail);
         });
