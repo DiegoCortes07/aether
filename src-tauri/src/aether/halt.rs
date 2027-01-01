@@ -38,6 +38,14 @@ impl Aether {
         self.pilot.close();
         self.stop.store(true, Ordering::SeqCst);
         self.assistant.cancel();
+        // What can stop now does not wait for the ticks below, which may be starting an agent.
+        done.jobs = self.stop_jobs();
+        if let Some(memory) = self.assistant.memory() {
+            match memory.orders_command_all(&Command::Pause, crate::collector::now_ms()) {
+                Ok(paused) => done.orders = paused,
+                Err(why) => done.left.push(format!("no pude pausar los encargos: {why}")),
+            }
+        }
         // A pipeline tick in progress finishes first, so none launches between the stop and the pause below.
         let pipelines = self.pipelines.hold();
         let workbenches = self.workbenches.hold();
@@ -55,13 +63,8 @@ impl Aether {
         }
         done.integrators = self.active_integrators();
         self.stop_integrators();
-        done.jobs = self.stop_jobs();
-        if let Some(memory) = self.assistant.memory() {
-            match memory.orders_command_all(&Command::Pause, crate::collector::now_ms()) {
-                Ok(paused) => done.orders = paused,
-                Err(why) => done.left.push(format!("no pude pausar los encargos: {why}")),
-            }
-        }
+        // And what began meanwhile.
+        done.jobs.extend(self.stop_jobs());
         done.left.extend(self.background.running().into_iter().filter(|job| job.kind != super::resolve::AUDIT).map(|job| format!("{} (no se corta a la mitad)", job.summary)));
         // After everything that may still leave news on its way to stopping.
         self.waits.stop();

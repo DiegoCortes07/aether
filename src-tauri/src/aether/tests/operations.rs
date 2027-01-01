@@ -66,6 +66,29 @@ fn para_todo_stops_the_jobs_pauses_the_orders_and_says_it_without_touching_the_s
     assert_eq!(r.aether.say("¿sigues ahí?").unwrap().reply, "Aquí sigo.", "the next message is a turn like any other");
 }
 
+/// The tick of a pipeline may be starting an agent, which takes its time.
+#[test]
+fn para_todo_stops_the_processes_and_pauses_the_orders_before_it_waits_for_a_tick() {
+    use crate::aether::orders::{Grant, Hire, Land, Order};
+    let r = interactive(&[]);
+    let job = r.aether.processes.register(processes::Kind::Server, "npm run dev".into(), None).unwrap();
+    let order = Order::new("o1", Some("interactive"), "Dos mejoras", "C:/repos/app", vec![Hire { name: "login".into(), title: "Hacer login".into(), task: "Haz login".into(), ..Default::default() }],
+        Grant { words: "Lanza un agente".into(), later: vec![], land: Land::Apart, build: false, place: None, unchecked: false, strays: false }, 1);
+    r.memory.order_create(&order, 1).unwrap();
+    let told = || job.stopping() && !r.memory.order_with_commands("o1").unwrap().unwrap().1.is_empty();
+    let tick = r.aether.pipelines.hold();
+    let (at_once, said) = std::thread::scope(|s| {
+        let stop = s.spawn(|| r.aether.stop_everything(false));
+        let started = std::time::Instant::now();
+        while !told() && started.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
+        let at_once = told();
+        drop(tick);
+        (at_once, stop.join().unwrap())
+    });
+    assert!(at_once, "{said}");
+    assert!(said.contains("Detenido: p1 · npm run dev.") && said.contains("En pausa: 1 encargo."), "{said}");
+}
+
 #[test]
 fn a_request_runs_successive_operations_without_a_card_or_a_persistent_grant() {
     let repo = temp_repo();
