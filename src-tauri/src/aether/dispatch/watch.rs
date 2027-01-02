@@ -47,6 +47,25 @@ impl Quiet {
         Quiet::TurnOver
     }
 
+    /// Same as [`Quiet::of`], promoting an unlinked or `TurnEnd`-less session to `Quiet::TurnOver` when its visible
+    /// terminal screen explicitly shows a final closing declaration above an idle composer (and no open tool/error).
+    pub(super) fn of_with_screen(
+        row: Option<&SessionRow>,
+        events: &[AgentEvent],
+        since: u64,
+        now: u64,
+        screen_done: bool,
+    ) -> Self {
+        let base = Self::of(row, events, since, now);
+        if base == Quiet::Unknown
+            && screen_done
+            && row.is_none_or(|r| r.open_tools.is_empty() && !matches!(r.state, "error" | "interrupted"))
+        {
+            return Quiet::TurnOver;
+        }
+        base
+    }
+
     /// Whether a silence of `idle_ms` merits a notice. `calm` (committed work and a clean tree) is asked only when it decides.
     pub(super) fn settles(self, idle_ms: u64, settle: Settle, calm: impl FnOnce() -> bool) -> Option<Settled> {
         let past = |times: u64| idle_ms >= settle.idle_ms.saturating_mul(times);

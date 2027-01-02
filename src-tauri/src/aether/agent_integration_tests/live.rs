@@ -110,3 +110,60 @@ fn selected_cli_resolves_conflict_and_resumes_verified_integration() {
     assert_eq!(std::fs::read_to_string(proof).unwrap(), "x");
     println!("{engine}: automatic resolver calls=1, approvals=1, verified candidate=1, both exact parents and both random values preserved, clean checkout");
 }
+
+#[test]
+fn finished_open_agy_terminal_branch_is_included_on_first_integration_attempt() {
+    use crate::assistant::actions::Terminals;
+    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+
+    struct OpenAgyHost {
+        session: SessionInfo,
+        screen: Vec<String>,
+    }
+
+    impl Terminals for OpenAgyHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![self.session.clone()]) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Err(TermError::not_found()) }
+        fn kill(&self, _: &str) -> Result<(), TermError> { Err(TermError::not_found()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.screen.clone()) }
+        fn screen(&self, _: &str) -> Result<Vec<String>, TermError> { Ok(self.screen.clone()) }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(TermError::not_found()) }
+    }
+
+    let f = temp_repo();
+    let repo = project(&f, "agyopen", success());
+    let tree = f.root.join("agy-worktree");
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap(), "aether/agyopen-abc123"]);
+
+    let h = harness(&[], &f.root);
+    h.aether.assistant.set_terminals(Arc::new(OpenAgyHost {
+        session: SessionInfo {
+            id: "agy1".into(),
+            program: "agy".into(),
+            title: "agyopen".into(),
+            cwd: tree.to_string_lossy().into_owned(),
+            linked_session_id: None,
+            started_ms: 1,
+            alive: true,
+            exit_code: None,
+            idle_ms: Some(8_000),
+            agents: vec![],
+        },
+        screen: vec![
+            "Informe final: implementé los cambios y los dejé commiteados.".into(),
+            "RAMA LISTA PARA INTEGRAR: sí".into(),
+            "".into(),
+            ">".into(),
+        ],
+    }));
+    h.aether.attach();
+
+    let card = h.aether.say(ORDER).unwrap().reply;
+    assert!(card.contains("aether/agyopen-abc123") && !card.contains("el agente sigue trabajando"), "{card}");
+    assert_eq!(cards(&h), 1, "{card}");
+    h.aether.say("sí").unwrap();
+    let report = outcome(&h);
+    assert!(report.contains("1/1"), "{report}");
+    assert_integrated(&repo);
+}

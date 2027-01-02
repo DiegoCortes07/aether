@@ -178,12 +178,62 @@ pub(super) struct Sight {
     places: HashMap<String, [String; 2]>,
     /// The sessions at a permission nobody was seen to answer.
     asking: Vec<String>,
+    /// Minimum silence before a confirmed `TurnEnd` or visible final report counts as quiet.
+    active_ms: u64,
     /// A terminal silent for this long is quiet.
     quiet_ms: u64,
     now: u64,
 }
 
 impl Sight {
+    /// Whether open hosted terminal `t` has already finished its turn (confirmed `TurnEnd` with no open tools or
+    /// pending waits, or an idle composer below a visible closing declaration) and been quiet for at least `active_ms`.
+    fn open_finished(&self, t: &SessionInfo, since: u64) -> bool {
+        if !t.idle_ms.is_some_and(|ms| ms >= self.active_ms) || self.asks(t, since) {
+            return false;
+        }
+        let min_turn_ts = t.started_ms.max(since);
+        let has_linked_turn_end = self.rows.iter().any(|row| {
+            row.parent.is_none()
+                && !row.ended
+                && runs(t, &row.id)
+                && row.open_tools.is_empty()
+                && !in_turn(row)
+                && !was_cut(row)
+                && !at_question(row, since)
+                && self.now.saturating_sub(row.last_ts) >= self.active_ms
+                && self.left(&row.id).is_none()
+                && self.events.iter().any(|e| {
+                    e.session_id == row.id
+                        && e.kind == Kind::TurnEnd
+                        && e.actor_id.is_none()
+                        && e.ts >= min_turn_ts
+                })
+        });
+        if has_linked_turn_end {
+            return true;
+        }
+        let any_open_tool_or_cut = self.rows.iter().any(|row| {
+            row.parent.is_none()
+                && !row.ended
+                && runs(t, &row.id)
+                && (!row.open_tools.is_empty() || was_cut(row) || self.left(&row.id).is_some())
+        });
+        !any_open_tool_or_cut
+            && self.host.as_deref().is_some_and(|host| crate::aether::screen_prompt::declares_done_now(host, t))
+    }
+
+    /// Positive confirmation that an unsettled mission's open agent terminal has already finished its post-start turn.
+    fn mission_confirmed_done(&self, who: &Expected, mission: &Mission) -> bool {
+        let hosted = mission.hosted.as_str();
+        let folder = folder_of(who, hosted);
+        let ids = live_in(&self.terminals, hosted, &folder);
+        let open: Vec<&SessionInfo> = self.terminals.iter()
+            .filter(|t| ids.contains(&t.id) && (t.program != PROGRAM_SHELL || t.agents.iter().any(|run| run.running())))
+            .collect();
+        !open.is_empty() && open.iter().all(|t| self.open_finished(t, mission.started_ms))
+    }
+
     /// How the worktree of `who` looks to somebody who asked for its branch at `since`.
     fn presence(&self, who: &Expected, mission: Option<&Mission>, since: u64) -> Presence {
         let hosted = hosted_of(mission);
@@ -191,8 +241,11 @@ impl Sight {
         let ids = live_in(&self.terminals, hosted, &folder);
         let (consoles, open): (Vec<&SessionInfo>, Vec<&SessionInfo>) = self.terminals.iter().filter(|t| ids.contains(&t.id))
             .partition(|t| t.program == PROGRAM_SHELL && !t.agents.iter().any(|run| run.running()));
-        let active = |t: &&SessionInfo| t.idle_ms.is_none_or(|ms| ms < self.quiet_ms);
-        if open.iter().any(active) { return Presence::Held(Why::Working, 0); }
+        let console_active = |t: &&SessionInfo| t.idle_ms.is_none_or(|ms| ms < self.quiet_ms);
+        let open_active = |t: &&SessionInfo| {
+            t.idle_ms.is_none_or(|ms| ms < self.quiet_ms) && !self.open_finished(t, since)
+        };
+        if open.iter().any(open_active) { return Presence::Held(Why::Working, 0); }
         if open.iter().any(|t| self.asks(t, since)) { return Presence::Held(Why::Asking, 0); }
         // What a mission's session said before its terminal ended is over, even when the host has forgotten it.
         let over = mission.filter(|m| !open.iter().any(|t| t.id == m.hosted)).and_then(|m| m.settled_ms).unwrap_or(0);
@@ -211,14 +264,15 @@ impl Sight {
         let unanswered = |(row, root): &(&SessionRow, &SessionRow)| !here(root) && self.asking.contains(&row.id) && silent(row) >= self.quiet_ms;
         if sessions.iter().any(|session| working(session.0, self.now) && !unanswered(session)) { return Presence::Held(Why::Working, 0); }
         if let Some((row, _)) = sessions.iter().find(|session| unanswered(session)) { return Presence::Held(Why::Permission, silent(row)); }
-        if consoles.iter().any(active) {
+        if consoles.iter().any(console_active) {
             let left = self.last(who, hosted).map_or(0, |row| row.last_ts);
             return Presence::Held(Why::Console, self.now.saturating_sub(left.max(since)));
         }
         // Of one without a terminal here, what it last did is all that tells how long it has been silent.
         let outside: Vec<&(&SessionRow, &SessionRow)> = sessions.iter().filter(|(_, root)| !here(root)).collect();
         let Some(ms) = open.iter().filter_map(|t| t.idle_ms).chain(outside.iter().map(|(row, _)| silent(row))).min() else { return Presence::Nobody };
-        if ms < self.quiet_ms { return Presence::Held(Why::Working, 0); }
+        let all_open_finished = !open.is_empty() && outside.is_empty() && open.iter().all(|t| self.open_finished(t, since));
+        if ms < self.quiet_ms && !all_open_finished { return Presence::Held(Why::Working, 0); }
         let mut quiet = open.iter().filter_map(|t| t.linked_session_id.as_deref()).chain(outside.iter().map(|(_, root)| root.id.as_str()));
         Presence::Quiet { ms, left: quiet.find_map(|session| self.left(session)) }
     }
@@ -316,7 +370,24 @@ pub(super) fn said_not_ready(branches: &[Expected], missions: &[Mission], sight:
 /// Whether somebody is still on `who`, so that what its branch shows now is not what it will end up with.
 pub(super) fn busy(who: &Expected, missions: &[Mission], sight: Option<&Sight>) -> bool {
     let mission = mission_of(who, missions);
-    mission.is_some_and(|m| m.settled.is_none() && !m.discarded) || sight.is_none_or(|sight| !matches!(sight.presence(who, mission, 0), Presence::Nobody))
+    let Some(sight) = sight else { return true };
+    let presence = sight.presence(who, mission, 0);
+    let quiet_clean = || {
+        let cut = sight.cut(who, hosted_of(mission), 0).is_some_and(|(row, _)| !sight.ended(row));
+        !cut && matches!(unfinished(who), Ok(None))
+    };
+    if let Some(m) = mission.filter(|m| m.settled.is_none() && !m.discarded) {
+        let confirmed_done = matches!(presence, Presence::Quiet { left: None, .. })
+            && quiet_clean()
+            && sight.mission_confirmed_done(who, m)
+            && sight.not_ready(who, hosted_of(Some(m))).is_none();
+        return !confirmed_done;
+    }
+    match presence {
+        Presence::Nobody => false,
+        Presence::Quiet { left: None, .. } => !quiet_clean(),
+        Presence::Held(_, _) | Presence::Quiet { left: Some(_), .. } => true,
+    }
 }
 
 /// Who `item` still waits for. Without `sight`, the ms the terminals have been unreadable for, nobody is finished.
@@ -387,9 +458,10 @@ impl Aether {
         let host = self.assistant.terminals();
         let terminals = match &host { Some(host) => terminals(host.as_ref())?, None => Vec::new() };
         let events = self.assistant.events();
+        let settle = *self.settle.lock().unwrap();
         Some(Sight {
             rows: assistant::session_rows(&events), asking: assistant::waiting_sessions(&events), places: places(&events),
-            quiet_ms: self.settle.lock().unwrap().idle_ms, now: crate::collector::now_ms(), host, terminals, events,
+            active_ms: settle.active_ms, quiet_ms: settle.idle_ms, now: crate::collector::now_ms(), host, terminals, events,
         })
     }
 

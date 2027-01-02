@@ -1500,6 +1500,17 @@ impl Aether {
                     let heard = aether.heard_of(&rest, id);
                     if heard == awake.borrow().is_some() { awake.replace((!heard).then(|| rest.awake(&engine))); }
                 }
+                if sent
+                    && !card.waiting
+                    && screen_wait.is_none()
+                    && seen.as_ref().is_some_and(|s| {
+                        s.alive
+                            && s.idle_ms.is_some_and(|ms| ms >= settle.idle_ms)
+                            && crate::aether::screen_prompt::declares_done_now(term.as_ref(), s)
+                    })
+                {
+                    watch.saw_work();
+                }
                 match watch.observe(seen.as_ref(), now_ms()) {
                     Some(watch::Settled::Idle) | None if screen_wait.is_some() => {
                         watch.rearm();
@@ -1522,11 +1533,14 @@ impl Aether {
                     .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(events())));
                 if !waiting {
                     if check_start { continue; }
-                    // The first silence is a pause unless the session itself closed its turn.
+                    // The first silence is a pause unless the session itself closed its turn (or its visible terminal
+                    // screen already shows an explicit closing declaration above an idle composer).
                     let row = seen.as_ref().and_then(|s| s.linked_session_id.as_deref())
                         .and_then(|id| sessions().iter().find(|r| r.id == id));
                     let now = now_ms();
-                    let quiet = watch::Quiet::of(row, events(), watch_started_ms, now);
+                    let screen_done = seen.as_ref()
+                        .is_some_and(|s| s.alive && crate::aether::screen_prompt::declares_done_now(term.as_ref(), s));
+                    let quiet = watch::Quiet::of_with_screen(row, events(), watch_started_ms, now, screen_done);
                     if quiet == watch::Quiet::TurnOver && !watch::current(progress, now) { continue; }
                     if paused.is_some() && quiet != watch::Quiet::TurnOver {
                         paused = Some(now);

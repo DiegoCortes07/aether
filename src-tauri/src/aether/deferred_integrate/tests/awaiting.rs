@@ -652,3 +652,45 @@ fn it_looks_again_by_itself_until_the_batch_goes_in() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn finished_open_agy_terminal_is_not_busy_while_dirty_or_active_one_stays_busy() {
+    let c = case();
+    let tree = c.tree("uno");
+    c.terminal("uno", |t| {
+        t.program = "agy".into();
+        t.idle_ms = Some(8_000);
+    });
+    c.event("uno", Kind::Prompt, 20_000, |e| e.agent = Agent::Agy);
+    c.event("uno", Kind::Message, 9_000, |e| {
+        e.agent = Agent::Agy;
+        e.text = Some("Informe final.\nRAMA LISTA PARA INTEGRAR: sí".into());
+    });
+    c.event("uno", Kind::TurnEnd, 8_000, |e| e.agent = Agent::Agy);
+
+    let who = expected("m1", "uno", "aether/uno-a1b2c3", &tree);
+    let mut m = mission("m1", "uno", "aether/uno-a1b2c3", &c.repo.repo, &tree);
+    m.hosted = "t-uno".into();
+    m.started_ms = 1;
+
+    // Even while the terminal stays open and idle_ms < quiet_ms (120s), TurnEnd + clean commit is NOT busy
+    // (both with a settled/absent mission and with an unsettled mission during its report delay).
+    let sight = c.h.aether.sight();
+    assert!(!super::super::awaiting::busy(&who, &[], sight.as_ref()), "open finished AGY terminal must not be busy");
+    assert!(!super::super::awaiting::busy(&who, std::slice::from_ref(&m), sight.as_ref()), "confirmed TurnEnd on unsettled mission must not block integration");
+
+    // Uncommitted changes keep the quiet open terminal busy (also protecting targets::select deferred scheduling).
+    std::fs::write(tree.join("wip.txt"), "uncommitted").unwrap();
+    let sight_dirty = c.h.aether.sight();
+    assert!(super::super::awaiting::busy(&who, &[], sight_dirty.as_ref()), "uncommitted work must keep open agent busy");
+    std::fs::remove_file(tree.join("wip.txt")).unwrap();
+
+    // A new running tool flips the agent back to busy immediately.
+    c.event("uno", Kind::ToolStart, 100, |e| {
+        e.agent = Agent::Agy;
+        e.tool = Some("run_command".into());
+    });
+    c.terminal("uno", |t| t.idle_ms = Some(100));
+    let sight_working = c.h.aether.sight();
+    assert!(super::super::awaiting::busy(&who, &[], sight_working.as_ref()), "active tool must keep agent busy");
+}

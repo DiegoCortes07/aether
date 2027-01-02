@@ -72,12 +72,16 @@ pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String
 
     let fits = |run: &AgentRun, agent: Agent, session: &(Agent, &str), require_cwd: bool| -> bool {
         let Some(s) = seen.get(session) else { return false };
+        let project = s.project.as_deref().filter(|p| !p.trim().is_empty());
+        let same_cwd = project.is_some_and(|p| norm(p) == norm(&run.cwd));
         session.0 == agent
-            && (!require_cwd || s.started)
+            // An Antigravity conversation started in this exact worktree after the terminal opened can still be linked
+            // unambiguously by its matching folder even if step 0 (`:0:content`) was missed or rotated.
+            && (!require_cwd || s.started || (agent == Agent::Agy && same_cwd))
             && s.first_ts >= run.started_ms
             // An Antigravity conversation may not say its folder (its transcript has none): its start, its time and being
             // the only one that fits tie it, as for a run inside a shell.
-            && s.project.as_deref().filter(|p| !p.trim().is_empty()).map_or(!require_cwd || agent == Agent::Agy, |p| norm(p) == norm(&run.cwd))
+            && project.map_or(!require_cwd || agent == Agent::Agy, |p| norm(p) == norm(&run.cwd))
     };
 
     let mut candidates: Vec<Vec<&str>> = Vec::new();
@@ -189,7 +193,17 @@ mod tests {
         assert!(console_links(&[agy.clone()], &[elsewhere]).is_empty());
         let mut older = start;
         older.ts = 9_000;
-        assert!(console_links(&[agy], &[older]).is_empty());
+        assert!(console_links(&[agy.clone()], &[older]).is_empty());
+        // Fallback: if step 0 was missed, an unlinked AGY session whose reported folder matches the terminal's worktree
+        // and started after the terminal opened still links uniquely (while another folder or ambiguous pairs do not).
+        assert_eq!(
+            console_links(&[agy.clone()], &[event(Agent::Agy, "agy:conv-late", Some("c:\\work\\app\\"), 10_500)]),
+            vec![("t1".to_string(), "agy:conv-late".to_string())]
+        );
+        assert!(console_links(&[agy], &[
+            event(Agent::Agy, "agy:conv-a", Some("C:/Work/app"), 10_500),
+            event(Agent::Agy, "agy:conv-b", Some("C:/Work/app"), 10_600),
+        ]).is_empty());
     }
 
     #[test]

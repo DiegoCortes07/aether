@@ -127,6 +127,42 @@ pub(super) fn open_chat_question(program: &str, shown: &[String]) -> bool {
     })
 }
 
+/// Whether a hosted terminal's visible screen shows an idle composer below an explicit, unquoted final-report
+/// closing declaration (`AETHER:TASK_DONE` or `RAMA LISTA PARA INTEGRAR: sí`) with no pending prompt or question.
+pub(in crate::aether) fn declares_done_on_screen(program: &str, shown: &[String]) -> bool {
+    let Some(composer) = super::first_task::composer_slice(program, shown) else { return false };
+    if question(composer).is_some()
+        || super::live_wait::detect(program, shown).is_some()
+        || open_chat_question(program, shown)
+    {
+        return false;
+    }
+    let above_len = shown.len().saturating_sub(composer.len());
+    let is_chrome = |line: &str| {
+        let t = line.trim();
+        t.is_empty() || t.chars().all(|c| matches!(c, '─' | '━' | '│' | '┃' | '╭' | '╮' | '╰' | '╯' | ' '))
+    };
+    let mut lines: Vec<&str> = shown[..above_len]
+        .iter()
+        .map(|line| line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '┃')))
+        .collect();
+    while lines.last().is_some_and(|line| is_chrome(line)) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return false;
+    }
+    let mut probe = crate::model::AgentEvent::new(crate::model::Agent::Agy, "", 0, crate::model::Kind::Message);
+    probe.text = Some(lines.join("\n"));
+    probe.declares_task_done() && probe.declares_not_ready().is_none()
+}
+
+/// Same as [`declares_done_on_screen`], reading the terminal's rendered screen (or tail fallback).
+pub(in crate::aether) fn declares_done_now(term: &dyn Terminals, host: &SessionInfo) -> bool {
+    let shown = shown_now(term, host);
+    declares_done_on_screen(&host.program, &shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +252,19 @@ mod tests {
         ] {
             assert!(question(&lines(output)).is_none(), "false positive on code/log:\n{output}");
         }
+    }
+
+    #[test]
+    fn declares_done_on_screen_recognizes_final_report_above_idle_composer_and_rejects_declines_or_modals() {
+        let done_agy = lines("Implementé el módulo y corrí las pruebas.\n  RAMA LISTA PARA INTEGRAR: sí  \n\n> Auto mode: edits & safe commands\n  ctrl+c to exit");
+        assert!(declares_done_on_screen("agy", &done_agy));
+        let done_bare = lines("Listo.\nAETHER:TASK_DONE\n\n>");
+        assert!(declares_done_on_screen("agy", &done_bare));
+        let not_ready = lines("Falta migrar.\nRAMA LISTA PARA INTEGRAR: no — falta migración\n\n>");
+        assert!(!declares_done_on_screen("agy", &not_ready));
+        let streaming = lines("Resumen\nRAMA LISTA PARA INTEGRAR: sí\nCompilando...");
+        assert!(!declares_done_on_screen("agy", &streaming), "requires an idle composer below the report");
+        let quoted = lines("Ejemplo:\n```text\nAETHER:TASK_DONE\n\n>");
+        assert!(!declares_done_on_screen("agy", &quoted), "unclosed code fence is not a closing declaration");
     }
 }

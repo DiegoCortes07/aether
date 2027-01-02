@@ -7087,3 +7087,38 @@ fn what_goes_on_after_compacting_the_chat_speaks_in_the_new_one() {
     assert!(wait_for(|| kept(&r, &id, "Encargo ", " terminado tras 1 ") == 1), "{:?}", r.memory.conversation_turns("tui", 60));
     assert!(wait_for(|| r.aether.wake_due()));
 }
+
+#[test]
+fn agy_mission_with_visible_final_report_escapes_paused_silence_and_settles() {
+    let r = rig();
+    r.aether.attach();
+    *r.host.listed_program.lock().unwrap() = Some("agy");
+    assert!(dispatch_requested(&r, "agyfin", FOLLOW_MISSION).starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let worktree = r.t.root.join("proj-worktrees/agyfin");
+    std::fs::write(worktree.join("done.txt"), "ready\n").unwrap();
+    git(&worktree, &["add", "done.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "done"]);
+    session_event(&r, crate::model::Kind::Prompt, |_| {});
+    r.host.idle.store(0, Ordering::SeqCst);
+    let before = r.host.listings.load(Ordering::SeqCst);
+    assert!(wait_for(|| r.host.listings.load(Ordering::SeqCst) >= before + 3));
+    r.host.idle.store(7_000, Ordering::SeqCst);
+    assert!(wait_for(|| notices(&r, "agyfin").iter().any(|s| s.contains("silencio"))), "{:?}", notices(&r, "agyfin"));
+    assert!(r.aether.missions.lock().unwrap()[0].settled.is_none(), "paused before final report appears");
+
+    // Once Antigravity's final report is visible above its idle composer, the watcher exits the paused loop and settles.
+    *r.host.screen.lock().unwrap() = Some(vec![
+        "Implementé el cambio y lo dejé commiteado.".into(),
+        "RAMA LISTA PARA INTEGRAR: sí".into(),
+        "".into(),
+        ">".into(),
+    ]);
+    assert!(wait_for(|| r.aether.missions.lock().unwrap()[0].settled.is_some()), "visible final report must settle mission: {:?}", r.says());
+    assert!(
+        wait_for(|| notices(&r, "agyfin").iter().any(|s| s.contains("el agente cerró su turno") && s.contains("Lista para integrar"))),
+        "{:?}",
+        notices(&r, "agyfin")
+    );
+    r.host.alive.store(false, Ordering::SeqCst);
+}

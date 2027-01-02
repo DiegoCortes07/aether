@@ -145,3 +145,28 @@ fn rearming_needs_new_work_before_quiet_counts_again() {
     assert_eq!(w.observe(Some(&term(true, Some(0), None)), 22_000), None);
     assert_eq!(w.observe(Some(&term(true, Some(10_000), None)), 32_000), Some(Settled::Idle));
 }
+
+#[test]
+fn quiet_with_screen_promotes_unlinked_final_report_without_overriding_open_tools_subagents_or_errors() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let eval = |events: &[AgentEvent], screen_done: bool| {
+        let rows = crate::assistant::session_rows(events);
+        Quiet::of_with_screen(rows.iter().find(|r| r.id == "s"), events, 2, 1_000, screen_done)
+    };
+    let event = |ts, kind| AgentEvent::new(Agent::Agy, "s", ts, kind);
+
+    assert_eq!(eval(&[], false), Quiet::Unknown);
+    assert_eq!(eval(&[], true), Quiet::TurnOver, "unlinked agent showing explicit final report settles as TurnOver");
+    assert_eq!(eval(&[event(3, Kind::Prompt)], true), Quiet::TurnOver, "missing TurnEnd with explicit final report settles as TurnOver");
+
+    let mut tool = event(4, Kind::ToolStart);
+    tool.tool = Some("run_command".into());
+    tool.call_id = Some("c1".into());
+    assert_eq!(eval(&[event(3, Kind::Prompt), tool], true), Quiet::Unknown, "open tool must never be overridden");
+
+    let mut child = event(4, Kind::SubagentStart);
+    child.call_id = Some("child".into());
+    assert_eq!(eval(&[event(3, Kind::Prompt), child, event(5, Kind::TurnEnd)], true), Quiet::LeftRunning, "running subagent must never be overridden");
+
+    assert_eq!(eval(&[event(3, Kind::Prompt), event(4, Kind::Error)], true), Quiet::Unknown, "error state must never be overridden");
+}
