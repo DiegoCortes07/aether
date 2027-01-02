@@ -12,6 +12,26 @@ Usa **`/processes`** o, con algo en marcha en el chat, escribe «qué procesos e
 
 Estos controles no inician una conversación con el modelo, no responden a una confirmación pendiente y no aceptan un PID externo. No uses `/stop`: ese comando es para agentes.
 
+## Lo que ves mientras corre y cuando termina
+
+**Mientras corre**, cada trabajo queda fijo encima del cuadro donde escribes: qué es, dónde corre, cuánto lleva y lo último que escribió. No se mueve con la conversación.
+
+- Un clic en él muestra sus últimas líneas y cómo detenerlo.
+- Con más de tres a la vez se resumen en una línea; un clic los muestra todos.
+- Un servidor que ya responde enseña su dirección. Una espera dice qué espera.
+- Lo que dura menos de 3 segundos no llega a aparecer ahí, salvo los procesos, los trabajos en la nube y las esperas.
+
+**Al terminar**, deja una ficha en la conversación con el resultado, el tiempo, dónde corrió y el final de su salida.
+
+| Ficha | Qué significa |
+|---|---|
+| `✓` verde | Terminó bien. Un clic muestra el final de la salida. |
+| `✕` roja | Falló. El motivo y el final de la salida ya están a la vista; un clic los cierra. |
+| `■` ámbar | La detuviste tú. |
+| `?` ámbar | No se pudo confirmar cómo terminó. |
+
+Lo que termina enseguida deja una sola línea. Cada conversación muestra solo sus trabajos.
+
 ## Probar un proyecto sin abrir otro agente
 
 El chat usa el motor que ya elegiste. Para leer un archivo o revisar un repositorio, pide la lectura directamente; no necesitas habilitar ediciones ni abrir una terminal. Las lecturas conservan sus límites de acceso. Para desarrollo complejo o si pides expresamente otro agente, sigue disponible la delegación.
@@ -56,7 +76,7 @@ Un [comando](aether-operations.md) o una [comprobación](aether-autonomy.md#comp
 
 ## Cuando algo termina, el modelo sigue solo
 
-La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, su línea aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
+La respuesta termina, pero el trabajo no: puedes seguir conversando mientras tanto. Cuando el proceso acaba, [su ficha](#lo-que-ves-mientras-corre-y-cuando-termina) aparece en el chat y el modelo abre un turno propio, **sin que escribas**. Lee lo que habías pedido, el resultado y las últimas líneas de la salida; te cuenta qué significa y continúa con lo que dependía de eso. Un fallo no cierra la tarea: busca la causa y propone la corrección. Funciona igual con todos los motores del chat, también OpenCode y DeepSeek.
 
 Tu petición sigue en pie después de su turno, así que no la repites ni vuelves a autorizar cada paso. Por ejemplo, con «fusiona la rama interfaz en main y cuando termine ejecuta la comprobación», Aether la ejecuta al acabar la fusión, aunque entretanto le hayas preguntado otra cosa. Hace lo que dice esa petición y nada más. [Hasta cuándo vale una petición](#hasta-cuándo-vale-una-petición).
 

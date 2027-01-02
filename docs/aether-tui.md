@@ -127,6 +127,19 @@ Si lo que pides admite varias lecturas con resultados distintos y nada de lo que
 
 Guías detalladas: [lectura del chat](chat-reading.md), [ramas](chat-branches.md), [lector de código](aether-code-reader.md) y [adjuntar imágenes](aether-images.md).
 
+### Tareas de Aether
+
+Cuando lo que pides le toma tres pasos o más, Aether los lista antes de empezar y los ves arriba a la derecha del chat, en el recuadro **Tareas de Aether**. También cuando lo hace todo él, sin lanzar agentes.
+
+- El paso en curso va resaltado y los hechos, tachados. El borde de abajo se llena según avanza.
+- Aparece desplegado. **Ctrl+T**, o un clic en su primera línea, lo pliega; plegado dice cuántos pasos van y cuál hace ahora.
+- **Te necesita**, en ámbar: espera tu respuesta para seguir.
+- **En pausa**: su turno terminó y quedaron pasos sin hacer. Escribe «sigue» para continuar. Tu siguiente mensaje cierra la lista.
+- Con todos los pasos hechos, se va a los 15 segundos. La lista queda en la conversación.
+- Si además hay [encargos](#lista-de-encargos), comparten el recuadro: «Tareas y 2 encargos».
+
+Es el propio modelo quien lista los pasos y dice cuáles terminó: el recuadro muestra su cuenta, no una comprobación. Si trabaja un rato sin lista o sin avanzar, Aether se lo recuerda una vez.
+
 ### Lista de encargos
 
 Un encargo es un trabajo que AETHER lleva hasta el final en segundo plano, paso a paso. Mientras haya alguno sin terminar, arriba a la derecha del chat hay un recuadro con cuántos pasos van hechos y qué hace ahora.
@@ -177,7 +190,7 @@ Desactivada por defecto (`ui_visual_inspect = false`). Si la activas con `/visio
 ## Referencias de implementación
 
 - [Teclas de la TUI](../src-tauri/src/tui/keys.rs), [registro de comandos](../src-tauri/src/tui/commands.rs) y [renderizado del chat](../src-tauri/src/tui/chat.rs).
-- [Menciones](../src-tauri/src/tui/mention.rs), [bandeja](../src-tauri/src/tui/inbox.rs), [cola y tarjetas](../src-tauri/src/tui/chat/panel.rs) y [lista de encargos](../src-tauri/src/tui/chat/orders.rs).
+- [Menciones](../src-tauri/src/tui/mention.rs), [bandeja](../src-tauri/src/tui/inbox.rs), [cola y tarjetas](../src-tauri/src/tui/chat/panel.rs), [tareas y encargos](../src-tauri/src/tui/chat/orders.rs), [trabajos en marcha](../src-tauri/src/tui/chat/dock.rs) y [fichas de resultado](../src-tauri/src/tui/chat/receipts.rs).
 - [Diseño de la aplicación](ARCHITECTURE.md) y [configuración inicial](aether-setup.md).
 
 [Índice de documentación](README.md)

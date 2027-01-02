@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trabajos de Aether y sus resultados: prototipos sobre Órbita</title>
+<!-- Un archivo, sin red. La pantalla son celdas de terminal (un carácter, su tinta y su fondo) con el motor de
+     docs/prototipos/lista-de-encargos.html: lo que se ve aquí se puede construir en ratatui. -->
+<style>
+:root {
+  color-scheme: dark; --bg: #100c1a; --plate: #1b162a; --line: #382f52; --mute: #a49abf; --soft: #cbc3e0; --text: #f7f3ff; --accent: #bfa6ff;
+  font: 16px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, ul, fieldset { margin: 0; padding: 0; border: 0 }
+body { background: var(--bg); color: var(--text) }
+h1, h2 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; line-height: 1.2; font-weight: 600; text-wrap: balance }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+#bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 12px 20px; background: var(--plate); border-bottom: 1px solid var(--line) }
+#bar h1 { font-size: 19px; margin-right: auto }
+#bar form { display: contents }
+fieldset { display: flex; min-width: 0; background: var(--bg); border-radius: 8px }
+label { cursor: pointer }
+label input { position: absolute; opacity: 0 }
+label span { display: block; padding: 5px 12px; border-radius: 8px; color: var(--mute) }
+label:hover span { color: var(--text) }
+label input:checked + span { background: var(--accent); color: var(--bg); font-weight: 600 }
+label input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px }
+button, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; cursor: pointer }
+button:hover, select:hover { border-color: var(--accent) }
+button:disabled { opacity: .5; cursor: default }
+#time { display: flex; align-items: center; gap: 14px; padding: 8px 20px; background: var(--plate); border-bottom: 1px solid var(--line) }
+#play { min-width: 10.5em; background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600 }
+#fold { min-width: 10em }
+#when { flex: 1; min-width: 8em; accent-color: var(--accent) }
+#clock { font-variant-numeric: tabular-nums; color: var(--soft); min-width: 3.2em; text-align: right }
+#screen { overflow-x: auto }
+#screen canvas { display: block; margin: 0 auto }
+#notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 32px 44px; padding: 40px 32px 72px; border-top: 1px solid var(--line) }
+#notes h2 { font-size: 19px; margin-bottom: 8px }
+#notes ul { padding-left: 1.1em }
+#notes li + li, #notes p + p, #notes ul + p { margin-top: 7px }
+#notes li, #notes p { color: var(--soft); max-width: 56ch; text-wrap: pretty }
+#notes b { color: var(--text); font-weight: 600 }
+#notes section[hidden] { display: none }
+</style>
+
+<header id="bar">
+  <h1>Trabajos y resultados</h1>
+  <form>
+    <fieldset>
+      <legend class="sr">Versión</legend>
+      <label><input type="radio" name="version" value="hoy"><span>Hoy</span></label>
+      <label><input type="radio" name="version" value="ficha" checked><span>A · Fichas en el chat</span></label>
+      <label><input type="radio" name="version" value="cuadro"><span>B · Cuadro flotante</span></label>
+      <label><input type="radio" name="version" value="columna"><span>C · Columna derecha</span></label>
+    </fieldset>
+    <fieldset>
+      <legend class="sr">Tamaño de la ventana</legend>
+      <label><input type="radio" name="size" value="tuya" checked><span>Grande</span></label>
+      <label><input type="radio" name="size" value="chica"><span>120 × 30</span></label>
+    </fieldset>
+    <label><span class="sr">Tema</span><select name="theme" aria-label="Tema">
+      <option value="nebulosa">Nebulosa</option>
+      <option value="constelacion">Constelación</option>
+      <option value="contraste">Alto contraste</option>
+      <option value="medianoche">Medianoche</option>
+      <option value="marte">Marte</option>
+      <option value="selene">Selene</option>
+    </select></label>
+  </form>
+</header>
+
+<div id="time">
+  <button type="button" id="play">Ver cómo avanza</button>
+  <input type="range" id="when" min="0" max="4" value="3" step="1" aria-label="Momento">
+  <output id="clock" for="when">10:46</output>
+  <button type="button" id="fold">Ver la salida</button>
+</div>
+
+<div id="screen" aria-hidden="true"><canvas></canvas></div>
+<pre id="text" class="sr"></pre>
+
+<main id="notes">
+  <section data-of="hoy">
+    <h2>Hoy</h2>
+    <p>Un trabajo son dos líneas con el mismo peso que cualquier otro paso. Se queda donde nació, así que al seguir conversando sube y se pierde.</p>
+    <p>Cuando termina solo cambia la marca. El motivo de un fallo llega como un párrafo más y la salida hay que pedirla con <b>/processes p1</b>.</p>
+  </section>
+  <section data-of="ficha">
+    <h2>A · Fichas en el chat</h2>
+    <p>Lo que está en marcha se queda fijo sobre el compositor, con su última línea y su tiempo. Nunca sube con la conversación.</p>
+    <p>Al terminar sale de ahí y deja una ficha de resultado en el chat, en el momento en que ocurrió: qué dejó, cuánto tardó y, si falló, el motivo con el final de la salida ya abierto.</p>
+  </section>
+  <section data-of="cuadro">
+    <h2>B · Cuadro flotante</h2>
+    <p>El mismo cuadro que ya elegiste para los encargos, arriba a la derecha. Cerrado, una fila por trabajo; abierto, dónde corre y su salida.</p>
+    <p>En el chat, cada resultado ocupa una sola línea que se despliega con un clic.</p>
+  </section>
+  <section data-of="columna">
+    <h2>C · Columna derecha</h2>
+    <p>Una pestaña <b>TRABAJOS</b> junto a CUOTAS y EQUIPOS, bajo el planeta. Un clic en un trabajo abre su resultado y su salida sobre el chat.</p>
+    <p>El chat queda igual de limpio que en B.</p>
+  </section>
+  <section>
+    <h2>Cómo se lee</h2>
+    <ul>
+      <li><b>◐</b> en marcha · <b>●</b> servidor que ya responde</li>
+      <li><b>✓</b> terminó bien · <b>✕</b> falló · <b>○</b> preparando</li>
+    </ul>
+    <p>El estado siempre va también con palabras. Haz clic en un trabajo para abrir o cerrar su salida.</p>
+  </section>
+  <section data-of="ficha">
+    <h2>Qué cuesta</h2>
+    <ul>
+      <li>Ocupa de tres a siete filas sobre el compositor mientras haya algo en marcha.</li>
+      <li>Con más de tres trabajos, los demás tienen que plegarse en una línea.</li>
+    </ul>
+  </section>
+  <section data-of="cuadro">
+    <h2>Qué cuesta</h2>
+    <ul>
+      <li>Comparte esquina con los encargos: con los dos a la vez tendrían que ser secciones del mismo cuadro.</li>
+      <li>Abierto, tapa el final de algunas líneas del chat.</li>
+    </ul>
+  </section>
+  <section data-of="columna">
+    <h2>Qué cuesta</h2>
+    <ul>
+      <li>Mientras miras los trabajos no ves las cuotas.</li>
+      <li>En ventanas pequeñas no hay columna y se reduce a una línea arriba.</li>
+      <li>Solo sirve así en Órbita; Horizonte y Colonia necesitan otro lugar.</li>
+    </ul>
+  </section>
+  <section>
+    <h2>Qué es de ejemplo</h2>
+    <p>Los trabajos, los tiempos, los agentes y las cuotas. El fallo de Antigravity usa el texto que Aether te mostró de verdad.</p>
+  </section>
+</main>
+
+<script>
+// ---------- Paletas de `theme/palettes.rs`, en el orden de `INKS` ----------
+
+const DARK_AGENTS = 'f0936a 52d0a6 ff6aa8 b79bff 7fb0ff 8b9dff', BRANDS = 'f48c5f 42d6a6 ff2e88 bb96ff 7aa6ff 4d6bfe';
+const LILAC = { planet: '2a2058 5a45a0 9078d8 cdb4ff f0dcd8', ring: '965a8c ffafe1' };
+const PALETTES = {
+  constelacion: { ...LILAC, ink: '05060f 0d0f14 151820 1a2030 30364a 404862 858b9c b0b8d2 e6e8ef b4a0ff ff96d2 75c9a3 e5b567 f08080', gold: 'ffd68c', agents: BRANDS },
+  contraste: { ...LILAC, ink: '0a0a0c 000000 0e0e12 222a60 9696aa 6e6e7d bebec8 e1e1eb ffffff dcc3ff ffafe1 00f0a0 ffd600 ff6e6e', gold: 'ffe4a0', agents: BRANDS },
+  nebulosa: { ink: '0a0712 100c1a 1b162a 2c2345 382f52 5f5480 a49abf cbc3e0 f7f3ff bfa6ff ff9fcb 7fdcb0 ffc774 ff8088', agents: DARK_AGENTS, planet: '1e1440 43307f 7b5fc9 b79cf5 f3e6ff', ring: '8a4a86 ffb3d9' },
+  medianoche: { ink: '060b18 0a1122 131e38 1c2d56 273963 4c6596 93a6ca bfcde8 f2f6ff 8ab8ff ffd08a 78d8b4 ffc46b ff8a8a', agents: DARK_AGENTS, planet: '0c1a3c 1f3f7c 3f74c4 86b6f2 eaf5ff', ring: '8a6d44 ffd9a0' },
+  marte: { ink: '120908 1b0f0d 2b1915 3d241d 53332a 8a5b4e c6a193 e5cabf fff4ed 8fcbe8 ff9b6b a8d39a ffc861 ff8475', agents: DARK_AGENTS, planet: '3a140c 7c2f1a bb5a30 e99a63 ffe3c4', ring: '4f7f96 b6e1f4' },
+  selene: {
+    light: true, ink: 'e0e4fb edf0fd fcfcff e8d7ff c0c7eb 8d96d3 555b8d 343a6c 0e1037 373eff b700a1 007149 a34700 c60039', gold: '875800',
+    veils: 'd6deff f7d8f3 c3f5de ffe5c6 ffdcdf', states: '009d67 de6715 ff3c5b 6280ff e83fcf', planet: '332492 6461da b7b6f6 eae8ff fefdff', ring: 'ffb0ed b500c1',
+    halo: '718fff d4c8ff', logo: '3436fe 922bf6 e22ab7', agents: 'bd4500 007c56 d30070 8e32fc 006dc6 4954ff', fills: 'e35604 009669 fe0788 9d61ff 0085ee 6077ff',
+  },
+};
+
+// ---------- Color ----------
+
+const R = (c) => (c >> 16) & 255, G = (c) => (c >> 8) & 255, B = (c) => c & 255;
+const rgb = (r, g, b) => (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
+const css = (c) => '#' + c.toString(16).padStart(6, '0');
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const mix = (a, b, t) => { t = clamp(t); return rgb(R(a) + (R(b) - R(a)) * t, G(a) + (G(b) - G(a)) * t, B(a) + (B(b) - B(a)) * t); };
+const ramp = (stops, v) => { const x = clamp(v) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)); return mix(stops[i], stops[i + 1], x - i); };
+const luminance = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(R(c)) + 0.7152 * f(G(c)) + 0.0722 * f(B(c)); };
+const contrast = (a, b) => { const x = luminance(a), y = luminance(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+/** El mismo ruido de `tui/scene.rs`. */
+const hash = (x, y) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const noise = (x, y) => {
+  const i = Math.floor(x), j = Math.floor(y), u = x - i, v = y - j, s = u * u * (3 - 2 * u), t = v * v * (3 - 2 * v);
+  const a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+  return a + (b - a) * s + (c - a) * t + (a - b - c + d) * s * t;
+};
+
+// ---------- Celdas: un carácter, su tinta y su fondo ----------
+
+const SPACE = 32, HALF = 0x2580, BRAILLE = 0x2800, MOONS = [0x25cf, 0x25c9];
+const isWord = (c) => c !== SPACE && !(c >= 0x2500 && c <= 0x259f) && !(c >= BRAILLE && c <= 0x28ff) && c !== 0xb7;
+
+class Grid {
+  constructor(w, h, bg) {
+    this.w = w; this.h = h;
+    this.ch = new Uint32Array(w * h).fill(SPACE);
+    this.fg = new Uint32Array(w * h).fill(bg);
+    this.bg = new Uint32Array(w * h).fill(bg);
+    this.bold = new Uint8Array(w * h);
+  }
+  in(x, y) { return x >= 0 && x < this.w && y >= 0 && y < this.h; }
+  under(x, y) { const i = y * this.w + x; return this.ch[i] === HALF ? mix(this.fg[i], this.bg[i], 0.5) : this.bg[i]; }
+  set(x, y, ch, fg, bg, bold) {
+    if (!this.in(x, y)) return;
+    const i = y * this.w + x;
+    this.bg[i] = bg ?? this.under(x, y);
+    this.ch[i] = typeof ch === 'number' ? ch : ch.codePointAt(0);
+    this.fg[i] = fg; this.bold[i] = bold ? 1 : 0;
+  }
+  put(x, y, text, fg, bg, bold, max = Infinity) {
+    let chars = [...text];
+    if (chars.length > max) chars = max > 1 ? [...chars.slice(0, max - 1), '…'] : [];
+    for (const c of chars) this.set(x++, y, c, fg, bg, bold);
+    return x;
+  }
+  right(x, y, text, fg, bg, bold) { const from = x - [...text].length; this.put(from, y, text, fg, bg, bold); return from; }
+  spans(x, y, list) { for (const [text, fg, bg, bold] of list) x = this.put(x, y, text, fg, bg, bold); return x; }
+  fill(x, y, w, h, bg) { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) this.set(i, j, SPACE, bg, bg); }
+  /** Un píxel de media celda sobre lo que haya. */
+  px(x, py, colour, a = 1) {
+    const y = py >> 1;
+    if (a <= 0 || !this.in(x, y)) return;
+    const i = y * this.w + x;
+    if (this.ch[i] !== HALF) { this.ch[i] = HALF; this.fg[i] = this.bg[i]; this.bold[i] = 0; }
+    if (py & 1) this.bg[i] = mix(this.bg[i], colour, a); else this.fg[i] = mix(this.fg[i], colour, a);
+  }
+  bar(x, y, w, share, ink, track) { const n = Math.max(share > 0 ? 1 : 0, Math.round(w * clamp(share))); for (let i = 0; i < w; i++) this.set(x + i, y, '━', i < n ? ink : track); }
+  box(x, y, w, h, ink) {
+    for (let i = x + 1; i < x + w - 1; i++) { this.set(i, y, '─', ink); this.set(i, y + h - 1, '─', ink); }
+    for (let j = y + 1; j < y + h - 1; j++) { this.set(x, j, '│', ink); this.set(x + w - 1, j, '│', ink); }
+    this.set(x, y, '╭', ink); this.set(x + w - 1, y, '╮', ink); this.set(x, y + h - 1, '╰', ink); this.set(x + w - 1, y + h - 1, '╯', ink);
+  }
+  /** `theme::repaint`: una palabra con menos de 4,5 de contraste toma una tinta más honda. */
+  legible(T) {
+    for (let i = 0; i < this.ch.length; i++) {
+      const least = T.next && MOONS.includes(this.ch[i]) ? 3 : 4.5, reads = (c) => contrast(c, this.bg[i]) >= least;
+      if (!isWord(this.ch[i]) || reads(this.fg[i])) continue;
+      this.fg[i] = [mix(this.fg[i], T.text, 0.35), T.soft, T.text, T.bg, T.plate].find(reads) ?? T.text;
+    }
+    return this;
+  }
+}
+
+const TERM_FONT = '"Cascadia Mono","Cascadia Code",Consolas,"DejaVu Sans Mono","Segoe UI Symbol",monospace';
+
+/** Dibuja las celdas en un lienzo, de 10 por 21 como en Windows Terminal. */
+class Term {
+  constructor(canvas) { this.canvas = canvas; this.ctx = canvas.getContext('2d', { alpha: false }); this.fit = new Map(); }
+  size(cols, rows, cssWidth) {
+    const dpr = Math.min(3, window.devicePixelRatio || 1), w = Math.round(cssWidth * dpr), h = Math.round((w * rows * 21) / (cols * 10));
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+    this.cw = w / cols; this.chh = h / rows; this.fit.clear();
+    this.ctx.font = `100px ${TERM_FONT}`;
+    this.fs = (this.cw * 100) / this.ctx.measureText('M').width;
+  }
+  draw(g) {
+    const { ctx, cw, chh } = this;
+    ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'center';
+    let font = '';
+    for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
+      const i = y * g.w + x, c = g.ch[i], x0 = Math.round(x * cw), x1 = Math.round((x + 1) * cw), y0 = Math.round(y * chh), y1 = Math.round((y + 1) * chh);
+      ctx.fillStyle = css(g.bg[i]); ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      if (c === SPACE) continue;
+      ctx.fillStyle = css(g.fg[i]);
+      if (this.shape(c, x0, y0, x1 - x0, y1 - y0)) continue;
+      const want = `${g.bold[i] ? 700 : 400} ${this.fs}px ${TERM_FONT}`;
+      if (want !== font) { ctx.font = want; font = want; }
+      const mid = (x0 + x1) / 2, base = y0 + (y1 - y0) * 0.5 + this.fs * 0.34;
+      let k = 1;
+      if (c > 0x2000) { // un símbolo de una fuente más ancha se queda en su celda
+        k = this.fit.get(c);
+        if (!k) { const w = ctx.measureText(String.fromCodePoint(c)).width; k = w > cw * 1.3 ? (cw * 1.3) / w : 1; this.fit.set(c, k); }
+      }
+      if (k < 1) { ctx.save(); ctx.translate(mid, base - this.fs * 0.34 * (1 - k)); ctx.scale(k, k); ctx.fillText(String.fromCodePoint(c), 0, 0); ctx.restore(); }
+      else ctx.fillText(String.fromCodePoint(c), mid, base);
+    }
+  }
+  /** Bloques, líneas y braille son geometría, para que se unan de celda a celda. */
+  shape(c, x, y, w, h) {
+    const { ctx, cw, chh } = this, r = (a, b, cc, d) => ctx.fillRect(x + a, y + b, cc, d);
+    const half = Math.round(h / 2), t = Math.max(1, Math.round(cw / 9)), mx = Math.floor((cw - t) / 2), my = Math.floor((chh - t) / 2);
+    if (c >= BRAILLE && c <= BRAILLE + 255) {
+      const bits = c - BRAILLE, s = Math.max(1, w * 0.19);
+      for (const [b, i, j] of [[1, 0, 0], [2, 0, 1], [4, 0, 2], [64, 0, 3], [8, 1, 0], [16, 1, 1], [32, 1, 2], [128, 1, 3]]) {
+        if (bits & b) { ctx.beginPath(); ctx.arc(x + w * (0.25 + i * 0.5), y + h * (0.125 + j * 0.25), s / 1.6, 0, 7); ctx.fill(); }
+      }
+      return true;
+    }
+    if (c === HALF) return r(0, 0, w, half), true;
+    if (c >= 0x2581 && c <= 0x2588) { const k = Math.round((h * (c - HALF)) / 8); return r(0, h - k, w, k), true; }
+    if (c >= 0x2589 && c <= 0x258f) return r(0, 0, Math.max(1, Math.round((w * (0x2590 - c)) / 8)), h), true;
+    const heavy = Math.max(2, Math.round(cw / 4.2)), hy = Math.floor((chh - heavy) / 2);
+    switch (String.fromCodePoint(c)) {
+      case '─': return r(0, my, w, t), true;
+      case '│': return r(mx, 0, t, h), true;
+      case '━': return r(0, hy, w, heavy), true;
+      case '├': return r(mx, 0, t, h), r(mx, my, w - mx, t), true;
+      case '└': return r(mx, 0, t, my + t), r(mx, my, w - mx, t), true;
+      case '╭': case '╮': case '╰': case '╯': {
+        const right = c === 0x256d || c === 0x2570, down = c === 0x256d || c === 0x256e, cx = x + mx + t / 2, cy = y + my + t / 2, rad = Math.min(w, h) / 2;
+        ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = t; ctx.beginPath(); ctx.moveTo(cx, down ? y + h : y);
+        ctx.lineTo(cx, cy + (down ? rad : -rad)); ctx.quadraticCurveTo(cx, cy, cx + (right ? rad : -rad), cy); ctx.lineTo(right ? x + w : x, cy); ctx.stroke();
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// ---------- De una paleta a los tonos de la pantalla (`dressed`) ----------
+
+const INKS = ['sunk', 'bg', 'plate', 'user', 'line', 'faint', 'mute', 'soft', 'text', 'accent', 'accent2', 'ok', 'warn', 'err'];
+const AGENT = { claude: 0, codex: 1, rose: 2, agy: 3, opencode: 4, deepseek: 5 };
+const hexes = (list) => list.split(' ').map((h) => parseInt(h, 16));
+const dress = (id, p) => {
+  const next = !!p.light, T = { id, next };
+  hexes(p.ink).forEach((c, i) => { T[INKS[i]] = c; });
+  T.planet = hexes(p.planet); T.ring = hexes(p.ring);
+  T.inks = hexes(p.agents); T.fills = hexes(p.fills ?? p.agents);
+  T.logo = next ? hexes(p.logo) : [T.accent, T.accent2];
+  T.halo = next ? hexes(p.halo) : null;
+  [T.okFill, T.warnFill, T.errFill, T.accentFill, T.accent2Fill] = next ? hexes(p.states) : [T.ok, T.warn, T.err, T.accent, T.accent2];
+  T.amber = T.warn; T.ruby = T.err;
+  T.gold = p.gold ? parseInt(p.gold, 16) : mix(T.warn, T.text, 0.35);
+  T.pill = mix(T.bg, T.line, 0.55); T.calm = next ? T.accentFill : mix(T.faint, T.accent, 0.35); T.code = mix(T.soft, T.text, 0.5);
+  const veil = next ? new Map([T.accent, T.accent2, T.ok, T.warn, T.err].map((c, i) => [c, hexes(p.veils)[i]])) : new Map();
+  T.tint = (c) => veil.get(c) ?? mix(T.bg, c, 0.2);
+  T.card = (c, much = 0.14) => veil.get(c) ?? mix(T.bg, c, much);
+  T.ink = (agent) => T.inks[AGENT[agent]]; T.fill = (agent) => T.fills[AGENT[agent]];
+  return T;
+};
+
+// ---------- Planeta (`scene/planet.rs`) ----------
+
+const TILT = -0.36, SQUASH = 0.27, STEPS = 9;
+const RINGS = [[1.38, 1.62, 0.95], [1.69, 1.9, 0.6]];
+const LIGHT = [-0.560224, -0.5002, 0.660264];
+const surface = (x, y) => {
+  const z = Math.sqrt(Math.max(0, 1 - x * x - y * y)), day = clamp(x * LIGHT[0] + y * LIGHT[1] + z * LIGHT[2]);
+  const lat = y * 0.95 - x * 0.3, lon = Math.atan2(x, z);
+  const cloud = noise(lon * 1.7 + 40, lat * 7 + 9) * 0.65 + noise(lon * 4 + 11, lat * 15) * 0.35, band = Math.sin(lat * 8 + cloud * 3) * 0.5 + 0.5;
+  return clamp(Math.round((0.05 + day ** 0.85 * (0.68 + band * 0.24 + cloud * 0.12)) * STEPS) / STEPS);
+};
+const sample = (u, v, T) => {
+  const sin = Math.sin(TILT), cos = Math.cos(TILT), a = u * cos + v * sin, b = (v * cos - u * sin) / SQUASH, far = Math.hypot(a, b);
+  const inside = u * u + v * v <= 1, on = RINGS.find(([from, to]) => far >= from && far <= to);
+  if (on && (b > 0 || !inside)) return [mix(T.ring[0], T.ring[1], clamp(0.5 - a * 0.28 + (b > 0 ? 0.25 : -0.2))), on[2]];
+  if (!inside) return null;
+  let light = surface(u, v);
+  const shade = Math.hypot(a, (b * SQUASH + 0.24) / SQUASH);
+  if (b > 0 && shade > 1.4 && shade < 1.9) light *= 0.62;
+  return [ramp(T.planet, light), 1];
+};
+const planetCache = new Map();
+const planetPixels = (T, radius, dx, dy) => {
+  const id = [T.id, radius, dx, dy].join();
+  if (!planetCache.has(id)) {
+    const out = [], reach = Math.ceil(radius * 1.95);
+    for (let y = -reach; y <= reach; y++) for (let x = -reach; x <= reach; x++) {
+      let r = 0, g = 0, b = 0, solid = 0;
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+        const s = sample((x + dx + i / 3) / radius, (y + dy + j / 3) / radius, T);
+        if (s) { r += R(s[0]) * s[1]; g += G(s[0]) * s[1]; b += B(s[0]) * s[1]; solid += s[1]; }
+      }
+      if (solid > 0.2) out.push([x, y, rgb(r / solid, g / solid, b / solid), solid / 9]);
+    }
+    planetCache.set(id, out);
+  }
+  return planetCache.get(id);
+};
+const planet = (g, cx, cy, radius, T) => {
+  const half = (v) => (Number.isInteger(v) ? 0.5 : 0);
+  for (const [x, y, c, a] of planetPixels(T, radius, half(cx), half(cy))) g.px(Math.floor(cx) + x, Math.floor(cy) + y, c, a);
+};
+const halo = (g, cx, cy, radius, reach, T, x0, x1) => {
+  for (let py = Math.max(0, Math.floor(cy - reach)); py < cy + reach; py++) for (let x = Math.max(x0, Math.floor(cx - reach)); x < Math.min(x1, cx + reach); x++) {
+    const d = Math.hypot(x + 0.5 - cx, py + 0.5 - cy), t = clamp((d - radius * 0.9) / (reach - radius * 0.9));
+    if (t < 1) g.px(x, py, ramp([T.halo[0], T.halo[1], T.bg], t * t * (3 - 2 * t)));
+  }
+};
+/** Dónde va una luna: `Orbit::centered` y `Orbit::cell`. */
+const orbit = (width, radius) => {
+  const cx = width / 2, cy = radius + 1.5, r = Math.min(radius, cx - 0.5), steps = Math.max(1, Math.round((r * Math.PI) / 4 / 1.15)), wide = r / Math.cos(Math.PI / 4 / steps);
+  return { cx, cy, cell: (turn) => { const a = (turn - 0.25) * Math.PI * 2; return [Math.floor(cx + Math.cos(a) * wide), Math.floor((cy + Math.sin(a) * wide) / 2)]; } };
+};
+
+// ---------- Nombre y mascotas ----------
+
+const LETTERS = { A: ['.##.', '#..#', '####', '#..#', '#..#'], E: ['###', '#..', '##.', '#..', '###'], T: ['###', '.#.', '.#.', '.#.', '.#.'], H: ['#..#', '#..#', '####', '#..#', '#..#'], R: ['###.', '#..#', '###.', '#.#.', '#..#'] };
+const logo = (g, x, py, ink) => {
+  let from = 0;
+  for (const letter of 'AETHER') {
+    LETTERS[letter].forEach((row, j) => [...row].forEach((on, i) => { if (on === '#') g.px(x + from + i, py + j, ink(from + i)); }));
+    from += LETTERS[letter][0].length + 1;
+  }
+};
+const SPRITES = { agy: ['....aaaa....', '............', '...######...', '..########..', '.##e####e##.', '.##e####e##.', '..########..', '...aa..aa...'] };
+const MINI = { codex: ['⢀⣵⣶⣮⡀', '⠏⣧⠿⣼⠹'], agy: ['⢀⣬⣭⣥⡀', '⠻⣼⠿⣧⠟'], claude: ['⢰⡶⣶⢶⡆', '⢻⢷⠿⡾⡟'], opencode: ['⣾⢛⠛⡛⣷', '⠻⡖⠒⢲⠟'] };
+const mascot = (g, x, py, agent, T) => SPRITES[agent].forEach((row, j) => [...row].forEach((part, i) => {
+  if (part !== '.') g.px(x + i, py + j, part === 'e' ? 0x14181e : part === 'a' ? mix(T.fill(agent), 0xffffff, T.next ? 0.3 : 0.55) : T.fill(agent));
+}));
+const AGENTS = { claude: { icon: '✻', name: 'Claude' }, codex: { icon: '⬡', name: 'Codex' }, agy: { icon: '✦', name: 'Antigravity' }, opencode: { icon: 'ϟ', name: 'OpenCode' } };
+const ROSTER = [], EVERYONE = [], QUOTAS = [];
+
+// ---------- Filas de una conversación: [texto, tinta, fondo, negrita] ----------
+
+const S = (text, fg, bg, bold) => [text, fg, bg, bold];
+const len = (text) => [...text].length;
+const cells = (spans) => spans.reduce((n, [text]) => n + len(text), 0);
+const air = (n) => S(' '.repeat(Math.max(0, n)), 0);
+const cut = (text, room) => (len(text) <= room ? text : room > 1 ? [...text].slice(0, room - 1).join('') + '…' : '');
+/** «**negrita**» y «`código`» en filas de `room` celdas. */
+const wrap = (text, room, T, ink = T.text, ground) => {
+  const chars = [], rows = [];
+  let bold = false, code = false, from = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!code && text.startsWith('**', i)) { bold = !bold; i++; } else if (text[i] === '`') code = !code; else chars.push([text[i], code ? 2 : bold ? 1 : 0]);
+  }
+  while (from < chars.length) {
+    let to = Math.min(chars.length, from + room);
+    if (to < chars.length) { let j = to; while (j > from && chars[j][0] !== ' ') j--; if (j > from) to = j; }
+    const row = [];
+    for (const [c, kind] of chars.slice(from, to)) {
+      if (row.length && row.at(-1).kind === kind) row.at(-1)[0] += c;
+      else row.push(Object.assign(kind === 2 ? S(c, T.accent2, T.plate) : kind === 1 ? S(c, T.gold, ground, true) : S(c, ink, ground), { kind }));
+    }
+    rows.push(row);
+    for (from = to; from < chars.length && chars[from][0] === ' ';) from++;
+  }
+  return rows.length ? rows : [[]];
+};
+const said = (text, inner, T) => {
+  const bullet = text.startsWith('- '), body = bullet ? text.slice(2) : text;
+  return wrap(body, inner - 2 - (bullet ? 2 : 0), T).map((row, i) => [air(3), ...(bullet ? [i ? air(2) : S('• ', T.accent)] : []), ...row]);
+};
+const bubble = (text, at, inner, T) => {
+  const rows = wrap(text, Math.floor(inner * 0.8) - 4, T, T.text, T.user), w = Math.max(...rows.map(cells)) + 4, lead = 1 + inner - w, edge = (c) => [air(lead), S(c.repeat(w), T.user)];
+  return [edge('▄'), ...rows.map((row, i) => [...(i ? [air(lead)] : [air(lead - 7), S(at, T.mute), air(2)]), S('  ', T.text, T.user), ...row, S(' '.repeat(w - 2 - cells(row)), T.text, T.user)]), edge('▀')];
+};
+const signature = (model, T) => [air(1), S('✦ Aether', T.accent, undefined, true), S(`  ${model}`, T.mute)];
+const steps = (words, T) => [air(1), S('▸ ', T.mute), ...words.flatMap((w, i) => [...(i ? [S(' · ', T.faint)] : []), S(w, T.mute)])];
+
+// ---------- Datos de ejemplo ----------
+
+ROSTER.splice(0, ROSTER.length,
+  { project: 'Aether', agents: [
+    { ag: 'agy', name: 'autenticación de la VM', age: '6m', stage: [3, 5], selected: true, turn: 0.13 },
+    { ag: 'claude', name: 'lista de encargos', age: '2h', turn: 0.4 },
+    { ag: 'codex', name: 'velocidad del selector', age: '9m', done: 'Listo para unir', unread: true, turn: 0.62 },
+  ] },
+  { project: 'sitio', agents: [{ ag: 'opencode', name: 'textos de la portada', age: '4m', stage: [1, 5], turn: 0.86 }] });
+EVERYONE.splice(0, EVERYONE.length, ...ROSTER.flatMap((p) => p.agents));
+QUOTAS.splice(0, QUOTAS.length,
+  { ag: 'claude', windows: [['5h', 100, '15:10'], ['Sem', 34, '06/01']] },
+  { ag: 'codex', windows: [['Sem', 91, '07/01']] },
+  { ag: 'agy', windows: [['5h', 97, '10:04'], ['Sem', 85, '03/01']] });
+
+const JOBS = {
+  web: { id: 'p1', title: 'npm run dev · sitio', short: 'npm run dev', place: 'este PC', tool: 'project_process', hoy: 'PC · p1 · PID 4812', url: 'http://localhost:5173', stop: '/kill p1',
+    out: ['> sitio@1.0.0 dev', '> vite', 'VITE v5.4.10  ready in 312 ms', '➜  Local:   http://localhost:5173/'] },
+  build: { id: '34fe1a', title: 'Compilar Aether para Windows', short: 'Compilar Aether', place: 'VM · nube-compila', tool: 'cloud_machine', hoy: 'VM nube-compila · 34fe1a70c292', actions: ['$ cargo build --release'], stop: 'cancela la compilación',
+    gist: 'agent-radar.exe, 42 MB', facts: [['Dejó', 'agent-radar.exe, 42 MB'], ['Desde', 'main · d88e193'], ['Avisos', '1, no impide usarlo']],
+    out: ['$ cargo build --release', '   Compiling ratatui', '   Compiling tokio', '   Compiling agent-radar', 'warning: unused variable: `room`', '    Finished `release` profile [optimized] in 3m 58s', 'agent-radar.exe  42 MB'] },
+  agy: { id: '7c59e3', title: 'Probar Antigravity en la VM', short: 'Probar Antigravity', place: 'VM · nube-2', tool: 'cloud_machine', hoy: 'VM nube-2 · 7c59e3ae4034', stop: 'cancela la prueba',
+    gist: 'no pudo autenticarse', facts: [['Motivo', 'authentication failed or timed out'], ['Salida', 'código 1'], ['Ahora', 'comprobar la sesión de agy en la VM']],
+    out: ['Iniciando Antigravity CLI en nube-2', 'Esperando autenticación…', 'authentication failed or timed out'] },
+};
+/** Cada momento: la hora, [estado, tiempo, líneas de salida] de cada trabajo y el que acaba de cambiar. */
+const MOMENTS = [
+  { clock: '10:41', focus: 'web', jobs: { web: ['run', '00:03', 2], build: ['prep', '00:02', 0], agy: ['run', '00:02', 1] } },
+  { clock: '10:42', focus: 'build', jobs: { web: ['ready', '00:31', 4], build: ['run', '00:30', 3], agy: ['run', '00:30', 2] } },
+  { clock: '10:43', focus: 'agy', jobs: { web: ['ready', '01:12', 4], build: ['run', '01:11', 4], agy: ['fail', '46 s', 3] } },
+  { clock: '10:46', focus: 'build', jobs: { web: ['ready', '04:20', 4], build: ['ok', '4 min 12 s', 7], agy: ['fail', '46 s', 3] } },
+  { clock: '10:52', focus: 'web', jobs: { web: ['ready', '10:48', 4], build: ['ok', '4 min 12 s', 7], agy: ['fail', '46 s', 3] } },
+];
+const LOOK = { prep: ['○', 'mute', 'Preparando'], run: ['◐', 'accent', 'En marcha'], ready: ['●', 'ok', 'Responde'], ok: ['✓', 'ok', 'Terminó bien'], fail: ['✕', 'err', 'Falló'] };
+
+const state = { version: 'ficha', size: 'tuya', theme: 'nebulosa', at: 3, folded: true, pick: '', sheet: '', tab: 'trabajos', open: {}, playing: false };
+const moment = () => MOMENTS[state.at];
+const jobOf = (key) => { const [s, time, n] = moment().jobs[key], job = JOBS[key], out = job.out.slice(0, n); return { ...job, key, s, time, out, live: s === 'prep' || s === 'run' || s === 'ready', line: s === 'prep' ? 'preparando el código' : s === 'ready' ? `responde en ${job.url}` : (out.at(-1) ?? '').trim() }; };
+const jobs = () => Object.keys(moment().jobs).map(jobOf);
+const isOpen = (job) => state.open[job.key] ?? (state.version === 'ficha' && job.s === 'fail');
+
+// ---------- Piezas ----------
+
+let SPOTS = [];
+const act = (row, run) => Object.assign(row, { act: run });
+const block = (...rows) => { rows[0].start = true; return [...rows, []]; };
+const markOf = (job, T, bg) => S(`${LOOK[job.s][0]} `, T[LOOK[job.s][1]], bg, true);
+/** Lo de la izquierda y lo de la derecha en una fila de `room` celdas; si no cabe, cede la derecha. */
+const duo = (left, right, room) => (cells(left) + cells(right) + 2 > room ? left : [...left, air(room - cells(left) - cells(right)), ...right]);
+/** Una fila con fondo propio y su canto de color, como la tarjeta de una confirmación. */
+const barred = (spans, inner, edge, bg, T) => [air(1), S('▌ ', edge, bg), ...spans.map(([t, f, b, bold, struck]) => S(t, f ?? T.text, b ?? bg, bold, struck)), S(' '.repeat(Math.max(0, inner - 2 - cells(spans))), T.text, bg)];
+const toggle = (key) => () => { state.open[key] = !isOpen(jobOf(key)); };
+const code = (line, job, T) => (job.s === 'fail' && line === job.out.at(-1) ? T.err : /^warning/.test(line) ? T.warn : T.code);
+const tail = (job, most, room, T) => job.out.slice(-most).map((line) => [S(cut(line, room), code(line, job, T))]);
+
+/** Hoy: `chat/receipts.rs`, celda por celda. */
+const receipt = (job, inner, T) => {
+  const [glyph, hue, word] = { prep: ['○', 'soft', 'Preparando'], run: ['●', 'accent', 'En ejecución'], ready: ['●', 'accent', 'En ejecución'], ok: ['✓', 'ok', 'Completado'], fail: ['✕', 'err', 'Falló'] }[job.s];
+  const room = Math.min(99, inner) - 2 - len(job.time) - 2, badge = len(job.tool) + 2;
+  return [
+    [air(1), S(`${glyph} `, T[hue]), S(job.title, T.text, undefined, true), air(room - len(job.title) - badge), S(` ${job.tool} `, T.soft, T.pill), S(`  ${job.time}`, T.mute)],
+    ...(job.actions ?? []).map((a) => [air(1), S('├─ ', T.faint), S(a, T.code)]),
+    [air(1), S('╰─ ', T.faint), S(word, T[hue]), S(' · ', T.faint), S(job.s === 'ready' ? `${job.hoy} · servidor disponible` : job.hoy, T.mute)],
+  ];
+};
+
+/** A: la ficha con lo que dejó un trabajo que terminó. */
+const result = (job, inner, T) => {
+  const hue = T[LOOK[job.s][1]], band = T.card(hue), on = T.plate, room = inner - 3, open = isOpen(job), flip = toggle(job.key);
+  const row = (spans, bg = on) => act(barred(spans, inner, hue, bg, T), flip);
+  return [
+    row(duo([markOf(job, T), S(job.title, T.text, undefined, true)], [S(LOOK[job.s][2], hue, undefined, true), S(` · ${job.time}`, T.soft)], room), band),
+    ...job.facts.map(([name, value], i) => row([air(2), S(name.padEnd(9), T.mute), S(cut(value, room - 11), i ? T.text : hue, undefined, !i)])),
+    row(duo([air(2), S(open ? '▾ ' : '▸ ', T.accent), S(open ? 'Salida' : `Ver la salida · ${job.out.length} líneas`, T.soft)], [S(`${job.place} · ${job.id}`, T.mute)], room)),
+    ...(open ? tail(job, 7, room - 4, T).map((r) => row([air(4), ...r], T.sunk)) : []),
+  ];
+};
+/** A: lo que está en marcha, fijo sobre el compositor. */
+const dock = (inner, T) => {
+  const live = jobs().filter((job) => job.live), room = inner - 3;
+  if (!live.length) return [];
+  return [
+    [air(1), S('En marcha', T.soft, undefined, true), S(`  ${live.length}`, T.mute)],
+    ...live.flatMap((job) => {
+      const hue = T[LOOK[job.s][1]], open = isOpen(job), flip = toggle(job.key), row = (spans, bg = T.plate) => act(barred(spans, inner, hue, bg, T), flip);
+      const says = job.s === 'ready' ? [S('responde en ', T.mute), S(job.url, T.accent)] : [S(cut(job.line, room - 4), T.mute)];
+      return [
+        row(duo([markOf(job, T), S(job.title, T.text, undefined, true)], [S(`${job.place}   `, T.mute), S(job.time, T.soft, undefined, true)], room)),
+        row([air(2), ...says]),
+        ...(open ? [...tail(job, 5, room - 4, T).map((r) => row([air(4), ...r], T.sunk)), row([air(2), S('Detener: ', T.mute), S(job.stop, T.accent)])] : []),
+      ];
+    }),
+  ];
+};
+
+/** B y C: un resultado en una sola línea del chat, que se despliega. */
+const oneLine = (job, inner, T) => {
+  const open = isOpen(job), hue = T[LOOK[job.s][1]], flip = toggle(job.key);
+  const head = [air(1), markOf(job, T), S(job.short, T.text, undefined, true), S(' · ', T.faint), S(job.gist, hue), S(' · ', T.faint), S(job.time, T.mute), S(open ? '  ▾' : '  ▸', T.accent)];
+  const more = open ? [...job.facts.slice(1).map(([name, value]) => [S(name.padEnd(9), T.mute), S(cut(value, inner - 14), T.text)]), ...tail(job, 7, inner - 6, T)] : [];
+  return [act(head, flip), ...more.map((r) => act([air(1), S('│ ', hue), air(1), ...r], flip))];
+};
+
+// ---------- La conversación de cada momento ----------
+
+const MODEL = 'opus-5.6';
+const talk = (inner, T) => {
+  const n = state.at, hoy = state.version === 'hoy', all = jobs();
+  const it = (words, ...say) => block(signature(MODEL, T), ...(words ? [steps(words, T)] : []), ...say.flatMap((t) => said(t, inner, T)));
+  const ended = (key) => { const job = jobOf(key); return block(...(state.version === 'ficha' ? result(job, inner, T) : oneLine(job, inner, T))); };
+  const rows = [
+    ...block(...bubble('cómo quedó la rama de los encargos?', '10:38', inner, T)),
+    ...it(['git', '1,2 s'], '**Está en `main` y sin conflictos.** No queda nada pendiente ahí.'),
+    ...block(...bubble('levanta el sitio, compila aether en la nube y prueba si antigravity entra en la vm', '10:41', inner, T)),
+  ];
+  if (hoy) rows.push(...all.flatMap((job) => block(...receipt(job, inner, T)).slice(0, -1)), []);
+  rows.push(...it(['3 trabajos'], '**Los tres están en marcha.** Puedes seguir escribiendo; te cuento cuando termine cada uno.'));
+  if (n >= 2) {
+    if (hoy) rows.push(...it(null, 'Antigravity no terminó en la nube: falló tras 46 s. Error que dio: «authentication failed or timed out» Trabajo 7c59e3ae4034. Código de salida: 1. La autenticación falló o agotó el tiempo de espera. Comprueba la sesión de la CLI en la VM antes de volver a pedirlo. No lo reintentaré automáticamente.'));
+    else rows.push(...ended('agy'), ...it(null, '**Antigravity no pudo entrar en la VM.** La máquina responde; lo que falló fue su autenticación.'));
+  }
+  if (n >= 3) {
+    if (hoy) rows.push(...it(null, 'La compilación en la nube terminó: `agent-radar.exe`, 42 MB, desde `d88e193`. Trabajo 34fe1a70c292. Código de salida: 0.'));
+    else rows.push(...ended('build'), ...it(null, '**La compilación está lista.** Hay un aviso menor que no impide usarla.'));
+  }
+  if (n >= 4) rows.push(
+    ...block(...bubble('qué cambió hoy en el chat?', '10:52', inner, T)),
+    ...it(['git', '0,9 s'], '**Tres cosas, todas del chat.**', '- Las órdenes se reconocen apenas las escribes', '- La lista de encargos flota sobre la conversación', '- Ya no se retiene un cambio por tocar muchos archivos'));
+  return rows;
+};
+
+const spot = (x, y, w, run, over) => (over ? SPOTS.unshift({ x, y, w, run }) : SPOTS.push({ x, y, w, run }));
+/** Las últimas filas que caben entre dos filas de la pantalla, desde el principio de un bloque. */
+const paint = (g, x, y0, y1, w, rows) => {
+  while (rows.length && !rows.at(-1).length) rows = rows.slice(0, -1);
+  const first = Math.max(0, rows.length - (y1 - y0 + 1));
+  let from = first;
+  while (from > 0 && from < rows.length && !rows[from].start) from++;
+  if (from >= rows.length) from = first;
+  const shown = rows.slice(from), top = y1 - shown.length + 1;
+  shown.forEach((r, i) => { g.spans(x, top + i, r); if (r.act) spot(x + 1, top + i, w - 2, r.act); });
+};
+const plate = (g, x, y, width, rows, ink, T) => {
+  g.fill(x - 1, y, width + 1, rows.length + 2, T.bg);
+  g.fill(x, y, width, rows.length + 2, T.plate);
+  g.box(x, y, width, rows.length + 2, ink);
+  rows.forEach((r, i) => { g.spans(x + 2, y + 1 + i, r); if (r.act) spot(x, y + 1 + i, width, r.act, true); });
+};
+
+/** B: el cuadro de los encargos, con los trabajos. */
+const floating = (g, x, y, w, T) => {
+  const all = jobs(), live = all.filter((j) => j.live), fresh = state.at < 4 ? all.filter((j) => j.s === 'fail') : [];
+  const list = state.folded ? [...fresh, ...live] : all, width = Math.min(state.folded ? 46 : 64, Math.floor(w * (state.folded ? 0.5 : 0.66))), inner = width - 4;
+  const lead = fresh.length ? S('✕ ', T.err, undefined, true) : S('◐ ', T.accent, undefined, true), flip = () => { state.folded = !state.folded; };
+  const words = `${live.length} en marcha${fresh.length ? ' · 1 falló' : ''}`;
+  const rows = [act(duo([lead, S('Trabajos', T.text, undefined, true)], [S(words, fresh.length ? T.err : T.soft), S(state.folded ? ' ▾' : ' ▴', T.mute)], inner), flip)];
+  for (const job of list) {
+    const hue = T[LOOK[job.s][1]], picked = !state.folded && job.key === (state.pick || moment().focus);
+    const pick = () => { if (state.folded) state.folded = false; state.pick = job.key; };
+    if (!state.folded) rows.push([]);
+    rows.push(act(duo([markOf(job, T), S(cut(state.folded ? job.short : job.title, inner - len(job.time) - 4), T.text, undefined, !state.folded)], [S(job.time, job.live ? T.soft : hue)], inner), pick));
+    if (state.folded) continue;
+    rows.push(act([air(2), S(LOOK[job.s][2], hue), S(` · ${job.place}`, T.mute)], pick));
+    if (picked) rows.push(...tail(job, 5, inner - 4, T).map((r) => act([S('│ ', hue), air(1), ...r], pick)), ...(job.live ? [[air(2), S('Detener: ', T.mute), S(job.stop, T.accent)]] : []));
+    else rows.push(act([air(2), S(cut(job.live ? job.line : job.gist, inner - 2), T.mute)], pick));
+  }
+  plate(g, x + w - width, y, width, rows, fresh.length ? T.err : mix(T.plate, T.accent, 0.45), T);
+};
+
+/** C: la esquina de las cuotas con una pestaña más. */
+const corner = (g, x, y, w, end, T) => {
+  const mine = state.version === 'columna', tab = mine ? state.tab : 'cuotas', live = jobs().filter((j) => j.live).length;
+  let at = x;
+  for (const [id, word] of [['cuotas', 'CUOTAS'], ['equipos', 'EQUIPOS'], ...(mine ? [['trabajos', `TRABAJOS ${live}`]] : [])]) {
+    spot(at, y - 1, len(word), () => { if (mine && id !== 'equipos') state.tab = id; });
+    at = g.put(at, y - 1, word, id === tab ? T.accent : T.mute, undefined, id === tab) + 2;
+  }
+  if (tab === 'cuotas') return quotas(g, x, y, w, end, T);
+  y++;
+  for (const job of jobs()) {
+    if (y + 2 > end) return;
+    const hue = T[LOOK[job.s][1]], open = () => { state.sheet = state.sheet === job.key ? '' : job.key; }, on = state.sheet === job.key;
+    g.spans(x, y, duo([markOf(job, T), S(cut(job.short, w - len(job.time) - 4), on ? T.accent : T.text, undefined, true)], [S(job.time, T.soft)], w));
+    g.spans(x + 2, y + 1, [S(LOOK[job.s][2], hue), S(` · ${job.place.replace('VM · ', '')}`, T.mute)]);
+    g.put(x + 2, y + 2, cut(job.s === 'ready' ? job.url.replace('http://', '') : job.live ? job.line : job.gist, w - 2), T.mute);
+    for (let i = 0; i < 3; i++) spot(x, y + i, w, open);
+    y += 4;
+  }
+};
+const sheet = (g, x, y, w, T) => {
+  const job = jobOf(state.sheet), inner = w - 4, hue = T[LOOK[job.s][1]], close = () => { state.sheet = ''; };
+  const facts = job.live ? [['Dónde', job.place], ['Detener', job.stop]] : [...job.facts, ['Dónde', `${job.place} · ${job.id}`]];
+  const rows = [
+    duo([markOf(job, T), S(job.title, T.text, undefined, true)], [S(LOOK[job.s][2], hue, undefined, true), S(` · ${job.time}`, T.soft)], inner), [],
+    ...facts.map(([name, value]) => [air(2), S(name.padEnd(9), T.mute), S(cut(value, inner - 12), T.text)]), [],
+    ...tail(job, 9, inner - 6, T).map((r) => [S('│ ', hue), air(1), ...r]), [],
+    [S('Esc', T.accent, undefined, true), S(' cerrar', T.mute)],
+  ];
+  plate(g, x, y, w, rows.map((r) => act(r, close)), mix(T.plate, hue, 0.6), T);
+};
+
+/** La columna del chat en cada versión. */
+const column = (g, x, y0, y1, w, T) => {
+  const below = state.version === 'ficha' ? dock(w - 2, T) : [], tall = below.length ? below.length + 1 : 0;
+  paint(g, x, y0, y1 - tall, w, talk(w - 2, T));
+  below.forEach((r, i) => { const y = y1 - below.length + 1 + i; g.spans(x, y, r); if (r.act) spot(x + 1, y, w - 2, r.act); });
+  if (state.version === 'cuadro') floating(g, x, y0, w, T);
+  if (state.version === 'columna') {
+    if (g.w < 139 || g.h < 28) { // sin columna derecha: una línea arriba
+      const spans = jobs().flatMap((job) => [markOf(job, T), S(`${job.short} `, T.soft), S(`${job.time}   `, T.mute)]);
+      g.fill(x, y0, w, 1, T.bg); g.spans(x + 1, y0, spans);
+      spot(x, y0, w, () => { state.sheet = state.sheet ? '' : moment().focus; }, true);
+      if (state.sheet) sheet(g, x + 1, y0 + 1, w - 2, T);
+    } else if (state.sheet) sheet(g, x + 1, y0, w - 2, T);
+  }
+};
+
+// ---------- Órbita (`designs/orbit.rs`, `roster.rs`, `quota.rs`, `composer_controls.rs`) ----------
+
+const composer = (g, x, y, w, T) => {
+  g.box(x, y, w, 3, T.faint);
+  g.put(g.put(x + 2, y + 1, '❯ ', T.accent, undefined, true), y + 1, 'Pregúntale a Aether…', T.mute, undefined, false, w - 6);
+  g.put(x + 2, y + 2, ' + Adjuntar  Contexto ', T.mute);
+  g.right(x + w - 2, y + 2, ' ↵ ', T.mute);
+  g.right(x + w - 5, y + 2, 'alto ', T.accent, undefined, true);
+  g.right(x + w - 10, y + 2, ` ${MODEL} `, T.soft);
+};
+const sayOf = (a, T) => (a.done ? [a.done, T.ok] : ['en reposo', T.mute]);
+const rests = (a) => !a.stage && !a.done;
+const least = (q) => q.windows.reduce((a, b) => (b[1] < a[1] ? b : a));
+const quotaInk = (left, T, calm) => (left < 10 ? T.err : left < 25 ? T.warn : calm);
+const roster = (g, x, y, w, T) => {
+  for (const { project, agents } of ROSTER) {
+    g.put(x, y++, project, T.mute);
+    for (const a of agents) {
+      const marks = a.unread ? [air(1), S('•', T.accent, undefined, true)] : [], quiet = a.selected ? T.soft : T.mute;
+      MINI[a.ag].forEach((row, n) => { if (a.selected) g.put(x - 1, y + n, '▎', T.accent); g.put(x, y + n, row, T.ink(a.ag)); });
+      g.spans(g.put(x + 6, y, cut(a.name, w - 7 - cells(marks)), a.selected ? T.accent : T.text, undefined, true), y, marks);
+      if (a.stage) {
+        g.bar(x + 6, y + 1, 12, a.stage[0] / a.stage[1], T.fill(a.ag), T.line);
+        if (w > 30) g.put(x + 19, y + 1, ` ${a.stage[0]}/${a.stage[1]} `, T.soft, T.tint(T.accent), true);
+      } else { const [word, ink] = sayOf(a, T); g.put(x + 6, y + 1, word, rests(a) ? quiet : ink); }
+      g.right(x + w - 1, y + 1, a.age, quiet);
+      y += 3;
+    }
+  }
+  return y;
+};
+const peek = (g, x, y, w, room, a, T) => {
+  for (let i = 0; i < w; i++) g.set(x + i, y, '─', i < 6 ? T.fill(a.ag) : mix(T.calm, T.bg, 0.55 + 0.4 * ((i - 6) / (w - 7))));
+  if (room < 9) return;
+  mascot(g, x, (y + 2) * 2, a.ag, T);
+  g.put(x + 13, y + 3, `${AGENTS[a.ag].icon} ${a.ag}`, T.ink(a.ag), undefined, true);
+  g.put(x + 13, y + 4, '6 min', T.mute);
+  g.put(x, y + 7, 'trabajando', T.ok);
+  g.spans(x, y + 8, [S('Aether', T.soft), S(' · ', T.faint), S('gemini-neon', T.mute)]);
+  if (room < 14) return;
+  wrap('«Reviso cómo entra cada proveedor en la VM.»', w, T, T.mute).slice(0, 3).forEach((r, i) => g.spans(x, y + 10 + i, r));
+  if (room >= 15) g.spans(x, y + 14, [S('Enter', T.accent, undefined, true), S(' terminal ', T.mute), S('o', T.accent, undefined, true), S(' detalle', T.mute)]);
+};
+const quotas = (g, x, y, w, end, T) => {
+  for (const q of QUOTAS) {
+    if (y + q.windows.length > end) return;
+    g.put(x, y++, `${AGENTS[q.ag].icon} ${AGENTS[q.ag].name}`, T.ink(q.ag), undefined, true);
+    for (const [label, left, reset] of q.windows) {
+      const bar = w - 17, ink = quotaInk(left, { ...T, err: T.errFill, warn: T.warnFill }, T.calm), n = Math.min(bar, Math.max(1, Math.round((left * bar) / 100)));
+      g.put(x, y, label, T.mute);
+      for (let i = 0; i < bar; i++) g.set(x + 4 + i, y, i < n ? '━' : '─', i < n ? ink : T.faint);
+      g.right(x + 4 + bar + 5, y, `${left}%`, left < 25 ? (left < 10 ? T.ruby : T.amber) : T.soft, undefined, left < 25);
+      g.put(x + 4 + bar + 6, y++, `↻ ${reset}`, T.mute);
+    }
+    y++;
+  }
+};
+const orbita = (W, H, T) => {
+  const g = new Grid(W, H, T.bg), content = W - 7, narrow = W < 139 || H < 28, left = Math.max(24, Math.floor(content * 0.18)), right = narrow ? -3 : Math.max(28, Math.floor(content * 0.36) - left);
+  const chatX = left + 4, chatW = W - left - 4 - right - 3, box = { x: chatX, y: H - 5, w: chatW }, colX = W - 1 - right, seams = narrow ? [chatX - 2] : [chatX - 2, colX - 2];
+  const big = right >= 40 && H >= 50, r = big ? 20 : 13, body = big ? 9.7 : 6.2, o = orbit(right, r);
+  if (T.halo && !narrow) halo(g, colX + o.cx, 2 + o.cy, body, big ? 22 : 14.6, T, colX - 1, W);
+  seams.forEach((x, n) => { for (let y = 1; y < H - 1; y++) g.set(x, y, '│', mix(T.bg, n ? T.line : T.accent, Math.min(1, Math.sin((y / (H - 1)) * Math.PI) * 1.6))); });
+  logo(g, 1, 3, (i) => ramp(T.logo, i / 26));
+  const y = roster(g, 1, 7, left, T);
+  if (H - y > 9) peek(g, 1, y, left, H - y - 1, EVERYONE.find((a) => a.selected), T);
+  column(g, chatX, 1, box.y - 1, chatW, T);
+  composer(g, box.x, box.y, box.w, T);
+  if (narrow) {
+    let x = chatX + 1;
+    for (const q of QUOTAS) { const l = least(q); x = g.put(g.put(x, 0, `${AGENTS[q.ag].icon} `, T.ink(q.ag)), 0, `${l[1]}%`, quotaInk(l[1], T, T.soft)) + 3; }
+    return g.legible(T);
+  }
+  planet(g, colX + o.cx, 2 + o.cy, body, T);
+  for (const a of EVERYONE.filter((a) => !rests(a))) {
+    const [mx, my] = o.cell(a.turn);
+    g.set(colX + mx, 1 + my, a.selected ? '◉' : '●', a.done ? T.okFill : T.fill(a.ag), undefined, true);
+  }
+  const below = 1 + r + 2, mid = (text) => colX + Math.floor((right - len(text)) / 2), caption = ' · acceso a la VM';
+  g.put(mid('Nikolsita ♥'), below, 'Nikolsita ♥', T.accent2, undefined, true);
+  g.spans(mid(`Aether${caption}`), below + 1, [S('Aether', T.text, undefined, true), S(caption, T.mute)]);
+  corner(g, colX + 2, below + 3, right - 4, H - 2, T);
+  return g.legible(T);
+};
+
+// ---------- La página ----------
+
+const $ = (sel) => document.querySelector(sel);
+const canvas = $('canvas'), term = new Term(canvas), cache = {};
+let grid = null, timer = 0;
+const measure = () => {
+  const room = document.documentElement.clientWidth;
+  if (state.size === 'chica') return { cols: 120, rows: 30, width: clamp(room, 900, 1200) };
+  const cols = clamp(Math.floor(room / 10), 140, 240), width = Math.max(1120, room);
+  return { cols, rows: clamp(Math.floor((innerHeight - $('#bar').offsetHeight - $('#time').offsetHeight) / ((width / cols) * 2.1)), 44, 62), width };
+};
+const shown = () => (state.version === 'cuadro' ? !state.folded : state.version === 'columna' ? !!state.sheet : state.version === 'ficha' && isOpen(jobOf(moment().focus)));
+const draw = () => {
+  const { cols, rows, width } = measure(), T = (cache[state.theme] ??= dress(state.theme, PALETTES[state.theme]));
+  SPOTS = [];
+  grid = orbita(cols, rows, T);
+  canvas.style.width = `${width}px`; canvas.style.height = `${(rows * width * 21) / (cols * 10)}px`;
+  term.size(cols, rows, width); term.draw(grid);
+  for (const k of ['bg', 'plate', 'line', 'mute', 'soft', 'text', 'accent']) document.documentElement.style.setProperty(`--${k}`, css(T[k]));
+  document.documentElement.style.colorScheme = PALETTES[state.theme].light ? 'light' : 'dark';
+  $('#when').max = MOMENTS.length - 1; $('#when').value = state.at; $('#clock').textContent = moment().clock;
+  $('#fold').textContent = shown() ? 'Ocultar la salida' : 'Ver la salida'; $('#fold').disabled = state.version === 'hoy';
+  $('#play').textContent = state.playing ? 'Pausa' : state.at >= MOMENTS.length - 1 ? 'Ver otra vez' : 'Ver cómo avanza';
+  document.querySelectorAll('#notes [data-of]').forEach((s) => { s.hidden = s.dataset.of !== state.version; });
+  document.querySelectorAll('#bar input').forEach((i) => { i.checked = state[i.name] === i.value; });
+  $('#text').textContent = Array.from({ length: rows }, (_, y) => String.fromCodePoint(...grid.ch.slice(y * cols, (y + 1) * cols)).trimEnd()).join('\n');
+};
+const fold = () => {
+  const key = moment().focus;
+  if (state.version === 'cuadro') { state.folded = !state.folded; state.pick = ''; } else if (state.version === 'columna') state.sheet = state.sheet ? '' : key; else toggle(key)();
+};
+const stop = () => { state.playing = false; clearInterval(timer); };
+const go = (at) => { state.at = at; state.pick = ''; draw(); };
+const play = () => {
+  const last = MOMENTS.length - 1;
+  if (state.playing) return stop(), draw();
+  state.playing = true;
+  if (state.at >= last) state.at = 0;
+  timer = setInterval(() => { if (state.at >= last) { stop(); draw(); } else go(state.at + 1); }, 2600);
+  draw();
+};
+$('#play').addEventListener('click', play);
+$('#when').addEventListener('input', ({ target }) => { stop(); go(+target.value); });
+$('#fold').addEventListener('click', () => { fold(); draw(); });
+$('#bar form').addEventListener('submit', (e) => e.preventDefault());
+$('#bar form').addEventListener('change', ({ target }) => {
+  state[target.name] = target.value;
+  if (target.name === 'version') Object.assign(state, { open: {}, sheet: '', pick: '', folded: true, tab: 'trabajos' });
+  draw();
+});
+const spotAt = (e) => {
+  const box = canvas.getBoundingClientRect(), x = Math.floor(((e.clientX - box.left) / box.width) * grid.w), y = Math.floor(((e.clientY - box.top) / box.height) * grid.h);
+  return SPOTS.find((s) => s.y === y && x >= s.x && x < s.x + s.w);
+};
+canvas.addEventListener('mousemove', (e) => { canvas.style.cursor = spotAt(e) ? 'pointer' : 'default'; });
+canvas.addEventListener('click', (e) => { const hit = spotAt(e); if (hit) { hit.run(); draw(); } });
+addEventListener('keydown', (e) => { if (e.key === 'Escape') { state.sheet = ''; state.folded = true; draw(); } });
+addEventListener('resize', draw);
+// Un enlace puede abrir una escena: #version=cuadro&at=2&size=chica&abrir=1
+for (const [name, value] of new URLSearchParams(location.hash.slice(1))) {
+  if (name === 'at') state.at = clamp(Math.floor(+value) || 0, 0, MOMENTS.length - 1);
+  else if (name === 'theme' && PALETTES[value]) state.theme = value;
+  else if (name === 'version' && ['hoy', 'ficha', 'cuadro', 'columna'].includes(value)) state.version = value;
+  else if (name === 'size' && ['tuya', 'chica'].includes(value)) state.size = value;
+  else if (name === 'abrir') fold();
+}
+$('#bar select').value = state.theme;
+draw();
+</script>
+</html>
