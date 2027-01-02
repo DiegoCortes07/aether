@@ -16,6 +16,7 @@
 //! What OpenCode reports is read by `Turn`, a pure state machine. Without a chat grant every tool that is not AETHER's
 //! ends the turn. With eligible chat access, `shell` still needs its correlated one-use ACP permission and an exact selected-folder scope.
 use crate::aether::images;
+use crate::aether::latency::NativeTiming;
 use crate::aether::mcp_rpc::{self, ToolHost, SERVER_NAME};
 use crate::aether::native_turn::{is_presentation_tool, merge_presentation_answer, NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::aether::warm_slot::{
@@ -593,6 +594,30 @@ impl<'a> Turn<'a> {
     }
 }
 
+/// Bounded drain window after sending `session/cancel` on a clean `ToolOutcome::Ask` stop.
+const ASKED_DRAIN_CAP: Duration = Duration::from_millis(800);
+/// Maximum ACP JSON-RPC line length accepted during `drain_cancelled_prompt`.
+const ASKED_DRAIN_MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Whether `mcp_config` is the lightweight placeholder emitted when `uses_persistent_bridge()` is true.
+fn is_persistent_placeholder(config: &Value) -> bool {
+    let Some(args) = config["mcpServers"]["aether"]["args"].as_array() else { return false };
+    args.windows(2).any(|w| w[0] == "--pipe" && w[1] == "persistent")
+}
+
+/// Whether every tool in `current_tools` already appears verbatim in `prev_sig`.
+/// Narrowing (e.g. Normal -> Focus::Launch) is a subset and can reuse the hot session;
+/// widening (e.g. Focus::Launch -> Normal) introduces tools the CLI never listed and requires refresh.
+fn catalog_is_subset(current_tools: &[Value], prev_sig: &[u8]) -> bool {
+    if prev_sig.is_empty() || current_tools.is_empty() {
+        return false;
+    }
+    let Ok(prev_tools) = serde_json::from_slice::<Vec<Value>>(prev_sig) else {
+        return false;
+    };
+    current_tools.iter().all(|tool| prev_tools.contains(tool))
+}
+
 /// The JSON-RPC conversation with one `opencode acp` process, which ends with it.
 struct Acp<'a> {
     child: PersistentChild,
@@ -603,6 +628,7 @@ struct Acp<'a> {
     console_slot: Arc<ConsoleSlot>,
     active_session: Option<String>,
     shell_calls: Arc<Mutex<HashMap<String, NativeShellCall>>>,
+    asked_drained: bool,
 }
 
 type OnUpdate<'f> = &'f mut dyn FnMut(&Value) -> Result<bool, AssistantError>;
@@ -613,7 +639,7 @@ impl<'a> Acp<'a> {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar OpenCode"),
         })?;
-        Ok(Self { child, next_id: 0, cancel, idle, workspace, console_slot, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())) })
+        Ok(Self { child, next_id: 0, cancel, idle, workspace, console_slot, active_session: None, shell_calls: Arc::new(Mutex::new(HashMap::new())), asked_drained: false })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -686,6 +712,78 @@ impl<'a> Acp<'a> {
         }
         let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": {"outcome": "selected", "optionId": option_id}}});
         self.child.write_line(reply.to_string().as_bytes()).map_err(|_| disconnected())
+    }
+
+    fn cancel_session(&mut self, session_id: &str) {
+        let line = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}}).to_string();
+        let _ = self.child.write_line(line.as_bytes());
+    }
+
+    fn drain_cancelled_prompt(&mut self, id: u64) -> bool {
+        if !self.shell_calls.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return false;
+        }
+        let deadline = Instant::now() + ASKED_DRAIN_CAP;
+        loop {
+            if !self.idle.is_asked_stop() {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let line = match self.child.recv_line(left.min(POLL)) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            };
+            if line.len() > ASKED_DRAIN_MAX_LINE_BYTES {
+                return false;
+            }
+            let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
+            if message["method"].is_string() && !message["id"].is_null() {
+                // Fail closed if OpenCode asks for any permission/action during drain.
+                return false;
+            }
+            if message["method"].is_null() && message["id"].as_u64() == Some(id) {
+                return message.get("error").is_none()
+                    && self.shell_calls.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            }
+        }
+    }
+
+    fn prompt_request(&mut self, session_id: &str, params: Value, on_update: OnUpdate<'_>) -> Result<Value, AssistantError> {
+        let id = self.send("session/prompt", params)?;
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                self.cancel_session(session_id);
+                if self.idle.is_asked_stop() {
+                    self.asked_drained = self.drain_cancelled_prompt(id);
+                    if self.asked_drained && self.idle.is_asked_stop() {
+                        self.idle.mark_asked_drained();
+                    }
+                }
+                return Err(AssistantError::new("cancelled", "Cancelado"));
+            }
+            match self.next(on_update) {
+                Ok(Some(answer)) if answer["id"].as_u64() == Some(id) => {
+                    self.idle.renew();
+                    return Ok(answer);
+                }
+                Ok(_) => {}
+                Err(err) if err.code == "cancelled" => {
+                    self.cancel_session(session_id);
+                    if self.idle.is_asked_stop() {
+                        self.asked_drained = self.drain_cancelled_prompt(id);
+                        if self.asked_drained && self.idle.is_asked_stop() {
+                            self.idle.mark_asked_drained();
+                        }
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn request(&mut self, method: &str, params: Value, on_update: OnUpdate<'_>) -> Result<Value, AssistantError> {
@@ -1081,7 +1179,7 @@ impl OpenCodeNativeRunner {
         command
     }
 
-    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, clock: &mut TurnClock) -> Result<NativeAnswer, AssistantError> {
         let attached_host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).take();
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
         let model = req.model.unwrap_or(&self.model);
@@ -1140,11 +1238,13 @@ impl OpenCodeNativeRunner {
                 console_slot: console_slot.clone(),
                 active_session: None,
                 shell_calls: Arc::new(Mutex::new(HashMap::new())),
+                asked_drained: false,
             };
             (acp, bridge, console_slot, _config, Some(hello), sessions, active_session, Some(existing_key), agent, true)
         } else {
-            let bridge = match (&warm_key, &bridge_exe) {
-                (Some(_), Some(_)) => Some(
+            let need_persistent_bridge = warm_key.is_some() || is_persistent_placeholder(&req.mcp_config);
+            let bridge = match (need_persistent_bridge, &bridge_exe) {
+                (true, Some(_)) => Some(
                     PersistentBridge::start()
                         .map_err(|_| provider("No pude abrir el puente MCP persistente para OpenCode"))?,
                 ),
@@ -1172,6 +1272,7 @@ impl OpenCodeNativeRunner {
         // and whether this turn's active tool catalog drifted from the previously listed signature.
         let bridge_already_listed = bridge.as_ref().is_some_and(|b| b.slot().listed_ever() && b.reach().authenticated());
         let mut catalog_changed = false;
+        let mut catalog_requires_reload = false;
         let slot_host: Option<Arc<dyn ToolHost + Send + Sync>> = match (attached_host, bridge.as_ref()) {
             (Some(host), Some(b)) => {
                 if bridge_already_listed {
@@ -1179,6 +1280,7 @@ impl OpenCodeNativeRunner {
                     let current_sig = tools_signature(&current_tools);
                     let prev_sig = b.slot().known_tools_sig();
                     catalog_changed = !prev_sig.is_empty() && !current_sig.is_empty() && current_sig != prev_sig;
+                    catalog_requires_reload = catalog_changed && !catalog_is_subset(&current_tools, &prev_sig);
                     if let Some(flag) = self.listed.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         flag.store(true, Ordering::SeqCst);
                     }
@@ -1211,21 +1313,28 @@ impl OpenCodeNativeRunner {
                 chat,
                 allow_console_reuse,
                 bridge_already_listed,
-                catalog_changed,
+                catalog_requires_reload,
                 &mut turn_active_session,
                 &mut opened,
+                clock,
             )
         };
         // Both `_console_guard` and `_turn_guard` have dropped: `TurnSlot` and `ConsoleSlot` are fail-closed `None`.
 
         let in_flight_clean = bridge.as_ref().is_none_or(|b| b.slot().in_flight() == 0);
-        let reusable = result.is_ok()
-            && !cancel.load(Ordering::SeqCst)
+        let graceful_ask = cancel.load(Ordering::SeqCst)
+            && acp.asked_drained
+            && req.idle.is_asked_stop();
+        let reusable = (result.is_ok() || graceful_ask)
+            && (!cancel.load(Ordering::SeqCst) || graceful_ask)
             && in_flight_clean
             && sessions + 1 < WARM_MAX_SESSIONS
             && acp.child.is_alive();
         let mut can_park = park_key.is_some() && init_hello.is_some() && reusable;
-        let keep_session_open = chat.is_some() && allow_console_reuse && result.is_ok() && !cancel.load(Ordering::SeqCst);
+        let keep_session_open = chat.is_some()
+            && allow_console_reuse
+            && (result.is_ok() || graceful_ask)
+            && (!cancel.load(Ordering::SeqCst) || graceful_ask);
         // A failed, cancelled, non-chat, or non-resumable console turn never keeps its session open.
         // When an ephemeral turn (e.g. a `radar-brief` observation turn) opens and deletes a separate
         // session id on a reused warm worker, keep the worker's prior `radar-native` session intact.
@@ -1281,6 +1390,7 @@ impl OpenCodeNativeRunner {
         catalog_changed: bool,
         active_session: &mut Option<ActiveSession>,
         opened: &mut Option<String>,
+        clock: &mut TurnClock,
     ) -> Result<NativeAnswer, AssistantError> {
         // The isolated live harness measures setup and tool cadence without recording
         // session identifiers, arguments, responses or configuration.
@@ -1307,6 +1417,11 @@ impl OpenCodeNativeRunner {
             .and_then(|chat| chat.resume.as_deref())
             .filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
 
+        // Reuse the live in-memory session when the catalog is unchanged or narrowed to a strict subset
+        // (e.g. Normal -> Focus::Launch). When new tools appear (e.g. Focus::Launch -> Normal), refresh
+        // via `session/load` so Round 1 never runs with a stale narrower tool schema.
+        let mut hot_resumed = false;
+        let mut load_timed = false;
         let (session, replayed, mut options, mode_confirmed, mut model_confirmed, mut current_effort) =
             if let Some(active) = saved.and_then(|id| {
                 (!catalog_changed)
@@ -1315,6 +1430,7 @@ impl OpenCodeNativeRunner {
                     .cloned()
             }) {
                 if let Some(chat) = chat { chat.observe(&active.id); }
+                hot_resumed = true;
                 (active.id, true, active.config_options, active.mode == target_agent, active.model == model, active.effort)
             } else {
                 let (mut loaded, mut did_replay) = (None, false);
@@ -1323,6 +1439,7 @@ impl OpenCodeNativeRunner {
                     eprintln!("{}", load_fallback_diagnostic(false));
                 }
                 if let Some(id) = can_load {
+                    clock.sent();
                     let answer = acp.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), &mut |params| {
                         let update = &params["update"];
                         let chunk = params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
@@ -1331,6 +1448,8 @@ impl OpenCodeNativeRunner {
                         Ok(chunk)
                     })?;
                     if answer["result"].is_object() {
+                        clock.acknowledged();
+                        load_timed = true;
                         loaded = Some((id.to_owned(), answer));
                     } else {
                         eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601)));
@@ -1403,7 +1522,13 @@ impl OpenCodeNativeRunner {
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
         #[cfg(test)]
         if let Some(start) = probe { eprintln!("chat_live: acp ready {}ms", start.elapsed().as_millis()); }
-        let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), &mut |params| {
+        if hot_resumed {
+            clock.sent();
+            clock.acknowledged();
+        } else if !load_timed {
+            clock.sent();
+        }
+        let answer = match acp.prompt_request(&session, json!({"sessionId": session, "prompt": blocks}), &mut |params| {
             #[cfg(test)]
             if let Some(start) = probe.filter(|_| params["update"]["sessionUpdate"] == "tool_call") {
                 eprintln!("chat_live: acp tool {}ms", start.elapsed().as_millis());
@@ -1415,10 +1540,28 @@ impl OpenCodeNativeRunner {
                 _ => false,
             };
             if let Some(text) = turn.update(params, req.idle.remaining())? {
-                prose.push(&text, &mut |piece| on_text(piece));
+                prose.push(&text, &mut |piece| {
+                    clock.text(piece);
+                    on_text(piece);
+                });
             }
             Ok(progress)
-        })?;
+        }) {
+            Ok(answer) => answer,
+            Err(err) => {
+                if acp.asked_drained && req.idle.is_asked_stop() {
+                    *active_session = Some(ActiveSession {
+                        id: session,
+                        mode: target_agent.to_owned(),
+                        model: model.to_owned(),
+                        effort: final_effort,
+                        config_options: options,
+                        servers: servers.clone(),
+                    });
+                }
+                return Err(err);
+            }
+        };
         let finished = turn.finish(&answer, model)?;
         *active_session = Some(ActiveSession {
             id: session,
@@ -1449,7 +1592,42 @@ impl OpenCodeNativeRunner {
     }
 }
 
+struct TurnClock {
+    start: Instant,
+    sample: NativeTiming,
+}
+
+impl TurnClock {
+    fn start(resumed: bool) -> Self {
+        Self { start: Instant::now(), sample: NativeTiming { resumed, ..NativeTiming::default() } }
+    }
+
+    fn elapsed(&self) -> u64 { self.start.elapsed().as_micros() as u64 }
+
+    fn sent(&mut self) { self.sample.setup_us = Some(self.elapsed()); }
+
+    fn acknowledged(&mut self) {
+        if self.sample.resume_us.is_none() {
+            self.sample.resume_us = self.sample.setup_us.map(|sent| self.elapsed().saturating_sub(sent));
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.sample.first_text_us.is_none() && !text.trim().is_empty() {
+            self.sample.first_text_us = Some(self.elapsed());
+        }
+    }
+
+    fn finish(mut self, failed: bool) -> NativeTiming {
+        self.sample.failed = failed;
+        self.sample.total_us = self.elapsed();
+        self.sample
+    }
+}
+
 impl NativeRunner for OpenCodeNativeRunner {
+    fn uses_persistent_bridge(&self) -> bool { self.pooled }
+
     fn watch_listing(&self, listed: &Arc<AtomicBool>) { *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone()); }
 
     fn attach_host(&self, host: Arc<dyn ToolHost + Send + Sync>) {
@@ -1457,11 +1635,20 @@ impl NativeRunner for OpenCodeNativeRunner {
     }
 
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
-        self.run_turn(req, cancel, on_text, None)
+        self.run_turn(req, cancel, on_text, None, &mut TurnClock::start(false))
     }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
-        self.run_turn(req, cancel, on_text, Some(session))
+        let can_resume = session.console.is_none() || session.console_resumable;
+        let mut clock = TurnClock::start(session.resume.is_some() && can_resume);
+        let result = self.run_turn(req, cancel, on_text, Some(session), &mut clock);
+        if let Ok(ref answer) = result {
+            clock.text(&answer.text);
+        }
+        let mut timing = clock.finish(result.is_err());
+        if session.observed().is_none() { timing.resume_us = None; }
+        *session.timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(timing);
+        result
     }
 }
 

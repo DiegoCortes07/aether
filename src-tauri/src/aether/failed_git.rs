@@ -5,9 +5,16 @@
 //! folder, and does not run the call again; `think` tells the model why, and ends the tool steps when a reply holds nothing else.
 use super::Call;
 use serde_json::Value;
+use std::collections::HashMap;
+
+/// Distinct failed git calls allowed in one folder during a single turn before pausing git there.
+const MAX_FOLDER_GIT_FAILURES: usize = 3;
 
 #[derive(Default)]
-pub(super) struct FailedGit(Vec<(String, String)>);
+pub(super) struct FailedGit {
+    blocked: Vec<(String, String)>,
+    folder_failures: HashMap<String, usize>,
+}
 
 fn is_git(call: &Call) -> bool { matches!(call.tool.as_str(), "git" | "git_status") }
 
@@ -24,18 +31,23 @@ impl FailedGit {
     pub(super) fn blocked(&self, call: &Call) -> Option<&str> {
         if !is_git(call) { return None; }
         let (whole, exact) = (whole(&folder(call)), exact(call));
-        self.0.iter().find(|(key, _)| *key == whole || *key == exact).map(|(_, why)| why.as_str())
+        self.blocked.iter().find(|(key, _)| *key == whole || *key == exact).map(|(_, why)| why.as_str())
     }
 
     /// Something acted in `folder`, or nobody knows where: what failed there, above it or under it may work now.
     pub(super) fn acted(&mut self, folder: &str) {
         let acted = spelled(folder);
-        if acted.is_empty() { self.0.clear(); return; }
+        if acted.is_empty() {
+            self.blocked.clear();
+            self.folder_failures.clear();
+            return;
+        }
         let within = |inner: &str, outer: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        self.0.retain(|(key, _)| {
+        self.blocked.retain(|(key, _)| {
             let failed = key.split('|').next().unwrap_or_default();
             !within(failed, &acted) && !within(&acted, failed)
         });
+        self.folder_failures.retain(|failed, _| !within(failed, &acted) && !within(&acted, failed));
     }
 
     /// The same for a call that is no read.
@@ -45,15 +57,17 @@ impl FailedGit {
     }
 
     /// Remembers a failure a retry cannot change: a folder that is no repository or is not allowed stops every git read
-    /// of it; a command git itself refused stops only that command there.
+    /// of it; a command git itself refused stops that command there, and repeated distinct failures in the same folder
+    /// stop git fan-out loops on that folder for the rest of the turn.
     pub(super) fn record(&mut self, call: &Call, text: &str) {
         if !is_git(call) { return; }
+        let dir = folder(call);
         let entry = if let Some(why) = text.strip_prefix("refused: ") {
-            let key = if why.starts_with("carpeta no permitida") { whole(&folder(call)) } else { exact(call) };
+            let key = if why.starts_with("carpeta no permitida") { whole(&dir) } else { exact(call) };
             Some((key, crate::assistant::clean(why, 120)))
         } else {
             match serde_json::from_str::<Value>(text) {
-                Ok(v) if v["reason"] == "not_a_repository" => Some((whole(&folder(call)), "la carpeta no es un repositorio git ni un worktree".to_owned())),
+                Ok(v) if v["reason"] == "not_a_repository" => Some((whole(&dir), "la carpeta no es un repositorio git ni un worktree".to_owned())),
                 Ok(v) if v["state"] == "unavailable" => Some((exact(call), "git no respondió en esa carpeta".to_owned())),
                 Ok(v) if v["exitCode"].as_i64().is_some_and(|code| code != 0) => {
                     let line = v["output"].as_str().and_then(|out| out.lines().find(|l| !l.trim().is_empty())).unwrap_or("git terminó con error");
@@ -62,7 +76,20 @@ impl FailedGit {
                 _ => None,
             }
         };
-        if let Some(entry) = entry { if !self.0.contains(&entry) { self.0.push(entry); } }
+        if let Some(entry) = entry {
+            let is_new = !self.blocked.contains(&entry);
+            if is_new { self.blocked.push(entry); }
+            if is_new && !dir.is_empty() {
+                let count = self.folder_failures.entry(dir.clone()).or_insert(0);
+                *count += 1;
+                if *count >= MAX_FOLDER_GIT_FAILURES {
+                    let cap_key = whole(&dir);
+                    if !self.blocked.iter().any(|(k, _)| k == &cap_key) {
+                        self.blocked.push((cap_key, "demasiados fallos seguidos de git en esta carpeta; responde con lo que ya tienes".to_owned()));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -88,5 +115,20 @@ mod tests {
         let mut git = failed();
         git.acted_by(&Call { tool: "project_process".into(), args: json!({"folder": "C:/obra/web", "command": "git init"}) });
         assert!(git.blocked(&read("C:/obra/web")).is_none() && git.blocked(&read("C:/obra/api")).is_some());
+    }
+
+    #[test]
+    fn repeated_distinct_git_failures_in_one_folder_brake_further_git_retries_until_an_action() {
+        let mut git = FailedGit::default();
+        let make = |args: Value| Call { tool: "git".into(), args: json!({"folder": "C:/obra/web", "args": args}) };
+        for i in 0..MAX_FOLDER_GIT_FAILURES {
+            let call = make(json!(["show", format!("bad-{i}")]));
+            assert!(git.blocked(&call).is_none());
+            git.record(&call, r#"{"exitCode":128,"output":"fatal: bad object"}"#);
+        }
+        let fresh = make(json!(["status"]));
+        assert!(git.blocked(&fresh).is_some_and(|why| why.contains("demasiados fallos")));
+        git.acted("C:/obra/web");
+        assert!(git.blocked(&fresh).is_none());
     }
 }

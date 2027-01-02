@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_IDLE_MS: u64 = 60_000;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const PROGRAMS_CACHE_TTL: Duration = Duration::from_secs(5);
 /// High-priority control/RPC frames queued per client before it is considered stuck and dropped.
 const RPC_QUEUE: usize = 256;
 /// Best-effort PTY output frames queued per client; oldest output is dropped on flood so RPC replies never stall.
@@ -207,6 +208,7 @@ fn serve(base: &Path, idle: Duration, shim_path: Option<PathBuf>) -> std::io::Re
         clients: Mutex::new(HashMap::new()),
         next_client: AtomicU64::new(1),
         lifecycle: Mutex::new(Lifecycle { idle_since: Some(Instant::now()), exiting: false }),
+        programs_cache: Mutex::new(None),
     });
 
     let flusher = host.clone();
@@ -427,6 +429,12 @@ impl Session {
     }
 }
 
+struct ProgramsCacheEntry {
+    at: Instant,
+    env_key: Vec<Option<String>>,
+    programs: Vec<ProgramInfo>,
+}
+
 struct Host {
     token: String,
     info_path: PathBuf,
@@ -437,6 +445,7 @@ struct Host {
     clients: Mutex<HashMap<u64, Client>>,
     next_client: AtomicU64,
     lifecycle: Mutex<Lifecycle>,
+    programs_cache: Mutex<Option<ProgramsCacheEntry>>,
 }
 
 fn event_line(value: &Value) -> Arc<str> {
@@ -605,12 +614,35 @@ impl Host {
         self.sessions.lock().unwrap().iter().map(|s| s.info()).collect()
     }
 
+    fn cached_programs(&self) -> Vec<ProgramInfo> {
+        let env_key = ["PATH", "PATHEXT", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"]
+            .into_iter()
+            .map(env_lookup)
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        {
+            let guard = self.programs_cache.lock().unwrap();
+            if let Some(entry) = guard.as_ref() {
+                if entry.env_key == env_key && now.saturating_duration_since(entry.at) < PROGRAMS_CACHE_TTL {
+                    return entry.programs.clone();
+                }
+            }
+        }
+        let fresh = protocol::programs(&env_lookup);
+        *self.programs_cache.lock().unwrap() = Some(ProgramsCacheEntry {
+            at: now,
+            env_key,
+            programs: fresh.clone(),
+        });
+        fresh
+    }
+
     fn handle_request(self: &Arc<Self>, client: u64, request: &Value) -> Result<Value, TermError> {
         let op = request.get("op").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
         match op {
             "hello" => Ok(hello_result()),
             "programs" => {
-                let programs: Vec<ProgramInfo> = protocol::programs(&env_lookup);
+                let programs = self.cached_programs();
                 Ok(json!(programs))
             }
             "list" => Ok(json!(self.list())),
@@ -907,7 +939,7 @@ impl Host {
         // created it. Keep the output pump running (including ConPTY's cursor handshake), and hold
         // neither the session list nor the lifecycle lock during the bounded observation.
         let is_opencode = program_id == protocol::PROGRAM_OPENCODE;
-        let startup = if is_opencode { observe_opencode_start(&mut *child) } else { Ok(None) };
+        let startup = if is_opencode { observe_opencode_start(&mut *child, &session) } else { Ok(None) };
         let early_code = startup.as_ref().ok().copied().flatten();
         let (diagnostic_tx, diagnostic_rx) = sync_channel(1);
         let host = self.clone();
@@ -1158,12 +1190,60 @@ fn wait_for_exit(child: &mut dyn portable_pty::Child) -> Option<i64> {
     }
 }
 
-fn observe_opencode_start(child: &mut dyn portable_pty::Child) -> std::io::Result<Option<i64>> {
-    // The Windows npm shim can take over half a second just to report a rejected flag.
+fn looks_like_opencode_error(lines: &[String]) -> bool {
+    if opencode_known_error(lines).is_some() {
+        return true;
+    }
+    protocol::strip_ansi(lines.join("\n").as_bytes()).iter().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("Error:")
+            || trimmed.starts_with("error:")
+            || trimmed.starts_with("Usage:")
+            || trimmed.starts_with("Unrecognized flag:")
+            || trimmed.starts_with("FATAL")
+            || trimmed.starts_with("panic:")
+    })
+}
+
+fn observe_opencode_start(child: &mut dyn portable_pty::Child, session: &Arc<Session>) -> std::io::Result<Option<i64>> {
+    // The Windows npm shim can take over half a second just to report a rejected flag or port error before exiting,
+    // while ConPTY emits initial ANSI setup/title sequences even when the shim is silent. Keep the full 2 s window
+    // while no visible non-error text has appeared (or while error lines are present), and return early only once
+    // genuine visible healthy PTY output stays alive past a short settle window.
+    const HEALTHY_SETTLE: Duration = Duration::from_millis(200);
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut healthy_since: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? { return Ok(Some(status.exit_code() as i64)); }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let data = {
+            let st = session.state.lock().unwrap();
+            if st.last_output_ms != 0 { st.ring.tail_bytes(4096) } else { Vec::new() }
+        };
+        if !data.is_empty() {
+            let visible: Vec<String> = protocol::strip_ansi(&data)
+                .into_iter()
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect();
+            if visible.is_empty() {
+                // Pure ConPTY/ANSI control sequences without visible program text never prove startup succeeded.
+                healthy_since = None;
+            } else {
+                let tail = protocol::tail_lines(&data, 16);
+                if looks_like_opencode_error(&visible) || looks_like_opencode_error(&tail) {
+                    healthy_since = None;
+                } else if let Some(since) = healthy_since {
+                    if now.saturating_duration_since(since) >= HEALTHY_SETTLE {
+                        if let Some(status) = child.try_wait()? { return Ok(Some(status.exit_code() as i64)); }
+                        return Ok(None);
+                    }
+                } else {
+                    healthy_since = Some(now);
+                }
+            }
+        }
+        let left = deadline.saturating_duration_since(now);
         if left.is_zero() { return Ok(None); }
         std::thread::sleep(left.min(Duration::from_millis(20)));
     }
@@ -1262,6 +1342,7 @@ mod tests {
             token: String::new(), info_path: PathBuf::new(), shim_path: None, trust_writes: false,
             sessions: Mutex::new(Vec::new()), clients: Mutex::new(HashMap::new()),
             next_client: AtomicU64::new(1), lifecycle: Mutex::new(Lifecycle { idle_since: None, exiting: false }),
+            programs_cache: Mutex::new(None),
         })
     }
 
@@ -1362,6 +1443,26 @@ mod tests {
         assert!(current.alive);
         assert_eq!(current.exit_code, None);
         host.handle_request(0, &json!({"op": "kill", "id": id})).unwrap();
+    }
+
+    #[test]
+    fn early_launch_exit_returns_fast_once_opencode_produces_healthy_output() {
+        let started = Instant::now();
+        let (host, result) = launch_fixture("opencode", "echo 'opencode ready'; read line", "echo opencode ready & set /p line=");
+        let elapsed = started.elapsed();
+        let value = result.unwrap();
+        let id = value["id"].as_str().unwrap();
+        assert!(elapsed < Duration::from_millis(1400), "healthy OpenCode output should return early instead of waiting 2s (took {elapsed:?})");
+        host.handle_request(0, &json!({"op": "kill", "id": id})).unwrap();
+    }
+
+    #[test]
+    fn programs_rpc_reuses_short_ttl_cache_within_window() {
+        let host = fixture_host();
+        let first = host.handle_request(0, &json!({"op": "programs"})).unwrap();
+        assert!(host.programs_cache.lock().unwrap().is_some());
+        let second = host.handle_request(0, &json!({"op": "programs"})).unwrap();
+        assert_eq!(first, second);
     }
 
     #[test]

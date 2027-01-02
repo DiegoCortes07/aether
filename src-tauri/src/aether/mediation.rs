@@ -11,6 +11,7 @@ pub(super) fn prepare(call: &mut Call, user: &str) -> Result<(), String> {
         "start_agent" | "dispatch_mission" => "task",
         _ => return Ok(()),
     };
+    let has_handoff = call.tool == "dispatch_mission" && call.args.get("handoff").is_some_and(|v| !v.is_null());
     let Some(instruction) = call.args.get("instruction") else {
         let payload = call.text(field);
         // Model-driven follow-ups are tasks unless they are a short direct response.
@@ -19,7 +20,9 @@ pub(super) fn prepare(call: &mut Call, user: &str) -> Result<(), String> {
             return Err("Para delegar o dar seguimiento usa instruction con un objetivo concreto; text es solo para respuestas directas breves.".into());
         }
         // A standalone first task after clarification can still use the launch tool's task field.
-        if !payload.is_empty() && payload == clean_message(user) && has_relay_words(user) {
+        // When `dispatch_mission` carries a structured `handoff`, the handoff already mediates the brief
+        // and `task` is only the short mission label — do not refuse just because the user used relay phrasing.
+        if !has_handoff && !payload.is_empty() && payload == clean_message(user) && has_relay_words(user) {
             return Err("Reformula la petición para el agente con instruction; no reenvíes el turno de chat completo.".into());
         }
         return Ok(());
@@ -46,7 +49,7 @@ pub(super) fn prepare(call: &mut Call, user: &str) -> Result<(), String> {
                 continue;
             }
             if text.starts_with(['!', '/']) { return Err("Los campos de instruction no pueden empezar con comandos de terminal.".into()); }
-            if text == clean_message(user) && has_relay_words(user) {
+            if !has_handoff && text == clean_message(user) && has_relay_words(user) {
                 return Err("Extrae un objetivo concreto; no copies todo el turno de chat en objective.".into());
             }
             sections.push(format!("{label}: {text}"));
@@ -88,4 +91,50 @@ fn has_relay_words(user: &str) -> bool {
 fn is_quoted(user: &str, text: &str) -> bool {
     [('«', '»'), ('“', '”'), ('"', '"'), ('‘', '’'), ('\'', '\''), ('`', '`')]
         .into_iter().any(|(open, close)| user.contains(&format!("{open}{text}{close}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dispatch_mission_with_handoff_allows_relay_worded_task_label() {
+        let user = "pídele al agente que arregle el fallo de compilación";
+        let mut call = Call {
+            tool: "dispatch_mission".into(),
+            args: json!({
+                "repo": "/repo",
+                "task": user,
+                "handoff": { "objective": "Arreglar el fallo de compilación en el proyecto" }
+            }),
+        };
+        assert!(prepare(&mut call, user).is_ok());
+    }
+
+    #[test]
+    fn dispatch_mission_without_handoff_still_refuses_verbatim_relay_turn() {
+        let user = "pídele al agente que arregle el fallo de compilación";
+        let mut call = Call {
+            tool: "dispatch_mission".into(),
+            args: json!({ "repo": "/repo", "task": user }),
+        };
+        let err = prepare(&mut call, user).unwrap_err();
+        assert!(err.contains("Reformula la petición"), "{err}");
+    }
+
+    #[test]
+    fn dispatch_mission_still_refuses_instruction_and_task_together() {
+        let user = "arregla el test";
+        let mut call = Call {
+            tool: "dispatch_mission".into(),
+            args: json!({
+                "repo": "/repo",
+                "task": "arregla el test",
+                "instruction": { "objective": "Arreglar el test" }
+            }),
+        };
+        let err = prepare(&mut call, user).unwrap_err();
+        assert!(err.contains("Usa instruction o task, no ambos."), "{err}");
+    }
 }

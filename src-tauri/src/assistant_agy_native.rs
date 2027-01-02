@@ -12,6 +12,7 @@
 //!   strict fail-closed allowlist: `call_mcp_tool` may target only `ServerName == "aether"` (or `mcp_aether_<tool>`),
 //!   and a native `run_command` is available only to a granted chat session after one-shot workspace approval. Anything
 //!   else cancels the session and fails closed with `tool_use`.
+use crate::aether::latency::NativeTiming;
 #[cfg(test)]
 use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{self, ToolHost};
@@ -358,6 +359,20 @@ fn ensure_reaper_started(pool: &'static AgyWarmPool) {
 struct TakenWarmWorker {
     worker: AgyWarmWorker,
     catalog_drifted: bool,
+    catalog_requires_reload: bool,
+}
+
+/// Whether every tool in `current_tools` already appears verbatim in `prev_sig`.
+/// Narrowing (e.g. Normal -> Focus::Launch) is a subset and can safely reuse the hot session;
+/// widening (e.g. Focus::Launch -> Normal) introduces tools the CLI never listed and requires refresh.
+fn catalog_is_subset(current_tools: &[Value], prev_sig: &[u8]) -> bool {
+    if prev_sig.is_empty() || current_tools.is_empty() {
+        return false;
+    }
+    let Ok(prev_tools) = serde_json::from_slice::<Vec<Value>>(prev_sig) else {
+        return false;
+    };
+    current_tools.iter().all(|tool| prev_tools.contains(tool))
 }
 
 fn take_agy_warm_worker(
@@ -388,7 +403,8 @@ fn take_agy_warm_worker(
     // Compute the turn's tool catalog signature outside the pool lock. Calling `turn_host.tools()`
     // also satisfies the host's listing check when reusing a warm worker that already listed tools.
     let prev_listed = listed.map(|f| f.load(Ordering::SeqCst));
-    let current_sig = tools_signature(&turn_host.tools());
+    let current_tools = turn_host.tools();
+    let current_sig = tools_signature(&current_tools);
 
     let taken = {
         let mut guard = pool.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,9 +440,12 @@ fn take_agy_warm_worker(
         return None;
     };
 
+    let prev_sig = worker.bridge.slot().known_tools_sig();
     let catalog_drifted = worker.needs_catalog_sync
-        || (!current_sig.is_empty() && current_sig != worker.bridge.slot().known_tools_sig());
-    Some(TakenWarmWorker { worker, catalog_drifted })
+        || (!current_sig.is_empty() && current_sig != prev_sig);
+    let catalog_requires_reload = worker.needs_catalog_sync
+        || (catalog_drifted && !catalog_is_subset(&current_tools, &prev_sig));
+    Some(TakenWarmWorker { worker, catalog_drifted, catalog_requires_reload })
 }
 
 fn park_agy_warm_worker(mut worker: AgyWarmWorker) {
@@ -1084,6 +1103,8 @@ struct AcpSession {
     /// Pending JSON-RPC id for a fire-and-forget `session/close` whose response may arrive
     /// asynchronously while the warm worker is idle or starting the next turn.
     pending_close_id: Option<u64>,
+    /// True when a clean `ToolOutcome::Ask` stop sent `session/cancel` and drained the prompt reply cleanly.
+    asked_drained: bool,
     /// Allowed permission requests that carried no `toolCallId`, counted against the same budget.
     anonymous_permissions: usize,
     /// Denied foreign calls are inert even if ACP reports their frames out of order.
@@ -1097,6 +1118,16 @@ struct AcpSession {
     approved_console_calls: HashMap<String, (NativeCommand, String)>,
     finished_console_calls: HashSet<String>,
     command_traces: HashMap<String, crate::aether::activity::Trace>,
+}
+
+/// Bounded wait after sending `session/cancel` on a clean `ToolOutcome::Ask` stop so the
+/// warm AGY worker finishes synchronizing its stdio stream before re-parking.
+const ASKED_DRAIN_CAP: Duration = Duration::from_millis(800);
+
+/// Whether `mcp_config` is the lightweight placeholder emitted when `uses_persistent_bridge()` is true.
+fn is_persistent_placeholder(config: &Value) -> bool {
+    let Some(args) = config["mcpServers"]["aether"]["args"].as_array() else { return false };
+    args.windows(2).any(|w| w[0] == "--pipe" && w[1] == "persistent")
 }
 
 impl AcpSession {
@@ -1124,7 +1155,7 @@ impl AcpSession {
         Ok(Self {
             child, next_id: 1, anonymous_permissions: 0, rejected_calls: HashSet::new(), pending_console_calls: HashMap::new(), pending_console_updates: HashSet::new(),
             rejected_anonymous: 0, approved_console_calls: HashMap::new(), finished_console_calls: HashSet::new(), command_traces: HashMap::new(),
-            loading_history: false, replayed_answer: false, close_acked: false, pending_close_id: None,
+            loading_history: false, replayed_answer: false, close_acked: false, pending_close_id: None, asked_drained: false,
         })
     }
 
@@ -1177,6 +1208,7 @@ impl AcpSession {
         self.loading_history = false;
         self.replayed_answer = false;
         self.close_acked = false;
+        self.asked_drained = false;
         self.anonymous_permissions = 0;
         self.rejected_calls.clear();
         self.rejected_anonymous = 0;
@@ -1244,6 +1276,48 @@ impl AcpSession {
         Ok((command, cwd_text.to_owned()))
     }
 
+    /// Drains ACP stdout briefly after sending `session/cancel` for a clean `ToolOutcome::Ask` stop
+    /// until the prompt response (`target_id`) arrives, keeping the warm worker synchronized.
+    fn drain_cancelled_prompt(&mut self, target_id: u64, idle: &crate::aether::turn_progress::IdleClock) -> bool {
+        let deadline = Instant::now() + ASKED_DRAIN_CAP;
+        loop {
+            if !idle.is_asked_stop() {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let line = match self.child.recv_line(left.min(Duration::from_millis(25))) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return false,
+            };
+            if line.len() > MAX_LINE_BYTES {
+                return false;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+            if let (Some(method), Some(req_id)) = (v["method"].as_str(), v.get("id").filter(|id| !id.is_null())) {
+                let reply = if method == "session/request_permission" {
+                    json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}})
+                } else {
+                    json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unsupported"}})
+                };
+                let _ = self.send_raw(&reply);
+                return false;
+            }
+            if self.pending_close_id.is_some() && v["id"].as_u64() == self.pending_close_id {
+                self.pending_close_id = None;
+                continue;
+            }
+            if v["id"].as_u64() == Some(target_id) {
+                return v.get("error").is_none()
+                    && self.pending_console_calls.is_empty()
+                    && self.approved_console_calls.is_empty();
+            }
+        }
+    }
+
     fn wait_response(
         &mut self,
         target_id: u64,
@@ -1260,6 +1334,12 @@ impl AcpSession {
         loop {
             if cancel.load(Ordering::SeqCst) {
                 self.cancel(session_id);
+                if idle.is_asked_stop() && session_id.is_some() && turn.is_some() {
+                    self.asked_drained = self.drain_cancelled_prompt(target_id, idle);
+                    if self.asked_drained && idle.is_asked_stop() {
+                        idle.mark_asked_drained();
+                    }
+                }
                 return Err(AssistantError::new("cancelled", "Cancelado"));
             }
             let left = idle.remaining().min(hard_deadline.map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now())));
@@ -1638,8 +1718,43 @@ impl AcpSession {
     }
 }
 
+struct TurnClock {
+    start: Instant,
+    sample: NativeTiming,
+}
+
+impl TurnClock {
+    fn start(resumed: bool) -> Self {
+        Self { start: Instant::now(), sample: NativeTiming { resumed, ..NativeTiming::default() } }
+    }
+
+    fn elapsed(&self) -> u64 { self.start.elapsed().as_micros() as u64 }
+
+    fn sent(&mut self) { self.sample.setup_us = Some(self.elapsed()); }
+
+    fn acknowledged(&mut self) {
+        if self.sample.resume_us.is_none() {
+            self.sample.resume_us = self.sample.setup_us.map(|sent| self.elapsed().saturating_sub(sent));
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.sample.first_text_us.is_none() && !text.trim().is_empty() {
+            self.sample.first_text_us = Some(self.elapsed());
+        }
+    }
+
+    fn finish(mut self, failed: bool) -> NativeTiming {
+        self.sample.failed = failed;
+        self.sample.total_us = self.elapsed();
+        self.sample
+    }
+}
+
 impl NativeRunner for AgyNativeRunner {
     fn inline_tool_schemas(&self) -> bool { true }
+
+    fn uses_persistent_bridge(&self) -> bool { self.pooled }
 
     fn watch_listing(&self, listed: &Arc<AtomicBool>) {
         *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone());
@@ -1650,11 +1765,20 @@ impl NativeRunner for AgyNativeRunner {
     }
 
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
-        self.run_turn(req, cancel, on_text, None)
+        self.run_turn(req, cancel, on_text, None, &mut TurnClock::start(false))
     }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session_state: &NativeSession) -> Result<NativeAnswer, AssistantError> {
-        self.run_turn(req, cancel, on_text, Some(session_state))
+        let can_resume = session_state.console.is_none() || session_state.console_resumable;
+        let mut clock = TurnClock::start(session_state.resume.is_some() && can_resume);
+        let result = self.run_turn(req, cancel, on_text, Some(session_state), &mut clock);
+        if let Ok(ref answer) = result {
+            clock.text(&answer.text);
+        }
+        let mut timing = clock.finish(result.is_err());
+        if session_state.observed().is_none() { timing.resume_us = None; }
+        *session_state.timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(timing);
+        result
     }
 }
 
@@ -1674,6 +1798,7 @@ impl AgyNativeRunner {
         pooled: bool,
         max_calls: usize,
         seen_calls: &mut HashSet<String>,
+        clock: &mut TurnClock,
     ) -> Result<NativeAnswer, AssistantError> {
         session.drain_pending_close()?;
         // Clear all per-turn session state (including close_acked, replay flags, and call/rejection
@@ -1694,6 +1819,9 @@ impl AgyNativeRunner {
         }
 
         let model = req.model.filter(|m| valid_model(m)).unwrap_or(&self.model);
+        // Reuse the hot in-memory session when the catalog is unchanged or narrowed to a strict subset
+        // (e.g. Normal -> Focus::Launch). When new tools appear (e.g. Focus::Launch -> Normal), refresh
+        // via `session/load` so Round 1 never runs with a stale narrower MCP tool schema.
         let hot_match = if !catalog_drifted {
             match (load_id, active_session.as_ref()) {
                 (Some(saved_id), Some((active_sid, active_model))) if active_sid == saved_id => {
@@ -1707,6 +1835,8 @@ impl AgyNativeRunner {
         // Fail closed until this turn completes cleanly with `end_turn`.
         *active_session = None;
 
+        let hot_match_used = hot_match.is_some();
+        let mut load_timed = false;
         let (sid, recovered, already_model) = if let Some((sid, active_model)) = hot_match {
             if let Some(state) = resumable { state.observe(&sid); }
             #[cfg(test)]
@@ -1714,6 +1844,7 @@ impl AgyNativeRunner {
             (sid, true, active_model.as_deref() == Some(model))
         } else {
             let loaded = if let Some(saved_id) = load_id {
+                clock.sent();
                 let load_request = session.send("session/load", json!({
                     "sessionId": saved_id,
                     "cwd": session_cwd.to_string_lossy(),
@@ -1724,6 +1855,8 @@ impl AgyNativeRunner {
                 session.loading_history = false;
                 if response.get("error").is_none() && response["result"].is_object() {
                     if let Some(state) = resumable { state.observe(saved_id); }
+                    clock.acknowledged();
+                    load_timed = true;
                     Some((saved_id.to_owned(), response))
                 } else {
                     eprintln!("{}", load_fallback_diagnostic(response["error"]["code"].as_i64() != Some(-32601)));
@@ -1775,10 +1908,19 @@ impl AgyNativeRunner {
             "sessionId": sid,
             "prompt": blocks,
         }))?;
+        if hot_match_used {
+            clock.sent();
+            clock.acknowledged();
+        } else if !load_timed {
+            clock.sent();
+        }
         let mut turn = Turn::default();
         let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
-        let mut stream_text = |chunk: &str| prose.push(chunk, &mut |piece| on_text(piece));
-        let prompt_resp = session.wait_response(
+        let mut stream_text = |chunk: &str| prose.push(chunk, &mut |piece| {
+            clock.text(piece);
+            on_text(piece);
+        });
+        let prompt_resp = match session.wait_response(
             prompt_id,
             Some(&sid),
             Some(&mut turn),
@@ -1789,7 +1931,22 @@ impl AgyNativeRunner {
             max_calls,
             seen_calls,
             console,
-        )?;
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if session.asked_drained && cancel.load(Ordering::SeqCst) && req.idle.is_asked_stop() {
+                    if resumable.is_some() {
+                        *active_session = Some((sid, Some(model.to_owned())));
+                    } else if pooled && load_supported {
+                        if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
+                            session.pending_close_id = Some(close_id);
+                            session.close_acked = true;
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         // Ordinary one-shot runs and non-resumable console sessions close; only resumable chat
         // sessions stay open so follow-up turns can reuse them in memory or via session/load.
@@ -1826,6 +1983,7 @@ impl AgyNativeRunner {
         Ok(NativeAnswer { text, model: model.to_owned(), usage })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_turn_warm(
         &self,
         req: &NativeRequest<'_>,
@@ -1834,6 +1992,7 @@ impl AgyNativeRunner {
         session_state: Option<&NativeSession>,
         turn_host: Arc<dyn ToolHost + Send + Sync>,
         bridge_exe: PathBuf,
+        clock: &mut TurnClock,
     ) -> Result<NativeAnswer, AssistantError> {
         let source = self.resolved_gemini_source();
         let console_folder = session_state
@@ -1856,11 +2015,11 @@ impl AgyNativeRunner {
             .and_then(|state| state.resume.as_deref())
             .filter(|sid| NativeSession::valid(sid));
 
-        let (mut worker, catalog_drifted) = if let Some(taken) = take_agy_warm_worker(&key, requested_resume, &*turn_host, listed.as_ref()) {
+        let (mut worker, catalog_drifted, catalog_requires_reload) = if let Some(taken) = take_agy_warm_worker(&key, requested_resume, &*turn_host, listed.as_ref()) {
             #[cfg(test)]
             if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF agy reused_worker=true"); }
             taken.worker.staged.renew();
-            (taken.worker, taken.catalog_drifted)
+            (taken.worker, taken.catalog_drifted, taken.catalog_requires_reload)
         } else {
             #[cfg(test)]
             if std::env::var_os("AETHER_PERF_PROVIDER").is_some() { println!("PERF agy reused_worker=false"); }
@@ -1897,6 +2056,7 @@ impl AgyNativeRunner {
                     idle_since: Instant::now(),
                 },
                 false,
+                false,
             )
         };
 
@@ -1917,10 +2077,11 @@ impl AgyNativeRunner {
                 session_state,
                 Some(&worker.console_slot),
                 &mut worker.active_session,
-                catalog_drifted,
+                catalog_requires_reload,
                 true,
                 max_calls,
                 &mut seen_calls,
+                clock,
             )
         };
 
@@ -1929,8 +2090,11 @@ impl AgyNativeRunner {
         }
         let load_supported = worker.init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
         let kept_open_for_chat = session_state.is_some_and(|state| state.console.is_none() || state.console_resumable) && load_supported;
-        let reusable = outcome.is_ok()
-            && !cancel.load(Ordering::SeqCst)
+        let graceful_ask = cancel.load(Ordering::SeqCst)
+            && worker.session.asked_drained
+            && req.idle.is_asked_stop();
+        let reusable = (outcome.is_ok() || graceful_ask)
+            && (!cancel.load(Ordering::SeqCst) || graceful_ask)
             && worker.sessions + 1 < WARM_MAX_SESSIONS
             && (worker.session.close_acked || kept_open_for_chat)
             && worker.session.child.is_alive()
@@ -1947,7 +2111,7 @@ impl AgyNativeRunner {
         outcome
     }
 
-    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session_state: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session_state: Option<&NativeSession>, clock: &mut TurnClock) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) {
             return Err(AssistantError::new("cancelled", "Cancelado"));
         }
@@ -1961,11 +2125,25 @@ impl AgyNativeRunner {
         if self.pooled && (!console_enabled || console_resumable) {
             let host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let (Some(turn_host), Some(exe)) = (host, bridge_exe_from_config(&req.mcp_config)) {
-                return self.run_turn_warm(req, cancel, on_text, session_state, turn_host, exe);
+                return self.run_turn_warm(req, cancel, on_text, session_state, turn_host, exe, clock);
             }
         }
 
-        let staged = StagedGeminiDir::create(&req.mcp_config, self.resolved_gemini_source().as_deref())?;
+        let local_bridge = if is_persistent_placeholder(&req.mcp_config) {
+            let turn_host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                .ok_or_else(|| AssistantError::new("provider", "No se pudo preparar el puente MCP local para AGY"))?;
+            let exe = bridge_exe_from_config(&req.mcp_config)
+                .ok_or_else(|| AssistantError::new("provider", "No se encontró el puente MCP para AGY"))?;
+            let bridge = PersistentBridge::start()
+                .map_err(|_| AssistantError::new("provider", "No se pudo abrir el puente MCP local para AGY"))?;
+            let cfg = bridge.mcp_config(&exe);
+            Some((bridge, turn_host, cfg))
+        } else {
+            None
+        };
+        let _local_turn_guard = local_bridge.as_ref().map(|(b, h, _)| b.attach(h.clone()));
+        let effective_cfg = local_bridge.as_ref().map_or(&req.mcp_config, |(_, _, cfg)| cfg);
+        let staged = StagedGeminiDir::create(effective_cfg, self.resolved_gemini_source().as_deref())?;
         let max_calls = (req.max_turns as usize).saturating_mul(CALLS_PER_TURN).max(1);
         let mut seen_calls = HashSet::new();
 
@@ -1998,6 +2176,7 @@ impl AgyNativeRunner {
                 false,
                 max_calls,
                 &mut seen_calls,
+                clock,
             )
         };
         drop(staged);
@@ -4732,6 +4911,179 @@ rl.on("line", (line) => {
         assert!(!methods.iter().any(|m| m == "session/set_model"));
         assert!(prompt_text.contains("SYS-RULES-46K") && prompt_text.contains("call_mcp_tool") && prompt_text.contains("FULL-PROMPT"));
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn warm_worker_survives_graceful_asked_stop_and_evicts_on_hard_cancel() {
+        let _lock = WARM_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_warm_pool();
+
+        struct SimpleHost;
+        impl ToolHost for SimpleHost {
+            fn tools(&self) -> Vec<Value> { vec![json!({"name": "session_list"})] }
+            fn call(&self, name: &str, _args: Value) -> (String, bool) { (format!("ok:{name}"), false) }
+        }
+
+        let ws = std::env::temp_dir().join(format!("aether-agy-asked-{}", uuid::Uuid::new_v4()));
+        let private = ws.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let log_path = ws.join("acp.log");
+        let info_path = ws.join("bridge-info.json");
+        let ready_path = ws.join("bridge-ready");
+        let script = write_js(&ws, "fake_asked_stop.mjs", r#"
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const [, , logPath, infoPath, readyPath] = process.argv;
+const geminiDir = process.argv[process.argv.indexOf("--gemini-dir") + 1];
+const note = (obj) => fs.appendFileSync(logPath, JSON.stringify(obj) + "\n");
+const out = (v) => console.log(JSON.stringify(v));
+
+let pendingPrompt = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), m = msg.method, i = msg.id;
+  if (m) note({ pid: process.pid, method: m });
+  if (m === "initialize") {
+    const cfg = JSON.parse(fs.readFileSync(path.join(geminiDir, "config", "mcp_config.json"), "utf8"));
+    const args = cfg.mcpServers.aether.args;
+    const pipe = args[args.indexOf("--pipe") + 1];
+    const tokenFile = args[args.indexOf("--token-file") + 1];
+    fs.writeFileSync(infoPath, JSON.stringify({ pipe, tokenFile }));
+    const poll = () => {
+      if (fs.existsSync(readyPath) && fs.readFileSync(readyPath, "utf8").trim() === pipe) {
+        out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      } else setTimeout(poll, 10);
+    };
+    poll();
+  } else if (m === "session/new") {
+    out({ jsonrpc: "2.0", id: i, result: { sessionId: `ask-sess-${process.pid}`, models: { currentModelId: "gemini-4-hydrogen-medium" } } });
+  } else if (m === "session/cancel") {
+    if (pendingPrompt !== null) {
+      const id = pendingPrompt;
+      pendingPrompt = null;
+      out({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+    }
+  } else if (m === "session/prompt") {
+    const promptText = msg.params.prompt[0].text;
+    if (promptText.includes("WAIT-CANCEL")) {
+      pendingPrompt = i;
+      out({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "READY_TO_CANCEL" } }
+      } });
+    } else {
+      out({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ pid: process.pid, sid: msg.params.sessionId }) } }
+      } });
+      out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+"#);
+
+        let runner = AgyNativeRunner::new(
+            PathBuf::from("node"),
+            vec![
+                script.as_os_str().to_owned(),
+                log_path.as_os_str().to_owned(),
+                info_path.as_os_str().to_owned(),
+                ready_path.as_os_str().to_owned(),
+            ],
+            private,
+            "gemini-4-hydrogen-medium".into(),
+        )
+        .with_gemini_source(ws.join("no-gemini"))
+        .with_warm_pool(true);
+        runner.attach_host(Arc::new(SimpleHost));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handshake = run_warm_bridge_handshake(info_path, ready_path, stop.clone());
+        let bridge_cfg = mcp_bridge::mcp_config(Path::new("fake-bridge"), "persistent", Path::new("persistent"));
+
+        // Turn 1: clean Ask stop (`mark_asked_stop` + `cancel`) drains `session/cancel` and keeps worker + active_session hot.
+        let s1 = NativeSession::new(None);
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let idle1: crate::aether::turn_progress::IdleClock = Duration::from_secs(15).into();
+        let req1 = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS",
+            prompt: "WAIT-CANCEL",
+            mcp_config: bridge_cfg.clone(),
+            max_turns: 2,
+            idle: idle1.clone(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        };
+        let c1_flag = cancel1.clone();
+        let i1_flag = idle1.clone();
+        let err1 = runner.run_chat(&req1, &cancel1, &move |chunk| {
+            if chunk.contains("READY_TO_CANCEL") {
+                assert!(i1_flag.mark_asked_stop());
+                c1_flag.store(true, Ordering::SeqCst);
+            }
+        }, &s1).unwrap_err();
+        assert_eq!(err1.code, "cancelled");
+        assert!(idle1.is_asked_drained(), "clean Ask drain must confirm asked_drained on IdleClock");
+        let t1 = s1.timing.lock().unwrap().expect("Turn 1 must populate NativeTiming");
+        assert!(!t1.resumed && t1.failed && t1.setup_us.is_some() && t1.first_text_us.is_some(), "{t1:?}");
+        let sid1 = s1.observed().expect("session id observed before Ask stop");
+        assert_eq!(agy_warm_pool().slots.lock().unwrap_or_else(|e| e.into_inner()).len(), 1,
+            "graceful asked_stop must keep the warm AGY worker parked");
+
+        // Turn 2: resumes the SAME hot PID and active_session without calling `session/load`.
+        let s2 = NativeSession::new(Some(sid1.clone()));
+        *s2.after_replay.lock().unwrap() = Some("TURN-2".into());
+        let req2 = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS",
+            prompt: "TURN-2-FULL",
+            mcp_config: bridge_cfg.clone(),
+            max_turns: 2,
+            idle: Duration::from_secs(15).into(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        };
+        let v2: Value = serde_json::from_str(&runner.run_chat(&req2, &AtomicBool::new(false), &|_| {}, &s2).unwrap().text).unwrap();
+        assert_eq!(v2["sid"].as_str(), Some(sid1.as_str()), "Turn 2 must reuse hot active_session after Ask stop");
+        let t2 = s2.timing.lock().unwrap().expect("Turn 2 must populate NativeTiming");
+        assert!(t2.resumed && !t2.failed && t2.setup_us.is_some() && t2.resume_us.is_some() && t2.first_text_us.is_some(), "{t2:?}");
+        let log_after_t2 = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!log_after_t2.contains("session/load"), "hot_match after Ask stop must skip session/load: {log_after_t2}");
+        assert_eq!(log_after_t2.matches("\"initialize\"").count(), 1, "must NOT respawn AGY worker after Ask stop: {log_after_t2}");
+
+        // Turn 3: hard cancel WITHOUT `mark_asked_stop` must still evict the worker immediately (fail-closed).
+        let s3 = NativeSession::new(Some(sid1));
+        let cancel3 = Arc::new(AtomicBool::new(false));
+        let req3 = NativeRequest {
+            on_step: &|_| {},
+            system: "SYS",
+            prompt: "WAIT-CANCEL",
+            mcp_config: bridge_cfg,
+            max_turns: 2,
+            idle: Duration::from_secs(15).into(),
+            model: Some("gemini-4-hydrogen-medium"),
+            effort: None,
+            images: &[],
+        };
+        let c3_flag = cancel3.clone();
+        let err3 = runner.run_chat(&req3, &cancel3, &move |chunk| {
+            if chunk.contains("READY_TO_CANCEL") {
+                c3_flag.store(true, Ordering::SeqCst);
+            }
+        }, &s3).unwrap_err();
+        assert_eq!(err3.code, "cancelled");
+        assert_eq!(agy_warm_pool().slots.lock().unwrap_or_else(|e| e.into_inner()).len(), 0,
+            "hard cancel without asked_stop must evict the warm AGY worker");
+
+        stop.store(true, Ordering::Release);
+        let _ = handshake.join();
+        clear_warm_pool();
         let _ = std::fs::remove_dir_all(&ws);
     }
 

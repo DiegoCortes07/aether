@@ -28,8 +28,9 @@ use aether_run::{agent::{profile_name, validate_summary, LaunchMode}, windows_re
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -278,7 +279,8 @@ impl Ask {
             Approval::Deliver { plan, .. } => plan.summary(),
             Approval::VmManage { plan, .. } => plan.summary(),
             Approval::RestartVm(cycle) => cycle.plan.summary(),
-            Approval::Stop { what, .. } | Approval::StopDelivery { what, .. } => format!("parar {what}"),
+            Approval::Stop { what, id, .. } => format!("parar {what} · {id:.12}"),
+            Approval::StopDelivery { what, .. } => format!("parar {what}"),
         }
     }
 
@@ -480,7 +482,13 @@ fn attend(
     };
     authorized_origin(db, repo.root, id)?;
     let mut report = if let Some(visit) = visits::delivery(db, &r, io)? {
-        deliver::visit(db, repo, &r, branch, visit, io)?
+        let mut rep = deliver::visit(db, repo, &r, branch, visit, io)?;
+        // An empty closing visit ("no cambió ningún archivo") has nothing landed to act on;
+        // post the notice in chat without waking the LLM for an unsolicited turn.
+        if rep.ok && rep.landed.is_none() && rep.output.as_deref().is_some_and(str::is_empty) {
+            rep.output = None;
+        }
+        rep
     } else {
         deliver::report(db, repo, &r, branch, lost, io)?
     };
@@ -753,8 +761,9 @@ impl Aether {
 
     /// Only the launch picker supplies a dispatch mode. The tool's own `mode` belongs to VM setup.
     pub(in crate::aether) fn cloud_machine_tool_for(&self, call: &Call, intent: LaunchIntent, warm: Option<&WarmSurvey>, mode: Option<LaunchMode>) -> ToolOutcome {
-        let Ok(req) = serde_json::from_value::<Request>(call.args.clone()) else {
-            return self.refuse(TOOL, "indica una acción (status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare) y solo sus parámetros");
+        let req = match serde_json::from_value::<Request>(call.args.clone()) {
+            Ok(req) => req,
+            Err(_) => return self.refuse(TOOL, &invalid_cloud_request_reason(&call.args)),
         };
         if self.read_only_host() && req.action != Action::Status { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some() || mode.is_some()) {
@@ -1048,23 +1057,27 @@ impl Aether {
         let mut db = self.cloud_store()?;
         let (root, project) = self.cloud_project_of(&mut db, given(&req.folder))?;
         let id = given(&req.id);
-        let delivery = if let Some(id) = id {
-            if id.len() < 6 {
-                return Err("el id de un trabajo tiene al menos 6 caracteres; pide el estado de la nube para verlo".into());
-            }
-            delivery::find_delivery(&db, &project, id)?
-        } else {
-            let mut open = delivery::delivery_status(&db, &project, None)?;
-            open.retain(|d| !d.phase.is_terminal() && d.repo_root == root);
-            if open.len() > 1 {
-                let choices = open.iter().map(|d| format!("{:.8} → {}", d.delivery_id, d.target_branch))
-                    .collect::<Vec<_>>().join(", ");
-                return Err(format!("Hay varias entregas abiertas: {choices}. ¿Cuál quieres detener? Indica su id."));
-            }
-            open.pop()
-        };
-        if let Some(d) = delivery {
-            if d.repo_root != root { return Err(MANUAL_RESULT.into()); }
+        if id.is_some_and(|id| id.len() < 6) {
+            return Err("el id de un trabajo tiene al menos 6 caracteres; pide los trabajos activos para verlo".into());
+        }
+        // Resolve across both offline registries. Never pick a delivery over an independent
+        // run just because we looked it up first. Its own child runs are not separate targets.
+        let prefix = id.unwrap_or_default().to_ascii_lowercase();
+        let deliveries = delivery::delivery_status(&db, &project, None)?.into_iter()
+            .filter(|d| d.repo_root == root && d.delivery_id.starts_with(&prefix)
+                && (id.is_some() || !d.phase.is_terminal())).collect::<Vec<_>>();
+        let owned_runs = delivery::delivery_owned_run_ids(&db, &project)?;
+        let runs = jobs(&db, Some(&project))?.into_iter().filter(|r| {
+            r.id().starts_with(&prefix) && (id.is_some() || r.phase != Phase::Ended)
+                && !owned_runs.contains(r.id()) && authorized_origin(&db, &root, r.id()).is_ok()
+        }).collect::<Vec<_>>();
+        if deliveries.len() + runs.len() > 1 {
+            let choices = deliveries.iter().map(|d| format!("{:.12} → {}", d.delivery_id, clean(&d.target_branch, 80)))
+                .chain(runs.iter().map(|r| format!("{:.12} → {}", r.id(), clean(&what(r), 80))))
+                .collect::<Vec<_>>().join(", ");
+            return Err(format!("Hay varios trabajos: {choices}. ¿Cuál quieres detener? Indica su id."));
+        }
+        if let Some(d) = deliveries.first() {
             if d.phase.is_terminal() {
                 return Err(format!("la entrega {:.8} ya había terminado ({})", d.delivery_id, d.phase.label_es()));
             }
@@ -1072,9 +1085,15 @@ impl Aether {
             let ask = Ask(Approval::StopDelivery { project, root, id: d.delivery_id.clone(), what, target: d.target_lock() });
             return Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()));
         }
-        let r = pick(&db, &project, id, |r| r.phase != Phase::Ended, "no hay ningún trabajo en marcha en la nube en este proyecto")?;
-        if r.phase == Phase::Ended { return Err(format!("{} ya había terminado", what(&r))); }
-        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(&r), machine: r.plan.run.destination.clone(), agent: r.agent().is_some() });
+        let Some(r) = runs.first() else {
+            return Err(match id {
+                Some(_) => "no hay un trabajo del chat con ese id en esta carpeta",
+                None => "no hay ningún trabajo en marcha en la nube en este proyecto",
+            }.into());
+        };
+        if r.phase == Phase::Ended { return Err(format!("{} ya había terminado", what(r))); }
+        let ask = Ask(Approval::Stop { project, root, id: r.id().into(), what: what(r),
+            machine: r.plan.run.destination.clone(), agent: r.agent().is_some() });
         Ok(self.ask_op(Op::CloudMachine(Box::new(ask)), Vec::new()))
     }
 
@@ -1236,28 +1255,48 @@ impl Aether {
                 windows_release::RECIPE => "compilación para Windows",
                 "release" => "compilación Linux",
                 delivery::RECIPE => "compilación Windows y Linux",
+                "full" => "pruebas",
                 _ => r.agent_name(),
             };
             format!("{:.12} · {name} · commit {:.12}", r.id(), r.plan.run.source_sha)
         };
         let Some(id) = given(&req.id) else {
+            let followed: Vec<(String, String)> = self.background.running().into_iter()
+                .filter(|job| job.kind == AUDIT || job.kind == delivery::AUDIT || job.kind == vm::gcloud::AUDIT)
+                .map(|job| (job.target, job.step)).collect();
             let mut lines = vec!["Trabajos recientes del chat · registro de este PC, sin consultar la VM".to_owned()];
-            for d in delivery::delivery_status(&db, &project, None)?.into_iter()
-                .filter(|d| d.repo_root == root)
-                .take(FINISHED)
+            let deliveries = delivery::delivery_status(&db, &project, None)?.into_iter().filter(|d| d.repo_root == root).collect::<Vec<_>>();
+            for d in deliveries.iter().filter(|d| !d.phase.is_terminal())
+                .chain(deliveries.iter().filter(|d| d.phase.is_terminal()).take(FINISHED))
             {
-                lines.push(format!(
-                    "- {:.12} · entrega {} -> {} · {}",
-                    d.delivery_id, d.branches.join(", "), d.target_branch, d.phase.label_es()
-                ));
+                let active = !d.phase.is_terminal();
+                let note = if active {
+                    if followed.iter().any(|(t, _)| *t == d.target_lock()) {
+                        " · en curso en registro local (sin consultar la VM; usa action=\"status\" para estado real; id listo para cancelar)"
+                    } else {
+                        " · sin cierre en registro local (no verificado en la VM: pudo haber terminado o fallado; usa action=\"status\" para estado real; id listo para cancelar)"
+                    }
+                } else { "" };
+                lines.push(format!("- {:.12} · entrega {} -> {} · {}{note}", d.delivery_id, d.branches.join(", "),
+                    d.target_branch, d.phase.label_es()));
             }
             let owned_runs = delivery::delivery_owned_run_ids(&db, &project)?;
-            for r in jobs(&db, Some(&project))?.iter().filter(|r| {
-                !owned_runs.contains(r.id())
-                    && r.phase == Phase::Ended
+            let runs = jobs(&db, Some(&project))?;
+            let visible = |r: &&Record| !owned_runs.contains(r.id()) && authorized_origin(&db, &root, r.id()).is_ok();
+            let active = runs.iter().filter(|r| r.phase != Phase::Ended).filter(visible);
+            let finished = runs.iter().filter(|r| {
+                r.phase == Phase::Ended
                     && (r.agent().is_some() || matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE))
-                    && authorized_origin(&db, &root, r.id()).is_ok()
-            }).take(FINISHED) {
+            }).filter(visible).take(FINISHED);
+            for r in active {
+                let status_note = if find_followed(&followed, r).is_some() {
+                    "en curso según registro local (sin consultar la VM; usa action=\"status\" para estado real; id listo para cancelar)"
+                } else {
+                    "sin cierre en registro local (no verificado en la VM: pudo haber fallado o terminado; usa action=\"status\" para estado real; id listo para cancelar)"
+                };
+                lines.push(format!("- {:.12} · {} · {status_note}", r.id(), what(r)));
+            }
+            for r in finished {
                 lines.push(format!("- {}", label(r)));
             }
             lines.push(if lines.len() == 1 { "No hay entregas registradas para esta carpeta." }
@@ -1336,12 +1375,78 @@ impl Aether {
         })
     }
 
+    /// Offline local-registry summary of open cloud runs/deliveries not currently tracked in `self.background`,
+    /// used by `background_status_overview` so models see unfollowed cloud state without calling SSH.
+    pub(in crate::aether) fn cloud_active_summary(&self) -> Vec<String> {
+        self.cloud_local_open_entries(true)
+    }
+
+    /// Offline local-registry block (<1 ms, zero SSH) listing open local cloud jobs with exact `id` and `folder`
+    /// so desktop VM-stop requests can propose `cloud_machine(action="cancel", folder=..., id=...)` in 1 round.
+    /// Returns an empty string when no open cloud jobs or deliveries exist in local SQLite.
+    #[allow(dead_code)]
+    pub(in crate::aether) fn cloud_local_jobs_context(&self) -> String {
+        let entries = self.cloud_local_open_entries(false);
+        if entries.is_empty() { return String::new(); }
+        format!(
+            "\n## Cloud jobs in local registry (offline, not verified on VM; ready for cloud_machine action=\"cancel\" with exact folder+id, or action=\"status\" for live VM truth)\n{}\n",
+            entries.into_iter().map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n")
+        )
+    }
+
+    fn cloud_local_open_entries(&self, unfollowed_only: bool) -> Vec<String> {
+        let Some(db) = self.cloud_registry() else { return Vec::new() };
+        let followed: Vec<(String, String)> = self.background.running().into_iter()
+            .filter(|job| job.kind == AUDIT || job.kind == delivery::AUDIT || job.kind == vm::gcloud::AUDIT)
+            .map(|job| (job.target, job.step)).collect();
+        let Ok(runs) = jobs(&db, None) else { return Vec::new() };
+        let mut owned_by_project: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let mut seen_projects: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut lines = Vec::new();
+        for r in &runs {
+            seen_projects.insert(r.plan.run.project.clone());
+            if r.phase == Phase::Ended { continue; }
+            let owned = owned_by_project
+                .entry(r.plan.run.project.clone())
+                .or_insert_with(|| delivery::delivery_owned_run_ids(&db, &r.plan.run.project).unwrap_or_default());
+            if owned.contains(r.id()) { continue; }
+            let is_followed = find_followed(&followed, r).is_some();
+            if unfollowed_only && is_followed { continue; }
+            let folder = Origin::of(&db, r.id())
+                .map(|o| format!(" · folder: {}", crate::aether::projects::display_path(&o.root)))
+                .unwrap_or_default();
+            let note = if is_followed {
+                "en curso en registro local (sin consultar la VM; usa cloud_machine action=\"status\" para estado real)"
+            } else {
+                "sin cierre en registro local (no verificado en la VM; usa cloud_machine action=\"status\" para estado real)"
+            };
+            lines.push(format!("id: {:.12}{folder} · {} · {note}", r.id(), what(r)));
+            if lines.len() >= 8 { return lines; }
+        }
+        for project in seen_projects {
+            let Ok(deliveries) = delivery::delivery_status(&db, &project, None) else { continue };
+            for d in deliveries.into_iter().filter(|d| !d.phase.is_terminal()) {
+                let is_followed = followed.iter().any(|(t, _)| *t == d.target_lock());
+                if unfollowed_only && is_followed { continue; }
+                let folder = crate::aether::projects::display_path(&d.repo_root);
+                lines.push(format!(
+                    "id: {:.12} · folder: {folder} · entrega {} -> {} ({}) · registro local (sin consultar la VM)",
+                    d.delivery_id, d.branches.join(", "), d.target_branch, d.phase.label_es()
+                ));
+                if lines.len() >= 8 { return lines; }
+            }
+        }
+        lines
+    }
+
     /// The changes an agent has now, uncommitted ones included, in a branch of their own: it keeps working and its
     /// terminal stays open. `open` is the visit that is open, if any. Only `result` reaches it; no listener or status does.
     fn cloud_pickup(&self, db: &Store, r: &Record, root: &Path, open: Option<u64>) -> Result<String, String> {
         let (project, id, follow) = (r.plan.run.project.clone(), r.id().to_owned(), target_for_record(db, r));
         let summary = format!("la copia de los cambios actuales de {}", what(r));
-        self.cloud_thread_with_kind(AUDIT, &format!("{follow}:copia"), root, &summary, self.origin(), || Ok(None), move |line, ticket| {
+        let taken_up = self.origin().taking_up();
+        self.cloud_thread_with_kind(AUDIT, &format!("{follow}:copia"), root, &summary, taken_up.clone(), || Ok(None), move |line, ticket| {
             line.run(ticket, |db, repo, io| {
                 let origin = authorized_origin(db, repo.root, &id)?;
                 let r = db.lookup(&project, &id)?;
@@ -1350,7 +1455,7 @@ impl Aether {
         })?;
         // An agent at work keeps its follower: bring it back when nobody follows it any more.
         if r.phase == Phase::Active && self.background.available(&follow, now_ms()).is_ok() {
-            let _ = self.cloud_resume(db, r, root, None, self.origin());
+            let _ = self.cloud_resume(db, r, root, None, taken_up);
         }
         Ok(format!("Voy a traer ahora una copia de los cambios actuales de {}, incluidos los que aún no confirmó, sin interrumpirlo ni cerrar su terminal. Quedará en una rama aparte y te aviso aquí.", what(r)))
     }
@@ -1583,6 +1688,7 @@ impl Aether {
         let failed = audit.clone();
         let (sink, missions) = (self.sink.clone(), self.missions.clone());
         let summary = summary.to_owned();
+        let target_key = target.to_owned();
         std::thread::Builder::new().name("aether-cloud-machine".into()).spawn(move || {
             let done = work(&line, &ticket);
             if let Some((memory, id)) = &audit {
@@ -1590,18 +1696,21 @@ impl Aether {
                 let _ = memory.audit_update_status(id, if ok { "ok" } else { "failed" });
             }
             drop(ticket);
-            let (text, output, resume) = match done {
+            let (ok, text, output, resume) = match done {
                 Ok(None) => return,
                 Ok(Some(report)) => {
                     if let Some(landed) = report.landed {
                         if let Some(chat) = line.engine.upgrade() { chat.waits.launched(&line.chat, &landed.plan.branch); }
                         settle(&mut missions.lock().unwrap_or_else(std::sync::PoisonError::into_inner), landed);
                     }
-                    (report.text, report.output, report.resume)
+                    (report.ok, report.text, report.output, report.resume)
                 }
                 // Nothing to go on with while the person is still in the terminal: its listener brings the work later.
-                Err(why) => (format!("No pude seguir con {summary}: {why}"), (why != visits::OPEN).then(String::new), None),
+                Err(why) => (false, format!("No pude seguir con {summary}: {why}"), (why != visits::OPEN).then(String::new), None),
             };
+            if resume.is_none() && is_duplicate_cloud_notice(&line.data, line.chat.chat_id(), &target_key, ok, &text) {
+                return;
+            }
             if let Some(next) = resume {
                 Aether::tell(&line.engine, Some(&sink), Some(&memory), &line.chat, text.clone(), None);
                 if let Some(chat) = line.engine.upgrade() {
@@ -1639,6 +1748,72 @@ fn finish_delivery_report(
         return None;
     }
     Some(delivery_to_chat_report(report))
+}
+
+const VALID_ACTIONS_HINT: &str = "status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare";
+const REQUEST_FIELDS: &[&str] = &[
+    "action", "folder", "agent", "model", "effort", "task", "level", "id", "machine",
+    "branches", "target", "platforms", "repair_agent", "max_repairs",
+    "deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees",
+    "mode", "windows", "sinceHoursAgo",
+];
+
+/// Actionable parameter validation error for `cloud_machine` without leaking values.
+fn invalid_cloud_request_reason(args: &Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return format!("indica un objeto JSON con «action» ({VALID_ACTIONS_HINT}) y solo sus parámetros");
+    };
+    if let Some(unknown) = obj.keys().find(|k| !REQUEST_FIELDS.contains(&k.as_str())) {
+        return format!(
+            "parámetro no admitido «{}» en cloud_machine; indica una acción ({VALID_ACTIONS_HINT}) y solo sus parámetros",
+            clean(unknown, 40)
+        );
+    }
+    match obj.get("action") {
+        None | Some(Value::Null) => format!("falta «action» en cloud_machine; usa una de: {VALID_ACTIONS_HINT}"),
+        Some(Value::String(action)) => {
+            const ACTIONS: &[&str] = &["status", "agent", "build", "deliver", "result", "cancel", "prepare", "restart", "terminal", "repair", "files"];
+            if !ACTIONS.contains(&action.as_str()) {
+                format!("acción no válida «{}» en cloud_machine; usa una de: {VALID_ACTIONS_HINT}", clean(action, 40))
+            } else {
+                format!("tipo de dato inválido en los parámetros de cloud_machine (action=\"{}\"); revisa el esquema de la herramienta", clean(action, 30))
+            }
+        }
+        Some(_) => format!("«action» debe ser texto ({VALID_ACTIONS_HINT})"),
+    }
+}
+
+/// Suppresses duplicate identical cloud notices emitted for the same store & chat
+/// (60 s for notices carrying a specific job/delivery ID; tight 8 s window for unkeyed notices so rapid
+/// racing threads dedup cleanly without swallowing legitimate later retries).
+fn is_duplicate_cloud_notice(data_dir: &Path, chat_id: u64, target: &str, ok: bool, text: &str) -> bool {
+    const KEYED_WINDOW: Duration = Duration::from_secs(60);
+    const UNKEYED_WINDOW: Duration = Duration::from_secs(8);
+    const CAP: usize = 64;
+    static RECENT: OnceLock<Mutex<VecDeque<(PathBuf, u64, String, String, Instant)>>> = OnceLock::new();
+    let has_job_id = text.contains("Trabajo ")
+        || text.contains("Identificador del trabajo:")
+        || text.contains("archivos de la VM ");
+    let window = if has_job_id { KEYED_WINDOW } else { UNKEYED_WINDOW };
+    let cross_target = has_job_id || !ok;
+    let now = Instant::now();
+    let mut guard = RECENT.get_or_init(|| Mutex::new(VecDeque::new())).lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(_, _, _, _, at)| now.saturating_duration_since(*at) <= KEYED_WINDOW);
+    let duplicate = guard.iter().any(|(dir, cid, prev_target, prev_text, at)| {
+        now.saturating_duration_since(*at) <= window
+            && dir.as_path() == data_dir
+            && *cid == chat_id
+            && prev_text == text
+            && (cross_target || prev_target == target)
+    });
+    if duplicate {
+        return true;
+    }
+    guard.push_back((data_dir.to_path_buf(), chat_id, target.to_owned(), text.to_owned(), now));
+    while guard.len() > CAP {
+        guard.pop_front();
+    }
+    false
 }
 
 /// The work that arrived is one more mission, so /diff, /merge and /discard take it.

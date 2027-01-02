@@ -250,20 +250,23 @@ fn a_reason_that_cannot_be_read_is_said_to_be_missing() {
     cloud.silent.borrow_mut().push("agent_answer");
     cloud.seen.take();
     let report = tell(&cloud, &db, &r, false);
-    assert!(report.text.ends_with("\nNo pude leer el motivo: la máquina no entregó su último mensaje; cuando responda, pide el resultado otra vez. Código de salida: 1."), "{}", report.text);
+    assert!(report.text.contains("\nNo pude leer el motivo: la máquina no entregó su último mensaje; cuando responda, pide el resultado otra vez. Código de salida: 1."), "{}", report.text);
+    assert!(report.text.contains(&format!("Identificador del trabajo: {:.12}.", r.id())), "{}", report.text);
     assert_eq!(report.output.as_deref(), Some(""));
     assert_eq!(cloud.seen.borrow().len(), 3, "a connection that was cut is tried again");
 
     cloud.silent.take();
     *cloud.answer.borrow_mut() = "";
     let text = tell(&cloud, &db, &r, false).text;
-    assert!(text.ends_with("\nNo pude leer el motivo: el agente no dejó ningún mensaje de error. Código de salida: 1."), "{text}");
+    assert!(text.contains("\nNo pude leer el motivo: el agente no dejó ningún mensaje de error. Código de salida: 1."), "{text}");
+    assert!(text.contains(&format!("Identificador del trabajo: {:.12}.", r.id())), "{text}");
     // Its last words may say nothing of the failure, and a signal leaves no code.
     *cloud.answer.borrow_mut() = "Voy a mirar el parser.";
     cloud.then(0, "completed");
     r.receipt.as_mut().unwrap()["exit_code"] = json!(null);
     let text = tell(&cloud, &db, &r, false).text;
     assert!(text.contains("\nDice, sin comprobar: «Voy a mirar el parser.»\nNo pude leer el motivo: ") && text.contains(". No hay código de salida: "), "{text}");
+    assert!(text.contains(&format!("Identificador del trabajo: {:.12}.", r.id())), "{text}");
 
     let (cloud, mut db) = lab(BUILD);
     cloud.commit("scripts/verify.mjs", "// verify\n", "Verificación");
@@ -274,6 +277,26 @@ fn a_reason_that_cannot_be_read_is_said_to_be_missing() {
     let report = tell(&cloud, &db, &r, false);
     assert!(report.text.contains("\nNo pude leer el motivo: la máquina no entregó su registro; cuando responda, pide el resultado otra vez. Código de salida: 1."), "{}", report.text);
     assert_eq!(report.output.as_deref(), Some(""));
+}
+
+#[test]
+fn an_explicit_remote_auth_failure_is_actionable_and_does_not_continue() {
+    let (cloud, mut db) = lab(AGENT);
+    *cloud.answer.borrow_mut() = "authentication failed or timed out";
+    let r = finish(&cloud, &mut db, &Work::agent(None, "Mira").unwrap(), "failed");
+
+    let report = tell(&cloud, &db, &r, false);
+    assert!(report.text.contains(&r.id()[..12]), "job id: {}", report.text);
+    assert!(report.text.contains("authentication failed or timed out"), "evidence: {}", report.text);
+    assert!(report.text.contains("Comprueba la sesión") && report.text.contains("agotó el tiempo"), "{}", report.text);
+    assert!(report.text.contains("Código de salida: 1"), "exit evidence: {}", report.text);
+    assert_eq!(report.output, None, "authentication failures must not trigger an automatic follow-up");
+
+    // A longer provider message that quotes the phrase is not itself the exact known diagnostic.
+    *cloud.answer.borrow_mut() = "API Error: authentication failed or timed out while connecting";
+    let report = tell(&cloud, &db, &r, false);
+    assert_ne!(report.output, None, "unrelated output keeps the normal continuation path");
+    assert!(!report.text.contains("No lo reintentaré automáticamente"), "{}", report.text);
 }
 
 #[test]

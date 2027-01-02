@@ -1,6 +1,51 @@
 //! `more_tools`: the groups a turn does not list, and what turning one on changes.
 use super::*;
 
+#[test]
+fn action_catalog_matches_the_requested_operation_without_narrowing_research() {
+    for (request, include, omit) in [
+        ("Ejecuta el comando git --version", "run_operation", "dispatch_mission"),
+        ("mata al agente que estas intentando enviar a la VM", "cloud_machine", "search"),
+        ("Detén al agente de la VM. Usa el registro local primero.", "cloud_machine", "stop_agent"),
+        ("Detén al agente local que revisaba la VM", "stop_agent", ""),
+        ("¿Cómo funciona el chat de Aether?", "search", ""),
+        ("Crea un agente para el parser, después sube la rama", "publish_branches", ""),
+    ] {
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            let names = mcp.names();
+            assert!(names.iter().any(|n| n == include) && !names.iter().any(|n| n == omit), "{request}: {names:?}");
+            answer("¿En qué proyecto?")
+        }));
+        let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        r.aether.say(request).unwrap();
+    }
+}
+
+#[test]
+fn action_catalog_starts_small_and_can_recover_the_other_allowed_tools() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let before = mcp.names();
+        for name in ["dispatch_mission", "recommend_agent", "start_agent", "more_tools", "ask_user"] {
+            assert!(before.iter().any(|n| n == name), "{name}: {before:?}");
+        }
+        assert!(!before.iter().any(|n| matches!(n.as_str(), "search" | "run_operation" | "git_status")));
+        let (text, failed) = mcp.call("more_tools", json!({}));
+        assert!(!failed && text.contains("read_file"), "{text}");
+        assert!(text.contains("Grupos ocultos") && text.contains("integracion"));
+        let after = mcp.names();
+        println!("launch catalog: {} tools initially, {} after expansion", before.len(), after.len());
+        assert!(after.starts_with(&before) && after.iter().any(|n| n == "read_file"));
+        assert!(!after.iter().any(|n| n == "worktrees_integrate_apply"));
+        let (reply, failed) = mcp.call("run_operation", json!({"command":"echo no"}));
+        assert!(failed && reply.contains("dispatch_mission"), "{reply}");
+        answer("¿Qué tarea quieres que haga el agente?")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say("puedes enviar otro agente, encargado solo de probar aether").unwrap();
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains("dispatch_mission") && !prompt.contains("files: search"), "{prompt}");
+}
+
 fn group(mcp: &mut Mcp, name: &str) -> (String, bool) { mcp.call("more_tools", json!({"group": name})) }
 
 /// The groups the schema names, in its order.
@@ -97,4 +142,39 @@ fn a_call_through_it_is_the_same_call_with_the_same_gate() {
     r.aether.native_turn(&input("hola", ""), &fake).unwrap();
     let started: Vec<String> = r.events().into_iter().filter_map(|e| match e { AetherEvent::ToolStart { tool, .. } => Some(tool), _ => None }).collect();
     assert_eq!(started, ["hidden_agents"], "the chat and the audit see the tool, not the way to it");
+}
+
+#[test]
+fn focus_launch_hides_recommend_agent_and_suggest_replies_when_picker_is_active() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let before = mcp.names();
+        for name in ["dispatch_mission", "start_agent", "more_tools", "ask_user"] {
+            assert!(before.iter().any(|n| n == name), "{name}: {before:?}");
+        }
+        assert!(!before.iter().any(|n| n == "recommend_agent"), "picker-active Focus::Launch must omit recommend_agent: {before:?}");
+        assert!(!before.iter().any(|n| n == "suggest_replies"), "Focus::Launch must omit suggest_replies: {before:?}");
+        answer("¿Qué tarea quieres que haga el agente?")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.enable_launch_selection();
+    r.aether.say("puedes enviar otro agente, encargado solo de probar aether").unwrap();
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains("Round 1") && prompt.contains("dispatch_mission") && prompt.contains("handoff"), "{prompt}");
+}
+
+#[test]
+fn more_tools_accepts_english_group_aliases_and_unwraps_opaque_args() {
+    let r = rig(true);
+    let fake = Fake::new(|mcp, _, _| {
+        for (alias, canonical) in [("worktrees", "integracion"), ("cloud", "nube"), ("missions", "misiones")] {
+            let (text, failed) = group(mcp, alias);
+            assert!(!failed && text.contains(&format!("Grupo «{canonical}» encendido")), "{alias}: {text}");
+        }
+        let (text1, failed1) = mcp.call("more_tools", json!({"call": {"tool": "hidden_agents", "args": {"_opaque": "{}"}}}));
+        assert!(!failed1, "string _opaque must unwrap cleanly: {text1}");
+        let (text2, failed2) = mcp.call("more_tools", json!({"call": {"tool": "hidden_agents", "args": {"_opaque": {}}}}));
+        assert!(!failed2, "object _opaque must unwrap cleanly: {text2}");
+        answer("listo")
+    });
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
 }

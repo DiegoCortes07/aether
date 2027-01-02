@@ -18,7 +18,7 @@ pub(super) struct Declared {
 const SOURCES: &[&str] = &["pi", "claude", "codex", "agy", "opencode", "gentle-shell"];
 const PROGRAMS: &str = "claude|codex|opencode|agy|gentle-shell";
 const REPOSITORY: &str = "Absolute repo path";
-const RECEIPT_SCOPE: &str = "Saved receipts, newest first. Prefer sessionId alone; exact project path; filters intersect.";
+const RECEIPT_SCOPE: &str = "Saved receipts, newest first (prefer sessionId).";
 const RECORD_OPS: &str = "upsert_goal: title, optional status (no summary); add_entry: entry_type+summary, id=purposeId (no title/status); supersede_entry: supersedes_id=entryId+summary.";
 
 fn text(about: &str) -> Value { json!({"type": "string", "description": about}) }
@@ -77,10 +77,10 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
     let mission = "Exact mission id or unique slug";
     let hours_since = "Last N hours (0-720)";
     let (purpose, required, fields): (&'static str, &'static [&'static str], Vec<(&str, Value)>) = match name {
-        "web_search" => ("Search public web facts; no secrets or local paths.", &["query"], vec![
+        "web_search" => ("Public web search; no secrets/paths.", &["query"], vec![
             ("query", text("Plain public keywords (<=400 bytes; no /, \\, =, %, backticks, URLs, secrets)")),
         ]),
-        "web_fetch" => ("Fetch one public HTTPS URL from user or this turn's web_search.", &["url"], vec![
+        "web_fetch" => ("Fetch public HTTPS URL from user/web_search.", &["url"], vec![
             ("url", text("Public HTTPS URL without credentials, query or fragment")),
         ]),
         "batch_actions" => ("Prepare 2-16 independent actions together; terminal removals require one decision.", &["actions"], vec![
@@ -90,7 +90,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ], "Independent action"), "2-16 distinct actions in order")),
         ]),
         // Sessions and evidence.
-        "session_list" => ("List recorded agent sessions, newest first.", &[], vec![
+        "session_list" => ("List agent sessions, newest first.", &[], vec![
             ("source", one_of(SOURCES, "Store: pi (default, Gentle Shell), claude, codex, agy, opencode")),
             ("machine", text("User's Google VM (name from cloud_machine status); this PC if omitted")),
             ("query", text("Words in id, label or folder (<=8)")),
@@ -100,36 +100,36 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("skip", whole("Offset for source pi only")),
             ("cursor", opaque("Previous next cursor (not pi)")),
         ]),
-        "session_read" => ("Read a session's index, text, file history or search.", &["sessionId"], vec![
-            ("sessionId", text("Session id from World (cloud-… too), session_list or user")),
-            ("machine", text("VM that listed it; takes source, query and at only")),
+        "session_read" => ("Read session index, text, file history or search.", &["sessionId"], vec![
+            ("sessionId", text("Session id (World, cloud-…, session_list, user)")),
+            ("machine", text("VM from session_list (source/query/at only)")),
             ("source", one_of(SOURCES, "Store; pi (Gentle Shell) by default")),
             ("actorId", text("Claude subagent id; omit for main")),
-            ("view", one_of(&["index", "text"], "index: milestones; text: content (not with query)")),
+            ("view", one_of(&["index", "text"], "index: milestones; text: content (no query)")),
             ("kinds", list(one_of(&crate::session_timeline::KINDS, "Milestone kind"), "Filter index kinds")),
-            ("query", text("Words an entry must contain (alone or with fromTs/toTs/at)")),
-            ("fromTs", text("Start ISO-8601 timestamp with offset")),
-            ("toTs", text("End ISO-8601 timestamp with offset")),
+            ("query", text("Required entry words (alone or with fromTs/toTs/at)")),
+            ("fromTs", text("Start ISO-8601 time with offset")),
+            ("toTs", text("End ISO-8601 time with offset")),
             ("at", whole("Entry # or previous next")),
             ("atChar", whole("nextChar inside long entry (view=text + at)")),
             ("file", text("Edit history of one file (alone)")),
             ("tail", flag("Read end of session (no at/cursor)")),
             ("pageChars", whole("Page size 1-16384 (default 4000)")),
-            ("cursor", opaque("Previous plain-page next; not with view/query/at/tail")),
+            ("cursor", opaque("Previous plain next; no view/query/at/tail")),
         ]),
-        "source_coverage" => ("List readable sources and capture limits.", &[], vec![]),
+        "source_coverage" => ("Readable sources and capture limits.", &[], vec![]),
         "agent_status" | "last_failure" => {
             let sources: &[&str] = if name == "agent_status" { SOURCES } else { &["claude", "codex", "pi", "gentle-shell"] };
-            ("Read derived local command/error/file evidence.", &[], vec![
+            ("Derived local command/error/file evidence.", &[], vec![
                 ("source", one_of(sources, "Filter by source")),
                 ("sessionId", text("Filter by session")),
                 ("actorId", text("Claude subagent filter")),
                 ("sinceHoursAgo", whole(hours_since)),
-                ("untilHoursAgo", whole("At least N hours ago (<=sinceHoursAgo)")),
+                ("untilHoursAgo", whole("At least N hours ago")),
                 ("limit", whole("Rows 1-50 (default 20)")),
             ])
         }
-        "agent_tree" => ("Show orchestrators and subagents from live events + digests.", &[], vec![
+        "agent_tree" => ("Orchestrators and subagents from events + digests.", &[], vec![
             ("sessionId", text("Single orchestrator session")),
             ("limit", whole("Orchestrators 1-12 (default 6)")),
         ]),
@@ -138,15 +138,15 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("project", text("Exact project path, not basename")),
             ("limit", whole("Receipts 1-10 (default 5)")),
         ]),
-        "conversation_recall" => ("Read original user messages referenced this turn.", &[], vec![
+        "conversation_recall" => ("Referenced original user messages.", &[], vec![
             ("offset", whole("Previous nextOffset (0 to start)")),
         ]),
-        "purpose_read" => ("Prior goals/decisions. Reuse items[].detail; fetch id only if readById.", &[], vec![
+        "purpose_read" => ("Prior goals/decisions (reuse items[].detail).", &[], vec![
             ("view", one_of(&["all", "pending", "closed"], "all (default), pending, or closed")),
-            ("query", text("Optional topic words; omit to browse")),
+            ("query", text("Topic words; omit to browse")),
             ("before", whole("nextBefore to continue search")),
             ("cursor", text("nextCursor to continue")),
-            ("id", whole("Record id (no query/before/cursor). Reuse items[].detail; fetch id if readById.")),
+            ("id", whole("Record id (no query/before/cursor). Reuse items[].detail.")),
             ("offset", whole("With id: nextOffset in chars")),
         ]),
         "purpose_record" => (RECORD_OPS, &["op"], vec![
@@ -167,12 +167,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("depends_on", whole("Target purpose id (link_dep)")),
             ("relation", one_of(&["blocks", "requires", "related"], "Dependency relation")),
         ]),
-        "ui_read" => ("Read current AETHER UI state (untrusted data).", &[], vec![
+        "ui_read" => ("Current AETHER UI state (untrusted).", &[], vec![
             ("mode", one_of(&["semantic", "visual"], "semantic (default) or visual (/vision ui on)")),
             ("question", text("Visual question (mode=visual)")),
             ("compare_previous", flag("Compare with previous frame (visual)")),
         ]),
-        "chat_history" => ("Browse or search this chat's saved turns.", &[], vec![
+        "chat_history" => ("Browse/search saved chat turns.", &[], vec![
             ("query", text("Search words or phrase (1-120 chars; exact first, else all words). Keep when paging; omit for id/browse.")),
             ("before", whole("nextBefore for older turns, even if empty")),
             ("id", whole("Open one turn by id")),
@@ -206,19 +206,19 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("windows", flag("prepare: install Windows x64 toolchain")),
         ]),
         // Engram.
-        "memory_status" => ("Check Engram service health (no memories).", &[], vec![]),
-        "memory_projects" => ("List known Engram project keys.", &[], vec![
+        "memory_status" => ("Engram service health.", &[], vec![]),
+        "memory_projects" => ("Engram project keys.", &[], vec![
             ("folder", text("Optional absolute folder path to map key")),
         ]),
-        "memory_search" => ("Search one Engram project's memories.", &["project", "query"], vec![
+        "memory_search" => ("Search Engram memories.", &["project", "query"], vec![
             ("project", text("Exact Engram project key")),
             ("query", text("Search words")),
             ("limit", whole("Max rows 1-10")),
         ]),
-        "memory_context" => ("Read recent context of one Engram project.", &["project"], vec![
+        "memory_context" => ("Recent Engram project context.", &["project"], vec![
             ("project", text("Exact Engram project key")),
         ]),
-        "memory_observation" => ("Read one Engram memory in full.", &["project", "id"], vec![
+        "memory_observation" => ("Read full Engram memory.", &["project", "id"], vec![
             ("project", text("Exact Engram project key")),
             ("id", whole("Positive memory id")),
         ]),
@@ -237,43 +237,43 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("instruction", instruction_brief("Required for tasks or follow-ups; never both with text")),
             ("text", text("ONLY short direct reply (sí/no); never with instruction")),
         ]),
-        "stop_agent" => ("Stop one agent, targets, or target: \"all\" (single confirmation).", &[], vec![
-            ("target", text("t-..., terminal id, mission id/slug, or all (not with targets)")),
-            ("targets", list(text("t-..., terminal id, or mission id/slug"), "Multiple agents instead of target")),
+        "stop_agent" => ("Stop LOCAL agent, targets, or target: \"all\" (single confirmation). LOCAL only — NEVER cloud/VM (use cloud_machine files/cancel).", &[], vec![
+            ("target", text("Local t-..., terminal id, mission id/slug, or all (never cloud/VM)")),
+            ("targets", list(text("Local t-..., terminal id, or mission id/slug"), "Multiple local agents")),
         ]),
         "hide_agent" | "delete_agent" => ("Hide or forget an agent.", &["session"], vec![("session", text(agent))]),
         "unhide_agent" => ("Show a hidden agent again.", &["session"], vec![("session", text("Hidden session id from hidden_agents"))]),
-        "hidden_agents" => ("List hidden or deleted agents.", &[], vec![]),
-        "terminal_agents" => ("List terminal host agents; optional output tail(s).", &[], vec![
+        "hidden_agents" => ("Hidden/deleted agents.", &[], vec![]),
+        "terminal_agents" => ("List terminal agents + optional tail(s).", &[], vec![
             ("target", text("Read tail of one agent: t-..., id, or mission")),
             ("targets", list(text("t-..., terminal id, or mission id/slug"), "Batch: read tails of several agents at once")),
             ("mission", text("Mission id/slug alias for target")),
             ("lines", whole("Tail lines 1-120 (default 40)")),
         ]),
-        "live_test_status" => ("Current live test status and failures.", &[], vec![
+        "live_test_status" => ("Live test status and failures.", &[], vec![
             ("run_id", whole("Optional run id; latest if omitted")),
         ]),
         // Projects, files and git.
-        "project_card" => ("Read project stack, commands, docs and state.", &["path"], vec![
+        "project_card" => ("Project stack, commands, docs and state.", &["path"], vec![
             ("path", text("Absolute project path under root or seen")),
         ]),
-        "list_projects" => ("List known projects (no disk scan).", &[], vec![
+        "list_projects" => ("Known projects (no disk scan).", &[], vec![
             ("query", text("Optional name clue (1-80 chars)")),
         ]),
         "scan_projects" => ("Scan a root folder for projects.", &["base"], vec![("base", text("Absolute base under a working root"))]),
-        "git_status" => ("Read repo git state (branch, dirty, remotes, PRs).", &["folder"], vec![
+        "git_status" => ("Local git state (branch, dirty, ahead/behind, recent 5 commits, branches).", &["folder"], vec![
             ("folder", text(REPOSITORY)),
-            ("fetch", flag("Refresh remote refs first (default false)")),
-            ("includePrs", flag("Include GitHub PR lookup (default true; false skips gh)")),
+            ("fetch", flag("Fetch remotes first (default false)")),
+            ("includePrs", flag("Lookup GitHub PRs via gh (default false; true only if asked)")),
         ]),
         "git" => ("Run one read-only git command.", &["folder", "args"], vec![
             ("folder", text(REPOSITORY)),
             ("args", list(text("Arg without shell quoting"), "Git args, e.g. [\"log\",\"-n\",\"10\",\"--oneline\"]")),
         ]),
         "list_dir" => ("List a project directory.", &["folder"], vec![
-            ("folder", text("Absolute project directory (not file; use read_file)")),
-            ("path", text("Relative directory (not a file path); omit for root")),
-            ("skip", whole("Skip offset from cut listing")),
+            ("folder", text("Absolute project dir (not file; use read_file)")),
+            ("path", text("Relative subdir (not file); omit for root")),
+            ("skip", whole("Offset from cut listing")),
         ]),
         "read_file" => ("Read a project file.", &["folder", "path"], vec![
             ("folder", text("Absolute project path")),
@@ -284,16 +284,17 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("endLine", whole("Range end line, max 199 after startLine (200 lines inclusive).")),
             ("cursor", text("Continuation cursor from ranged read")),
         ]),
-        "search" => ("Find literal text (3-100 chars) in project files.", &["folder", "pattern"], vec![
-            ("folder", text("Absolute project directory (not file; use read_file)")),
-            ("pattern", json!({"type": "string", "minLength": 3, "maxLength": 100, "description": "Literal text, 3 to 100 chars"})),
-            ("after", text("Continuation token from unfinished search")),
+        "search" => ("Find literal text (3-100 chars, no regex).", &["folder", "pattern"], vec![
+            ("folder", text("Absolute project dir (not file; use read_file)")),
+            ("path", text("Optional relative subdir (not file)")),
+            ("pattern", json!({"type": "string", "minLength": 3, "maxLength": 100, "description": "Literal text, 3-100 chars"})),
+            ("after", text("Cursor from cut search")),
         ]),
-        "terminal_tail" => ("Read an agent's terminal tail.", &["target"], vec![("target", text("t-... terminal ref"))]),
-        "memory" => ("Recall past project sessions and results.", &["folder"], vec![("folder", text("Absolute project path"))]),
-        "audit" => ("Read latest actions AETHER took or refused.", &[], vec![]),
+        "terminal_tail" => ("Agent terminal tail.", &["target"], vec![("target", text("t-... terminal ref"))]),
+        "memory" => ("Past project sessions and results.", &["folder"], vec![("folder", text("Absolute project path"))]),
+        "audit" => ("Latest AETHER actions/refusals.", &[], vec![]),
         "add_root" => ("Add a working root.", &["path"], vec![("path", text("Absolute folder path"))]),
-        "list_workspaces" => ("List saved working roots.", &[], vec![]),
+        "list_workspaces" => ("Saved working roots.", &[], vec![]),
         "create_project" => ("Create a new project folder.", &["name"], vec![
             ("name", text("Folder name (alnum, ., -, _)")),
             ("description", text("One-line README description")),
@@ -332,12 +333,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("task", text("User request")),
             ("program", text("Restrict to named program")),
         ]),
-        "dispatch_mission" => ("Launch agent in isolated worktree (Git with commits) or folder with warning (no Git or no commits yet).", &["repo"], [vec![
+        "dispatch_mission" => ("Launch agent in isolated worktree (Git with commits) or folder with warning (no Git or no commits yet). Prefer task + rich outcome-focused handoff.", &["repo"], [vec![
             ("repo", text("Absolute path under root: Git repo (with or without commits yet) or folder without Git")),
-            ("task", text("Short task line; not with instruction")),
+            ("task", text("Short task line (preferred with handoff; never combine with instruction)")),
             ("handoff", object(&["objective"], &[
-                ("objective", text("Desired outcome and why (never how)")),
-                ("context", text("Situation, decisions, quotes and locations; no unverified guesses or solution")),
+                ("objective", text("Rich outcome-focused goal: what the user wants realized and the expected final result (never dictate low-level steps)")),
+                ("context", text("Grounded situation, decisions, literal user quotes and locations; no unverified guesses or solution")),
                 ("constraints", text("Explicit user limits only")),
                 ("format", text("Explicit output format only")),
                 ("plan", text("Explicit user steps only")),
@@ -346,21 +347,21 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
                     ("agent", text("Other agent id or slug")),
                     ("relation", text("How its work overlaps")),
                 ], "Overlapping agent"), "Only overlapping agents")),
-            ], "Mission brief read first by the agent")),
-            ("instruction", instruction("task")),
+            ], "Rich, outcome-focused mission brief read first by the agent")),
+            ("instruction", instruction("task (mutually exclusive alternative to task; omit when passing task + handoff)")),
             ("no_task", flag("Explicit user no-task request only")),
             ("isolation", one_of(&["worktree", "folder"], "worktree (default, Git with commits) or folder (without Git or without commits yet)")),
             ("slug", text("Short slug (a-z, 0-9, dashes)")),
         ], launch("claude|codex|opencode|agy|gentle-shell (default recommended)")].concat()),
-        "mission_status" => ("Read mission state, diff and verification.", &[], vec![("mission", text("Mission id or slug; latest 5 if omitted"))]),
+        "mission_status" => ("Mission state, diff, verification.", &[], vec![("mission", text("Mission id or slug; latest 5 if omitted"))]),
         "ask_mission_agent" => ("Ask a mission's agent a follow-up.", &["mission", "question"], vec![
             ("mission", text(mission)),
             ("question", text("Specific question")),
         ]),
-        "mission_followups" => ("Read a mission's follow-up replies.", &["mission"], vec![("mission", text(mission))]),
-        "mission_handoff" => ("Read a mission's launch brief.", &["mission"], vec![("mission", text(mission))]),
+        "mission_followups" => ("Mission follow-up replies.", &["mission"], vec![("mission", text(mission))]),
+        "mission_handoff" => ("Mission launch brief.", &["mission"], vec![("mission", text(mission))]),
         // Worktrees.
-        "worktrees_status" => ("List a repo's worktrees and branches vs base.", &["folder"], vec![
+        "worktrees_status" => ("Repo worktrees and branches vs base.", &["folder"], vec![
             ("folder", text(REPOSITORY)),
             ("base", text("Comparison branch; default if omitted")),
         ]),
@@ -420,7 +421,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("as", one_of(&["words", "agent", "without"], "words: it answers or changes the order (default); agent: for one of its agents; without: leave a step out")),
             ("step", text("Which agent or step")),
         ]),
-        "orders_status" => ("Read the orders: steps, agents, problems, decisions and questions.", &[], vec![
+        "orders_status" => ("Order steps, agents, status and questions.", &[], vec![
             ("id", text("Order id or title; all if omitted")),
         ]),
         // AETHER's own edits and checks; listed only in a turn that has them on.
@@ -453,12 +454,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("pid", whole("From pc_status, with name")),
             ("name", text("Program name that pc_status gives for that pid")),
         ]),
-        "pc_status" => ("This PC now: processor, memory, disks, heaviest programs.", &[], vec![]),
-        "run_operation" => ("Run a local command for the current request (up to 30 min); one longer than 20 s goes on and brings you back. Use this for a check that needs more than run_command's 10 min default. Never to end processes or agent terminals.", &["command"], vec![
+        "pc_status" => ("This PC live metrics (rendimiento, CPU, RAM, disks, processes; never run_operation).", &[], vec![]),
+        "run_operation" => ("Run a local command (up to 30 min; >20 s runs in background). Never use for PC metrics (use pc_status) or stopping agents.", &["command"], vec![
             ("command", text(if cfg!(windows) {
-                "PowerShell, non-interactive; several lines are fine"
+                "Windows PowerShell 5.1 (no '&&', use ';'), non-interactive; 1 line in supervised mode"
             } else {
-                "/bin/sh, non-interactive; several lines are fine"
+                "/bin/sh, non-interactive; 1 line in supervised mode"
             })),
             ("folder", text("Absolute working directory under roots; omit it for the PC itself")),
             ("purpose", text("Short intended effect")),
@@ -586,5 +587,22 @@ mod tests {
         for expected in ["pi", "claude", "codex", "agy", "opencode"] {
             assert!(source_desc.contains(expected), "session_list.source missing `{expected}`: {source_desc}");
         }
+    }
+
+    #[test]
+    fn everyday_tool_schemas_document_search_path_local_git_default_pc_status_and_local_stop() {
+        let search = declared("search").expect("search schema");
+        assert_eq!(search.properties["path"]["type"], "string");
+        assert!(!search.required.contains(&"path"));
+
+        let git_st = declared("git_status").expect("git_status schema");
+        let prs_desc = git_st.properties["includePrs"]["description"].as_str().unwrap();
+        assert!(prs_desc.contains("default false"), "{prs_desc}");
+
+        let pc = declared("pc_status").expect("pc_status schema");
+        assert!(pc.purpose.contains("rendimiento") && pc.purpose.contains("run_operation"), "{}", pc.purpose);
+
+        let stop = declared("stop_agent").expect("stop_agent schema");
+        assert!(stop.purpose.contains("LOCAL") && stop.purpose.contains("cloud_machine"), "{}", stop.purpose);
     }
 }

@@ -300,12 +300,16 @@ impl Aether {
         Ok(op)
     }
 
-    pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>, original: Option<&str>, images: Vec<(usize, super::images::ImageInput)>) -> ToolOutcome {
+    pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, danger: Vec<String>, original: Option<&str>, images: Vec<(usize, super::images::ImageInput)>) -> ToolOutcome {
+        self.ask_delegation_with_means(mission, brief, danger, original, images, None)
+    }
+
+    pub(super) fn ask_delegation_with_means(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>, original: Option<&str>, images: Vec<(usize, super::images::ImageInput)>, means: Option<super::dispatch::ranking::Means>) -> ToolOutcome {
         let epoch = self.launch_epoch();
         let handoff_only = original.is_some() && !self.turn_edits_frozen();
         match self.prepare_delegation(mission, brief, &mut danger, original, handoff_only, images) {
             Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) && !super::batch::collecting() => {
-                self.stage_launch(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch)
+                self.stage_launch_with_means(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch, means)
             }
             Ok(mut op) => {
                 // Without the picker nobody is asked here, and nothing of AETHER's is taken back without a word.
@@ -346,9 +350,51 @@ impl Aether {
         if let Some(checkpoint) = op.checkpoint.as_ref().filter(|_| !op.keep) {
             checkpoint.restore(&*self.runner, &op.mission.plan.repo)?;
         }
+        let m = &op.mission;
+        if m.plan.is_folder() {
+            self.stage(super::stages::Stage::Brief);
+            op.store.write_with_folder_reason(&m.plan.repo, &m.id, &op.handoff, Some(m.plan.resolved_folder_reason()))?;
+            return self.run_dispatch(m);
+        }
+        // Worktree delegation: run preflight checks first, then overlap handoff disk I/O with `git worktree add`
+        // (using `Some(None)` so handoff write skips redundant git folder probes).
+        m.check_cloud_draft(&m.plan.repo)?;
+        if let Some(term) = self.assistant.terminals() {
+            term.preflight_launch(&m.program, &m.host_check_options())
+                .map_err(|e| crate::assistant::actions::launch::spawn_error(&m.program, &e))?;
+        }
         self.stage(super::stages::Stage::Brief);
-        op.store.write(&op.mission.plan.repo, &op.mission.id, &op.handoff)?;
-        self.run_dispatch(&op.mission)
+        self.stage(super::stages::Stage::Worktree(crate::assistant::clean(&m.plan.slug, 60)));
+        let (handoff_res, wt_res) = std::thread::scope(|scope| {
+            let h_handoff = scope.spawn(|| {
+                op.store.write_with_folder_reason(&m.plan.repo, &m.id, &op.handoff, Some(None))
+            });
+            let h_wt = scope.spawn(|| super::dispatch::worktree::create(&*self.runner, &m.plan));
+            (
+                h_handoff.join().unwrap_or_else(|_| Err("no se pudo guardar el handoff".into())),
+                h_wt.join().unwrap_or_else(|_| Err("git worktree add falló".into())),
+            )
+        });
+        let written_path = match handoff_res {
+            Ok(path) => path,
+            Err(why) => {
+                if wt_res.is_ok() {
+                    let _ = super::dispatch::worktree::remove(&*self.runner, &m.plan);
+                }
+                return Err(why);
+            }
+        };
+        if let Err(why) = wt_res {
+            let _ = std::fs::remove_file(&written_path);
+            return Err(why);
+        }
+        match self.launch_mission_in_worktree(m, true) {
+            Ok(reply) => Ok(reply),
+            Err(why) => {
+                let _ = std::fs::remove_file(&written_path);
+                Err(why)
+            }
+        }
     }
 
     pub(super) fn prior_tool_digest(&self) -> String {

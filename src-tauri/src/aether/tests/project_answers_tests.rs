@@ -217,10 +217,10 @@ fn the_rules_tell_aether_to_read_around_every_hit_and_to_keep_paging_instead_of_
         "ends with [recortado]",
         "Never tell the user a file was cut or could not be confirmed while a continuation is offered",
         "naming the file and the reason the tool gave",
-        "call search again with the \"after\" it names until it says «búsqueda terminada»",
+        "Page further with \"offset\" or \"after\" only when the read passages do not yet answer the question",
         "names the \"skip\" to pass for the next ones",
         "«¿Cómo funciona X en este proyecto?» is answered from the code and the documents themselves",
-        "keep reading over as many steps as it takes to explain the flow from end to end",
+        "use a fast budgeted 1–2 step read strategy",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
     }

@@ -136,7 +136,7 @@ impl Reader<'_> {
     /// names) resumes it exactly where it stopped. Nothing a search leaves out is silent: it is a later page or it is named.
     fn search(&mut self,root: &Path,pattern: &str,after: &str,room: usize) -> Result<String,String> {
         let pattern=pattern.trim().to_lowercase();
-        if !(3..=100).contains(&pattern.chars().count()) {return Err("el texto a buscar debe tener entre 3 y 100 caracteres".into());}
+        if !(3..=100).contains(&pattern.chars().count()) {return Err("el texto a buscar debe tener entre 3 y 100 caracteres (texto literal, sin regex)".into());}
         let mut walk=Walk{root:root.to_path_buf(),pattern,after:cursor(after),room:room.saturating_sub(COVERAGE_BYTES),..Default::default()};
         self.visit(root,0,&mut walk)?;
         // What was not reviewed, with its reason: the answer may only call unread what is named here.
@@ -406,24 +406,48 @@ fn failure(fail: &Fail) -> String {
     }
 }
 
-/// A call asks for the ranged mode when any of its three keys is present, whatever its value.
+/// A call asks for the ranged mode when any range key (`startLine`/`endLine`/`cursor`) is non-null,
+/// or when a bare range key is passed as `null` without plain `read_file` context (`folder` + `path`
+/// alongside `line`/`offset` or all three null range keys from a strict JSON schema).
 pub(crate) fn is_ranged(args: &Value) -> bool {
-    args.as_object().is_some_and(|o| ["startLine", "endLine", "cursor"].iter().any(|k| o.contains_key(*k)))
+    let Some(o) = args.as_object() else { return false };
+    if !["startLine", "endLine", "cursor"].iter().any(|k| o.contains_key(*k)) {
+        return false;
+    }
+    if ["startLine", "endLine", "cursor"].iter().any(|k| o.get(*k).is_some_and(|v| !v.is_null())) {
+        return true;
+    }
+    let plain_with_nulls = o.get("folder").is_some_and(|v| !v.is_null())
+        && o.get("path").is_some_and(|v| !v.is_null())
+        && (o.contains_key("line")
+            || o.contains_key("offset")
+            || (o.contains_key("startLine") && o.contains_key("endLine") && o.contains_key("cursor")));
+    !plain_with_nulls
 }
 
 enum Req { Range { folder: String, path: String, start: u32, end: u32 }, Resume { folder: String, path: String, cursor: String } }
 fn line_number(value: &Value) -> Option<u32> { value.as_u64().filter(|n| (1..=MAX_LINE).contains(n)).map(|n| n as u32) }
 /// Pure validation: nothing here touches the disk, the audit or the cursors. The error is the public reason.
+/// Tolerates explicit JSON `null` on unused known `read_file` optional parameters emitted by strict tool schemas,
+/// while still rejecting unknown keys or mixed active modes with the exact expected reason (`invalid_cursor` vs `invalid_range`).
 fn parse(args: &Value) -> Result<Req, &'static str> {
+    const KNOWN_KEYS: &[&str] = &["folder", "path", "line", "offset", "startLine", "endLine", "cursor"];
     let object = args.as_object().ok_or("invalid_range")?;
-    let only = |keys: &[&str]| object.len() == keys.len() && object.keys().all(|k| keys.contains(&k.as_str()));
+    let active_keys: Vec<&str> = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str()).collect();
+    let only_active = |keys: &[&str]| active_keys.len() == keys.len() && active_keys.iter().all(|k| keys.contains(k));
+    let unknown_key = object.keys().any(|k| !KNOWN_KEYS.contains(&k.as_str()));
     let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    if object.contains_key("cursor") && !object.contains_key("startLine") && !object.contains_key("endLine") {
-        if !only(&["folder", "path", "cursor"]) { return Err("invalid_cursor"); }
+    let has_bounds = object.get("startLine").is_some_and(|v| !v.is_null())
+        || object.get("endLine").is_some_and(|v| !v.is_null());
+    let has_cursor = object.get("cursor").is_some_and(|v| !v.is_null());
+    let cursor_mode = !has_bounds
+        && (has_cursor || (object.contains_key("cursor") && !object.contains_key("startLine") && !object.contains_key("endLine")));
+    if cursor_mode {
+        if unknown_key || !only_active(&["folder", "path", "cursor"]) { return Err("invalid_cursor"); }
         let cursor = text("cursor").filter(|c| c.len() == 34 && c.starts_with("c-") && c[2..].bytes().all(|b| b.is_ascii_hexdigit())).ok_or("invalid_cursor")?;
         return Ok(Req::Resume { folder: text("folder").ok_or("invalid_cursor")?, path: text("path").ok_or("invalid_cursor")?, cursor });
     }
-    if !only(&["folder", "path", "startLine", "endLine"]) { return Err("invalid_range"); }
+    if unknown_key || !only_active(&["folder", "path", "startLine", "endLine"]) { return Err("invalid_range"); }
     let (start, end) = (line_number(&object["startLine"]).ok_or("invalid_range")?, line_number(&object["endLine"]).ok_or("invalid_range")?);
     if end < start || (end - start) as u64 + 1 > MAX_WIDTH { return Err("invalid_range"); }
     Ok(Req::Range { folder: text("folder").ok_or("invalid_range")?, path: text("path").ok_or("invalid_range")?, start, end })

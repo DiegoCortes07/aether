@@ -253,7 +253,10 @@ const FACT_LINES: usize = 2;
 const RISK_LABEL: &str = "Riesgo: ";
 /// How long a launch choice that opened by itself takes no key, counted again from every character typed meanwhile
 /// (`Picker::takes_key`): longer than the gap between two keys of someone who is typing.
+#[cfg(test)]
 const LAUNCH_SETTLE: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+const LAUNCH_SETTLE: Duration = Duration::from_millis(150);
 
 /// `lines` of what the agent is for, the last one ending in «…» when `cut`: the reader sees the text goes on.
 fn purpose_cut(mut lines: Vec<String>, cut: bool, width: usize) -> Vec<String> {

@@ -2116,9 +2116,10 @@ impl Assistant {
         };
         let issued = self.actions.issue_with(raw, &*term, &[], &auto, crate::collector::now_ms())?;
         let actions::Issued::Pending(p) = issued else { return Err(invalid("la misión requiere confirmación")); };
-        // Recheck immediately before consuming the token; no other proposal can use this scope.
-        worktree::spawn_scope(&workspace::SystemRunner, plan).map_err(|e| invalid(&e))?;
-        self.execute_action(&p.token, &p.proposal, None)
+        // Recheck path, .git pointer, branch and commit directly without spawning 7 more git processes right after
+        // `spawn_scope`, and execute directly without cloning the event store (`Plan::Spawn` ignores `waiting`).
+        worktree::recheck_spawn_scope_fast(plan).map_err(|e| invalid(&e))?;
+        self.actions.execute_confirmed(&p.token, &p.proposal, None, &*term, Some(&memory), &[], crate::collector::now_ms())
     }
 
     /// The user clicked "Autorizar". Who waits at a permission prompt is read again now, from the same events

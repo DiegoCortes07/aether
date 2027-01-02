@@ -123,7 +123,7 @@ pub(super) const DOMAIN_GATED_TOOLS: &[&str] = &[
 ];
 
 /// Scoped read-only observation catalog for grounded status/observation turns (`ToolGate::Observations`):
-/// 13 focused observation tools (~4.5 KB JSON) instead of the full 40-60 tool catalog.
+/// 14 focused observation tools (~4.7 KB JSON) instead of the full 40-60 tool catalog.
 pub(crate) const OBSERVATION_TOOLS: &[&str] = &[
     "agent_tree",
     "agent_status",
@@ -138,6 +138,7 @@ pub(crate) const OBSERVATION_TOOLS: &[&str] = &[
     "git",
     "project_card",
     "list_projects",
+    "pc_status",
 ];
 
 /// Declared tools whose multi-mode invocation syntax benefits from keeping their compact `RULES` example line(s).
@@ -164,7 +165,7 @@ fn sanitize_turn_schema(schema: &mut Value, is_root: bool) {
         if obj.is_empty() || obj.get("type").is_none() {
             obj.insert("type".into(), json!("object"));
             obj.insert("properties".into(), json!({
-                "_opaque": {"type": "string", "description": "Opaque object; pass exact fields verbatim"}
+                "_opaque": {"type": "string", "description": "Opaque cursor; copy verbatim"}
             }));
             return;
         }
@@ -172,7 +173,7 @@ fn sanitize_turn_schema(schema: &mut Value, is_root: bool) {
             let empty_props = obj.get("properties").and_then(Value::as_object).is_none_or(serde_json::Map::is_empty);
             if empty_props {
                 obj.insert("properties".into(), json!({
-                    "_opaque": {"type": "string", "description": "Opaque object; pass exact fields verbatim"}
+                    "_opaque": {"type": "string", "description": "Opaque cursor; copy verbatim"}
                 }));
             }
         }
@@ -1138,7 +1139,7 @@ mod rule_tests {
     fn compact_tool_reference_includes_required_params_types_and_respects_plan_catalog() {
         assert_eq!(compact_tool_reference(&[]), "");
         let plan_ref = compact_tool_reference(&tools_for(true, ""));
-        assert!(plan_ref.contains("- search(folder*:str, pattern*:str, after:str)"), "{plan_ref}");
+        assert!(plan_ref.contains("- search(folder*:str, pattern*:str, after:str, path:str)"), "{plan_ref}");
         assert!(plan_ref.contains("3-100 chars"), "{plan_ref}");
         assert!(plan_ref.contains("- read_file(folder*:str, path*:str,"), "{plan_ref}");
         assert!(plan_ref.contains("view:index|text"), "{plan_ref}");
@@ -1428,13 +1429,13 @@ mod rule_tests {
 
     #[test]
     fn grounded_rules_and_observation_tools_stay_compact_and_read_only() {
-        assert_eq!(OBSERVATION_TOOLS.len(), 13);
+        assert_eq!(OBSERVATION_TOOLS.len(), 14);
         for &tool in OBSERVATION_TOOLS {
             assert!(READ_ONLY_TOOLS.contains(&tool), "observation tool must be read-only: {tool}");
         }
         let obs_gate = super::super::backlog::ToolGate::Observations("obs").to_owned();
         assert!(obs_gate.requires_read_only());
-        assert!(obs_gate.advertises("agent_tree") && obs_gate.advertises("terminal_agents") && obs_gate.advertises("git_status"));
+        assert!(obs_gate.advertises("agent_tree") && obs_gate.advertises("terminal_agents") && obs_gate.advertises("git_status") && obs_gate.advertises("pc_status"));
         assert!(!obs_gate.advertises("start_agent") && !obs_gate.advertises("worktrees_integrate_apply") && !obs_gate.advertises("read_file"));
 
         for (engine, expected) in [

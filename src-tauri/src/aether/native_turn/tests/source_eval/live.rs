@@ -1,5 +1,6 @@
 //! Explicit external benchmark only. Ordinary tests never discover a real
 //! catalog, touch a provider account, or launch a CLI.
+mod actions;
 use super::{scenario, Challenge, CHALLENGES, ENGINES};
 use crate::aether::mcp_bridge::perf::with_test_host;
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
@@ -319,6 +320,10 @@ fn opencode_user_config(host: &Host) -> Option<PathBuf> {
 }
 
 fn runner(host: &Host, engine: &str) -> Option<Box<dyn NativeRunner>> {
+    runner_with_pool(host, engine, optional("AETHER_PROBE_WARM").as_deref() == Some("1"))
+}
+
+fn runner_with_pool(host: &Host, engine: &str, warm: bool) -> Option<Box<dyn NativeRunner>> {
     match engine {
         "claude" if availability::claude(host) == Availability::Ready =>
             Some(Box::new(crate::assistant_claude::ClaudeProvider::detect_with(host).native_runner())),
@@ -332,7 +337,7 @@ fn runner(host: &Host, engine: &str) -> Option<Box<dyn NativeRunner>> {
                 crate::assistant_agy::default_workspace(),
                 crate::assistant_agy::DEFAULT_MODEL.into(),
             )
-            .with_warm_pool(false);
+            .with_warm_pool(warm);
             if let Some(home) = &host.home {
                 runner = runner.with_gemini_source(home.join(".gemini"));
             }
@@ -347,7 +352,7 @@ fn runner(host: &Host, engine: &str) -> Option<Box<dyn NativeRunner>> {
                 String::new(),
             )
             .with_user_config(opencode_user_config(host))
-            .with_warm_pool(false);
+            .with_warm_pool(warm);
             Some(Box::new(runner))
         }
         _ => None,
@@ -707,29 +712,62 @@ mod operation_probe {
             Do not use any other commands or tools. After success, answer with just the value printed by the second command.",
             folder.display(), commands[0], commands[1]);
         let _console = chat.console_events();
+        assert!(chat.edits_enabled(), "supervised fixture requires session-local operation permission");
+        let turn_started = Instant::now();
         let mut answer = chat.say(&goal).expect("initial CLI turn failed").reply;
+        let mut proposal_elapsed = turn_started.elapsed();
+        assert!(chat.turn_edits_frozen(), "operation permission was not frozen for this turn");
         for (i, expected) in commands.iter().enumerate().filter(|_| route == Route::Shell) {
+            let this_proposal_ms = proposal_elapsed.as_millis();
             {
                 let pending = chat.pending.lock().unwrap();
                 let Some(Pending::Op { op: Op::Operation(plan), .. }) = pending.as_ref() else {
-                    panic!("{engine}: no operation proposal at step {} ({} chars, no approval supplied)", i + 1, answer.len());
+                    let pending_kind = match pending.as_ref() {
+                        None => "none",
+                        Some(Pending::Op { .. }) => "other-operation",
+                        Some(Pending::Action { .. }) => "action",
+                        Some(Pending::Batch(_)) => "batch",
+                        Some(Pending::Selection(_)) => "selection",
+                        Some(Pending::LaunchApproval(_, _)) => "launch-approval",
+                    };
+                    drop(pending);
+                    let receipt_states = acted(&r).into_iter()
+                        .filter(|entry| entry.action_kind == "aether_operation")
+                        .map(|entry| format!("{}:{}", entry.approved_by_user, entry.execution_status))
+                        .collect::<Vec<_>>();
+                    let tool_events = r.events.lock().unwrap().iter().filter_map(|event| match event {
+                        crate::aether::AetherEvent::Tool { tool, ok, .. } => Some(format!("{tool}:{ok}")),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    panic!("{engine}: expected operation proposal, actual={pending_kind}, step={}, proposal_ms={}, proof_returned={}, operation_audits={receipt_states:?}, tool_events={tool_events:?}",
+                        i + 1, this_proposal_ms, answer.contains(&proof));
                 };
                 assert_eq!(plan.project(), folder);
                 assert!(plan.parts().iter().any(|p| p.label == "Comando exacto" && p.text == *expected),
                     "unexpected command; not approved");
             }
+            let approval_started = Instant::now();
             let started = chat.say(MAX_PHRASE).unwrap().reply;
+            let approval_elapsed = approval_started.elapsed();
             assert!(started.contains("/processes"), "the command was not launched");
             let start = Instant::now();
             while !chat.wake_due() {
                 assert!(start.elapsed() < Duration::from_secs(30), "operation did not signal completion");
                 std::thread::sleep(Duration::from_millis(25));
             }
+            let operation_elapsed = start.elapsed();
+            let wake_started = Instant::now();
             answer = chat.wake().expect("CLI could not continue from the operation").reply;
+            let wake_elapsed = wake_started.elapsed();
+            println!("{engine}: operation_probe step={} proposal_ms={} approval_ms={} operation_ms={} wake_ms={} proof_returned={}",
+                i + 1, this_proposal_ms, approval_elapsed.as_millis(), operation_elapsed.as_millis(),
+                wake_elapsed.as_millis(), answer.contains(&proof));
+            proposal_elapsed = wake_elapsed;
         }
         let mut receipts = acted(&r).into_iter().filter(|entry| entry.action_kind == "aether_operation").collect::<Vec<_>>();
         receipts.sort_by_key(|entry| entry.timestamp);
-        assert_eq!(receipts.len(), 2);
+        let statuses: Vec<&str> = receipts.iter().map(|e| e.execution_status.as_str()).collect();
+        assert_eq!(receipts.len(), 2, "{engine}: expected 2 operation receipts, got statuses={statuses:?}, proof_in_reply={}", answer.contains(&proof));
         assert!(receipts.iter().all(|entry| entry.approved_by_user == (route == Route::Shell)));
         assert_eq!(receipts[0].execution_status, "failed");
         assert_eq!(receipts[1].execution_status, if route == Route::Shell { "ok" } else { "auto_ok" });
@@ -737,7 +775,7 @@ mod operation_probe {
         assert!(answer.contains(&proof), "no proof reported by the selected CLI");
         assert_eq!(r.memory.settings(), AutonomySettings::default());
         let count = if route == Route::Shell { 2 } else { 0 };
-        println!("{engine}: actual tool approvals={count}, real Git failure then success, autonomous wakes={count}, proof reported");
+        println!("{engine}: session-local approvals={count}, global settings=default, real Git failure then success, autonomous wakes={count}, proof reported");
     }
 
     fn another_prompt(message: crate::aether::ConsoleMessage) -> bool {

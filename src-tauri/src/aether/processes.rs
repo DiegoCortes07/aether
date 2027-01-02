@@ -23,7 +23,7 @@ mod routing;
 mod serving;
 pub(super) use launch::Plan;
 pub(super) use control::{Stop, STOP_TOOL};
-pub(super) use routing::{delegate_on_failure, direct_tool, only_for_agents, requires_agent, routine_hint, NUDGE};
+pub(super) use routing::{bare_agent_request, delegate_on_failure, direct_tool, only_for_agents, requires_agent, routine_hint, stop_mismatch, stop_mismatch_for, vm_stop, vm_stop_for, NUDGE};
 pub(super) const TOOL: &str = "project_process";
 /// The last lines of a process the model reads, and the characters of each.
 const OUTPUT_LINES: usize = 40;
@@ -368,10 +368,10 @@ impl Registry {
         let (verb, subject) = (words.next()?, words.collect::<Vec<_>>().join(" "));
         let subject = subject.as_str();
         let inspect = matches!(verb, "/processes" | "/procesos");
-        // With nothing of the chat running, those words are about the PC: the model answers them (`pc_status`).
+        // With nothing of the chat running — or when asking broadly about PC/system processes — let the model
+        // answer via `pc_status` instead of silently returning only chat pN jobs.
         if inspect && subject.is_empty() || !self.live().is_empty() && matches!(request,
-            "procesos" | "lista los procesos" | "lista procesos" | "que procesos estan activos" |
-            "que procesos hay" | "muestra los procesos" | "procesos activos" | "list processes") {
+            "que procesos estan activos" | "que procesos hay" | "procesos del chat" | "trabajos del chat") {
             return Some(self.list());
         }
         let stop = matches!(verb, "mata" | "deten" | "para" | "apaga" | "cancela" | "kill" | "stop" | "cancel");
@@ -418,7 +418,10 @@ impl Aether {
     pub(crate) fn process_control(&self, text: &str) -> Option<String> {
         if let Some(reply) = self.console_control(text) { return Some(reply); }
         let answer = self.processes.control(text);
-        for job in self.processes.live().iter().filter(|job| job.stopping()) { self.waits.withdraw(job.id()); }
+        for job in self.processes.live().iter().filter(|job| job.stopping()) {
+            self.waits.withdraw(job.id());
+            super::pc::invalidate_cache();
+        }
         answer
     }
 
@@ -431,6 +434,7 @@ impl Aether {
             job.stop();
             self.waits.withdraw(job.id());
         }
+        if !asked.is_empty() { super::pc::invalidate_cache(); }
         asked
     }
 
@@ -445,5 +449,63 @@ impl Aether {
     pub(crate) fn shutdown_processes(&self) {
         self.close_waits();
         self.processes.shutdown();
+    }
+
+    /// Unified `background_status` view covering local chat `pN` jobs, active `self.background` tasks,
+    /// live hosted missions/terminals, and any unfollowed open cloud runs from the local offline registry.
+    pub(in crate::aether) fn background_status_overview(&self, args: &serde_json::Value) -> Result<String, String> {
+        let mut out = self.background_status(args)?;
+        let has_id = args.get("id").and_then(serde_json::Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        if has_id { return Ok(out); }
+        let mut extra = Vec::new();
+        let live_missions: Vec<String> = self.missions.lock().unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|m| m.settled.is_none() && m.failed.is_none() && m.merged.is_none() && !m.discarded)
+            .take(8)
+            .map(|m| {
+                let term = if m.hosted.is_empty() { String::new() } else { format!(" · {}", m.hosted) };
+                format!("- misión {} ({}{term}): {}", clean(&m.request.plan.slug, 40), clean(&m.request.program, 24), clean(&m.request.task, 80))
+            })
+            .collect();
+        if !live_missions.is_empty() {
+            extra.push(format!("Misiones activas:\n{}", live_missions.join("\n")));
+        }
+        if let Some(host) = self.assistant.terminals() {
+            if let Ok(list) = host.list() {
+                let live_terms: Vec<String> = list.into_iter()
+                    .filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL && self.assistant.visible_terminal(s))
+                    .take(8)
+                    .map(|s| format!("- t-{} · {} · {}", s.id, clean(&s.program, 24), clean(&s.title, 60)))
+                    .collect();
+                if !live_terms.is_empty() {
+                    extra.push(format!("Terminales de agentes activas (locales):\n{}", live_terms.join("\n")));
+                }
+            }
+        }
+        let cloud_rows = self.cloud_active_summary();
+        if !cloud_rows.is_empty() {
+            extra.push(format!("Trabajos en la nube sin seguimiento activo:\n{}", cloud_rows.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")));
+        }
+        if !extra.is_empty() {
+            if !out.ends_with('\n') { out.push('\n'); }
+            out.push_str(&extra.join("\n"));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    #[test]
+    fn control_does_not_hijack_broad_os_process_listing_even_when_chat_job_runs() {
+        let registry = Registry::default();
+        let _build = registry.register(Kind::Build, "cargo build".into(), None).unwrap();
+        for pc_query in ["procesos activos", "lista los procesos", "muestra los procesos", "procesos del pc"] {
+            assert_eq!(registry.control(pc_query), None, "must leave OS process queries for pc_status: {pc_query}");
+        }
+        assert!(registry.control("qué procesos hay?").unwrap().contains("cargo build"));
+        assert!(registry.control("procesos del chat").unwrap().contains("cargo build"));
     }
 }
