@@ -136,6 +136,71 @@ fn closed_it_says_how_many_orders_there_are_how_far_they_got_and_what_goes_on() 
     assert_eq!(said(&List::of(&between[..1]), body(100, 30))[1], "  Dejarlo en develop");
 }
 
+const STEPS: [&str; 4] = ["Revisar el chat de hoy", "Dibujar tres propuestas", "Guardar el prototipo", "Comprobarlo"];
+
+/// The steps of the chat, the first `done` of them behind.
+fn plan(done: usize) -> constellation::plan::Plan {
+    let mut plan = constellation::plan::Plan::default();
+    plan.declare(&STEPS.map(String::from), done);
+    plan
+}
+
+/// What its rows say, with one blank wherever there are more.
+fn words(list: &List, body: Rect) -> Vec<String> {
+    said(list, body).iter().map(|row| row.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
+}
+
+/// 2027-01-02: «debe aparecer arriba a la derecha, y ver las tareas que tiene aether».
+#[test]
+fn the_steps_of_the_chat_are_open_from_the_start_with_the_one_in_course_lit() {
+    let (mut list, b) = (List::default(), body(100, 40));
+    assert!(list.tell(Some(&plan(1)), false, true, 0));
+    assert!(!list.tell(Some(&plan(1)), false, true, 1), "the same is no news");
+    assert_eq!(words(&list, b), ["◐ Tareas de Aether 1 de 4 ▴", "✓ Revisar el chat de hoy", "◐ Dibujar tres propuestas", "○ Guardar el prototipo", "○ Comprobarlo"]);
+    let buf = over(&list, b);
+    let ground = |text: &str| buf[at(&buf, text)].bg;
+    assert_eq!((ground("Revisar"), ground("Guardar")), (theme::SURFACE, theme::SURFACE));
+    assert_ne!(ground("Dibujar"), theme::SURFACE);
+    assert!(ink(&buf, "Revisar").1.contains(Modifier::CROSSED_OUT));
+    // A quarter of the border under them.
+    let border = shown(&list, b).pop().unwrap();
+    assert_eq!((border.matches('━').count(), border.matches('─').count()), (12, 36), "{border}");
+    // The user closes it, and it says the one in course.
+    assert!(press(&mut list, b, "Tareas"));
+    assert_eq!(words(&list, b), ["◐ Tareas de Aether 1 de 4 ▾", "Dibujar tres propuestas"]);
+    assert!(list.tell(Some(&plan(2)), false, true, 2));
+    assert_eq!(words(&list, b)[1], "Guardar el prototipo", "closed it stays, and it goes on");
+}
+
+#[test]
+fn the_steps_of_the_chat_say_why_they_stand_still_and_go_away_once_they_are_done() {
+    let (mut list, b) = (List::default(), body(100, 40));
+    list.tell(Some(&plan(2)), true, false, 0);
+    let asking = words(&list, b);
+    assert!(asking[0].contains("Te necesita") && asking.contains(&"espera tu respuesta".to_owned()), "{asking:?}");
+    list.tell(Some(&plan(2)), false, false, 0);
+    let paused = words(&list, b);
+    assert!(paused[0].contains("Tareas de Aether en pausa · 2 de 4"), "{paused:?}");
+    // With all of them behind, it waits for the turn to end and then for a moment.
+    list.tell(Some(&plan(4)), false, true, 0);
+    assert!(!list.poll(STAYS_MS * 2));
+    list.tell(Some(&plan(4)), false, false, 100);
+    assert!(!list.poll(100 + STAYS_MS - 1) && list.poll(100 + STAYS_MS));
+    assert!(shown(&list, b).is_empty() && !list.tell(Some(&plan(4)), false, false, 200 + STAYS_MS), "they do not come back");
+    assert!(list.tell(Some(&plan(0)), false, true, 300 + STAYS_MS) && list.tell(None, false, true, 400 + STAYS_MS));
+    assert!(shown(&list, b).is_empty(), "the next message closes what was left");
+}
+
+#[test]
+fn the_steps_of_the_chat_go_before_the_orders_and_no_reading_of_these_takes_them_away() {
+    let (mut list, b) = (List::of(&two()), body(100, 40));
+    list.tell(Some(&plan(1)), false, true, 0);
+    assert_eq!(words(&list, b), ["◐ Tareas y 2 encargos 5 de 14 ▾", "Dibujar tres propuestas"]);
+    reads(&list, &two()[..1]);
+    assert!(list.poll(0));
+    assert_eq!(words(&list, b)[0], "◐ Tareas y 1 encargo 5 de 11 ▾");
+}
+
 /// A short order is often called like its first step.
 #[test]
 fn closed_it_does_not_say_the_same_title_twice() {

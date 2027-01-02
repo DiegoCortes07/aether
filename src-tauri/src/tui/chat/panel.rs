@@ -2765,6 +2765,21 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             .map_or(0, |plan| plan.steps_len().min(3).saturating_add(1))
     }
 
+    /// Whether the box at the top right of a conversation in `body` tells the steps, so that nothing else has to. Beside the
+    /// figure the steps that nobody counts are its constellation.
+    pub(super) fn plan_boxed(&self, body: ratatui::layout::Rect, figure: bool) -> bool {
+        self.integration_progress.as_ref().is_none_or(Vec::is_empty) && self.orders.tells_plan(body)
+            && (!figure || self.log.progress_plan().is_some_and(|plan| plan.is_declared()))
+    }
+
+    /// The steps of the request in course go to that box: while Aether is at them, while it waits for the user and, if some
+    /// were left, until the next message. True when it says something else.
+    fn box_plan(&mut self) -> bool {
+        let working = self.turn.is_some() || self.dock.holds(&self.conversation_key());
+        let asking = self.turn.is_none() && (self.asking || self.form.is_some());
+        self.orders.tell(self.log.progress_plan(), asking, working, crate::collector::now_ms())
+    }
+
     pub(in crate::tui) fn progress_lines(&self, width: usize, rows: usize) -> Vec<ratatui::text::Line<'static>> {
         if let Some(steps) = self.integration_progress.as_ref().filter(|steps| !steps.is_empty()) {
             return super::constellation::progress::integration_lines(steps, width, rows);
@@ -3786,7 +3801,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if !self.start(engine, STATE_HEARD, move |engine| engine.answer_form(id, &replies, scope.as_deref()).map(|()| Finished::default())) { return; }
         self.form_unseen();
         self.log.launch_echo = None;
-        self.log.plan_open = false;
+        // Its answers go on with the same request, and so does a plan that its model counts.
+        self.log.plan_open &= self.log.progress_plan().is_some_and(|plan| plan.is_declared());
         self.last_submitted = Some(said.clone());
         (self.last_images, self.last_written) = (Vec::new(), None);
         if let Some(turn) = &mut self.turn { turn.resendable = true; }
@@ -3927,6 +3943,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed |= self.computer_tick.replace(computer) != computer;
         // It floats over the conversation, so its rows stay too.
         changed |= self.orders.poll(crate::collector::now_ms());
+        changed |= self.box_plan();
         if let Some(message) = self.live_test.poll_journal() {
             if !message.is_empty() { self.print(("Pruebas en vivo".into(), message)); }
             changed = true;
@@ -4045,6 +4062,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             plan.attended(&label);
                             changed = true;
                         }
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Steps { steps, done })) => {
+                        if self.turn.is_some() || self.log.plan_open { changed |= self.log.declare_plan(&steps, done); }
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Steered(ids))) => {
@@ -4248,6 +4269,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.invalidate_mission_cache();
         self.refresh_engine_view();
         let turn_succeeded = matches!(result, Some(Ok(_))) && stop.is_none();
+        // What still runs, or a question, is part of the step in course.
+        if turn_succeeded && !self.asking && self.form.is_none() && !self.dock.holds(&self.conversation_key()) {
+            if let Some(plan) = self.log.active_plan() { plan.answered(); }
+        }
         match result {
             Some(Ok(Finished { output, request, note, effect, chosen })) => {
                 if let Some(output) = output {

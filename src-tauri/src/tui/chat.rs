@@ -1488,6 +1488,21 @@ impl Log {
         true
     }
 
+    /// All the steps of the request, as the model that does them counts them. True when that changes something.
+    fn declare_plan(&mut self, steps: &[String], done: usize) -> bool {
+        if let Some(plan) = self.active_plan() {
+            let previous = plan.clone();
+            plan.declare(steps, done);
+            return *plan != previous;
+        }
+        if steps.len() < constellation::plan::MIN_STEPS { return false; }
+        let mut plan = constellation::plan::Plan::default();
+        plan.declare(steps, done);
+        self.push_background(Entry::Plan(plan));
+        self.plan_open = true;
+        true
+    }
+
     fn active_plan(&mut self) -> Option<&mut constellation::plan::Plan> {
         if !self.plan_open { return None; }
         self.entries.iter_mut().rev().find_map(|entry| match entry {
@@ -4013,7 +4028,8 @@ pub(super) struct PinnedLayout { pub(super) parts: universe::Parts, pub(super) p
 /// header; compact rail layouts get a separate strip above a fresh universe layout.
 pub(super) fn pinned_layout(area: Rect, panel: &Panel) -> PinnedLayout {
     let mut parts = universe::layout(area);
-    let rows = panel.progress_rows(parts.figure.is_some());
+    // The box at the top right already tells the steps.
+    let rows = if panel.plan_boxed(parts.body, parts.figure.is_some()) { 0 } else { panel.progress_rows(parts.figure.is_some()) };
     // Keep the header, optional footer and two transcript lines: a user's
     // message ends with a border, so a one-line transcript hides its text.
     let reserved = 3 + u16::from(area.height >= 6 && area.width >= 24);
@@ -4054,6 +4070,7 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
     // look from before tui-constelacion S6). `layout` is the one decision for the drawing and for the text, so the text
     // never runs under the figure.
     universe::paint(frame.buffer_mut(), inner);
+    panel.orders.beside(taken);
     let pinned = pinned_layout(inner, panel);
     let parts = pinned.parts;
     // Before the view, which goes up a little further with the list over its first rows (`Panel::clear_rows`).
@@ -4078,7 +4095,7 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
     let head_height = usize::from(parts.head.height);
     // What is pending is drawn as a constellation (`constellation`): the star of the task in course twinkles on the
     // running turn's own clock, so it is still at rest and never wakes the loop by itself.
-    let pending = panel.header_tasks(pinned.progress.height > 0);
+    let pending = panel.header_tasks(pinned.progress.height > 0 || panel.plan_boxed(parts.body, parts.figure.is_some()));
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     let room_for_live = height > 0 && width > 2 * MARGIN;
     let said_below = room_for_live && (panel.activity().is_some() || panel.waiting().is_some());

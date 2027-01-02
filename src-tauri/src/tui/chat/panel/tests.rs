@@ -1458,11 +1458,36 @@ fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keep
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let all = text.join("\n");
     assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
-    assert!(all.contains(" ✦ Aether ▁▂▄▆▄▂▁ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 3"), "{all}");
-    assert_eq!(all.matches("Pendientes · 3").count(), 1, "do not duplicate the pinned plan: {all}");
+    assert!(all.contains(" ✦ Aether ▁▂▄▆▄▂▁ Pensando…") && all.contains("Tareas de Aether") && all.contains("○ leer el módulo"), "{all}");
+    assert!(!all.contains("Pendientes"), "the box at the top right tells the steps, and nothing else above: {all}");
     // No room for a conversation, so no live row: the header says it, or nobody would.
     let (rows, _) = rail_rows(60, 1, &panel);
     assert!(text_of(&rows[0]).contains("pensando…"), "{:?}", text_of(&rows[0]));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn the_steps_that_the_model_counts_are_in_the_box_until_the_next_message() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let steps = ["Revisar el chat", "Dibujar tres propuestas", "Guardar el prototipo", "Comprobarlo"].map(String::from).to_vec();
+    assert_eq!(panel.submit("hazme un diseño"), Submit::Sent);
+    tx.send(aether::ConsoleMessage::Steps { steps: steps.clone(), done: 1 }).unwrap();
+    panel.poll();
+    let all = all_text(120, 60, &panel);
+    assert!(all.contains("Tareas de Aether") && all.contains("1 de 4") && all.contains("◐ Dibujar tres propuestas"), "{all}");
+    assert!(!all.contains("Pendientes") && !all.contains("✦ Tareas"), "nothing else above says them: {all}");
+    // The turn ends well with some left: nobody says that they were done.
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.poll();
+    let all = all_text(120, 60, &panel);
+    assert!(all.contains("en pausa · 1 de 4"), "{all}");
+    assert_eq!(panel.submit("otra cosa"), Submit::Sent);
+    panel.poll();
+    assert!(!all_text(120, 60, &panel).contains("Tareas de Aether"));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
 }

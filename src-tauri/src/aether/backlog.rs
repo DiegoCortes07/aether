@@ -1391,6 +1391,9 @@ impl PlanTracker {
         if self.steps.len() < before && !self.has_unattended_action_or_read() && is_substantive_pre_ask_answer(said) { self.steps.clear(); }
     }
 
+    /// What the model listed is over, by its own count. What the user's words ask of agents is not for it to count.
+    pub(super) fn finish_listed(&mut self) { self.steps.retain(|s| s.listed.is_none() || s.agents.is_some()); }
+
     pub(super) fn has_unattended_action_or_read(&self) -> bool {
         self.shown().any(|s| matches!(s.kind, StepKind::Action | StepKind::Read))
     }

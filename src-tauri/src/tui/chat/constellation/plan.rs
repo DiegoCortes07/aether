@@ -4,9 +4,10 @@ use crate::aether::AetherEvent;
 use crate::tui::universe::NIGHT;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
-enum Status {
+pub(in crate::tui::chat) enum Status {
     #[default]
     Pending,
     Attended,
@@ -66,6 +67,8 @@ pub(in crate::tui) struct Plan {
     steps: Vec<Step>,
     /// Event payloads have no call ID, so pair a start with the next result for that tool.
     active: Vec<(String, usize)>,
+    /// The model listed them all and counts them itself (`declare`): what is left of the request says nothing of them.
+    declared: bool,
 }
 
 /// Only translate a known tool prefix. Keep the user's own task labels intact
@@ -113,8 +116,31 @@ impl Plan {
     /// Whether there is a plan to show, and not just a step or two.
     pub(in crate::tui::chat) fn shown(&self) -> bool { self.steps.len() >= MIN_STEPS }
 
+    pub(in crate::tui::chat) fn is_declared(&self) -> bool { self.declared }
+
+    /// All the steps of the request, the first `done` of them behind, as the one who does them says: the next one is the
+    /// one in course.
+    pub(in crate::tui::chat) fn declare(&mut self, steps: &[String], done: usize) {
+        let status = |at: usize| match at.cmp(&done) { Ordering::Less => Status::Done, Ordering::Equal => Status::Running, Ordering::Greater => Status::Pending };
+        self.steps = steps.iter().enumerate().map(|(at, label)| Step { label: label.clone(), status: status(at) }).collect();
+        self.active.clear();
+        self.declared = true;
+    }
+
+    /// The turn ended well: with only the one in course left, its answer was the end of it. With more, nobody knows.
+    pub(in crate::tui::chat) fn answered(&mut self) {
+        if !self.declared || self.steps.iter().any(|step| step.status == Status::Pending) { return; }
+        for step in self.steps.iter_mut().filter(|step| step.status == Status::Running) { step.status = Status::Done; }
+    }
+
+    /// Each step, in the user's words, and how it stands.
+    pub(in crate::tui::chat) fn told(&self) -> impl Iterator<Item = (String, Status)> + '_ {
+        self.steps.iter().map(|step| (display_task(&tool_ui_text(&step.label, 240)), step.status))
+    }
+
     /// Merge remaining-step snapshots without dropping history or interpreting omission as success.
     pub(in crate::tui::chat) fn update(&mut self, event: &AetherEvent) {
+        if self.declared { return; }
         match event {
             AetherEvent::Tasks { tasks } => {
                 self.recount(tasks);
@@ -185,6 +211,7 @@ impl Plan {
 
     /// Record engine consumption of a natural-language step, not successful execution or verification.
     pub(in crate::tui::chat) fn attended(&mut self, label: &str) {
+        if self.declared { return; }
         if let Some(step) = self.unique_step_mut(label) {
             if !matches!(step.status, Status::Failed | Status::Done) { step.status = Status::Attended; }
         }

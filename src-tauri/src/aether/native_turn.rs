@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::turn_progress::{self, BeforeAsk, Brake, Draft, IdleClock, IDLE_TIMEOUT};
+use super::request_steps::{Listed, Told};
 use super::{ConsoleMessage, EngineStep, TurnStopReason};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
@@ -583,11 +584,13 @@ impl TurnTools {
             }),
             json!({
                 "name": PROPOSE_TASKS,
-                "description": "Anota, en orden, lo que TÚ todavía tienes que hacer de la petición después de lo que llamas ahora; el usuario lo ve como un plan cuando son tres pasos o más. Cada paso es una sola acción concreta, con su verbo y su objeto («Actualizar las pruebas del selector»). No es un paso la acción que estás llamando ni su confirmación, lo que ya está hecho, esperar, vigilar o avisar, ni lo que hará el agente que lanzas. Si no queda nada más, no la uses. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
+                "description": "Muestra al usuario, arriba a la derecha, los pasos de su petición y por cuál vas. Úsala ANTES de la primera acción siempre que la petición te tome tres pasos o más, también cuando lo haces todo tú aquí (investigar, diseñar, escribir, comprobar): en «tasks», TODOS los pasos en orden, de tres a ocho, cada uno una sola acción concreta, con su verbo y su objeto («Actualizar las pruebas del selector»). Al terminar cada uno llámala otra vez solo con «done», junto a la llamada del paso siguiente, y antes de tu respuesta final con todos los que terminaste. Nunca cuentes uno que no terminaste. No son pasos confirmar, esperar, vigilar o avisar, ni lo que hará el agente que lanzas. Con uno o dos pasos no la uses. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"tasks": {"type": "array", "items": {"type": "string"}, "description": "Los pasos que quedan, en orden"}},
-                    "required": ["tasks"],
+                    "properties": {
+                        "tasks": {"type": "array", "items": {"type": "string"}, "description": "Todos los pasos, en orden; sin él siguen los que ya anotaste"},
+                        "done": {"type": "integer", "minimum": 0, "description": "Cuántos pasos van terminados, contando desde el primero"},
+                    },
                 },
                 "annotations": {"readOnlyHint": true},
             }),
@@ -705,37 +708,76 @@ impl TurnTools {
         (text, false)
     }
 
-    /// The steps a `propose_tasks` lists that somebody has to do (perhaps none), or why it is no list of steps.
+    /// The steps a `propose_tasks` lists, as the model wrote them, or why it is no list of steps.
     fn listed_tasks(args: &Value) -> Result<Vec<String>, String> {
         let items = args.get("tasks").and_then(Value::as_array).ok_or_else(|| format!("{PROPOSE_TASKS}: «tasks» debe ser una lista de textos"))?;
         let labels = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(|| format!("{PROPOSE_TASKS}: cada paso debe ser un texto"))?;
         if labels.iter().all(|label| label.trim().is_empty()) { return Err(format!("{PROPOSE_TASKS}: ningún paso sirve; no se mostró nada")); }
-        Ok(backlog::clean_steps(labels))
+        Ok(labels)
+    }
+
+    /// The message this turn answers: the one that began it all when it goes on after a question.
+    fn request(&self) -> &str { self.original.as_deref().unwrap_or(&self.user) }
+
+    fn listed_steps(&self) -> std::sync::MutexGuard<'_, Listed> { self.aether.listed_steps.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// What a `propose_tasks` leaves said of the steps of the request, or why it says nothing.
+    fn told_steps(&self, args: &Value) -> Result<Told, String> {
+        let given = |name: &str| args.get(name).filter(|value| !value.is_null());
+        let tasks = given("tasks").map(|_| Self::listed_tasks(args)).transpose()?;
+        let done = given("done").map(|done| done.as_u64().ok_or_else(|| format!("{PROPOSE_TASKS}: «done» debe ser cuántos pasos van terminados"))).transpose()?
+            .map(|done| usize::try_from(done).unwrap_or(usize::MAX));
+        // A failed-check continuation has steps of its own, which are not the request's.
+        let told = if self.delegation_only.is_some() { Listed::default().tell(self.request(), tasks, done) } else { self.listed_steps().tell(self.request(), tasks, done) };
+        told.map_err(|why| format!("{PROPOSE_TASKS}: {why}"))
     }
 
     fn propose_tasks(&self, args: &Value) -> (String, bool) {
-        let mut tasks = match Self::listed_tasks(args) { Ok(tasks) => tasks, Err(why) => return (why, true) };
+        let Told { steps, done } = match self.told_steps(args) { Ok(told) => told, Err(why) => return (why, true) };
+        let counted = args.get("done").is_some_and(|done| !done.is_null());
+        let mut left = steps[done..].to_vec();
         // A failed-check continuation never changes the queue (the envelope loop's own rule).
         if self.delegation_only.is_none() {
             let labels = {
                 let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
-                tasks = backlog::not_called(tasks, &guards.made);
-                if !tasks.is_empty() {
-                    guards.plan.replace(&tasks);
+                left = backlog::not_called(left, &guards.made);
+                if counted || !left.is_empty() {
+                    guards.plan.replace(&left);
                     guards.plan.written_in(self.idle.message.current());
                     if self.written_before_their_words() { guards.plan.amend(); }
                 }
                 guards.plan.labels()
             };
-            // A list of nothing left to do changes nothing.
-            if !tasks.is_empty() { self.aether.publish_tasks(labels); }
+            // A list of nothing left to do changes nothing, unless it is the count that ends it.
+            if counted || !left.is_empty() {
+                // Without a count, the first ones that already had their call are behind.
+                let called = if counted { 0 } else { steps[done..].iter().take_while(|step| !left.contains(step)).count() };
+                self.show_steps(steps.clone(), done + called);
+                self.aether.publish_tasks(labels);
+            }
         }
-        (Self::tasks_note(&tasks), false)
+        (Self::tasks_note(&steps, done, &left, counted), false)
     }
 
-    fn tasks_note(tasks: &[String]) -> String {
-        if tasks.is_empty() { return format!("{PROPOSE_TASKS}: nada que anotar. Lo que ya llamaste, esperar, confirmar y avisar no son pasos pendientes: sigue sin lista."); }
-        format!("Pasos registrados ({}).", tasks.len())
+    /// The chat shows them where the user looks for what goes on.
+    fn show_steps(&self, steps: Vec<String>, done: usize) {
+        if steps.is_empty() || self.aether.stop.load(Ordering::SeqCst) { return; }
+        self.aether.emit_console_block(|| ConsoleMessage::Steps { steps, done });
+    }
+
+    fn tasks_note(steps: &[String], done: usize, left: &[String], counted: bool) -> String {
+        if steps.is_empty() || (left.is_empty() && !counted) { return format!("{PROPOSE_TASKS}: nada que anotar. Lo que ya llamaste, esperar, confirmar y avisar no son pasos pendientes: sigue sin lista."); }
+        if counted { return format!("Pasos al día: van {done} de {}.", steps.len()); }
+        format!("Pasos registrados ({}). Al terminar cada uno, llama otra vez a {PROPOSE_TASKS} solo con «done».", left.len())
+    }
+
+    /// What the model has to be told of its list after a call that worked. Never in a turn that is about something else, nor
+    /// where it could not list anything.
+    fn steps_note(&self) -> Option<String> {
+        if self.delegation_only.is_some() || self.asked_flag.load(Ordering::Acquire) || !matches!(self.gate, backlog::OwnedToolGate::Normal) { return None; }
+        let note = self.listed_steps().worked(self.request())?;
+        let closing = self.progress.lock().unwrap_or_else(|e| e.into_inner()).closing.is_some();
+        (!closing && !self.unasked && !self.cancel.load(Ordering::SeqCst) && !self.aether.web_tainted()).then_some(note)
     }
 }
 
@@ -809,10 +851,15 @@ impl mcp_rpc::ToolHost for TurnTools {
             if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 // The list of what is left, written in the message that asked: only an engine that says where its message ends tells it from a later one.
                 if name == PROPOSE_TASKS && self.delegation_only.is_none() && self.idle.message.reported() {
-                    let listed = Self::listed_tasks(&args);
+                    let told = self.told_steps(&args);
                     self.end_after(asked);
-                    return match listed {
-                        Ok(tasks) => { let note = Self::tasks_note(&tasks); asked.declared = tasks; (note, false) }
+                    return match told {
+                        Ok(Told { steps, done }) => {
+                            asked.declared = steps[done..].to_vec();
+                            let note = Self::tasks_note(&steps, done, &asked.declared, args.get("done").is_some_and(|done| !done.is_null()));
+                            self.show_steps(steps, done);
+                            (note, false)
+                        }
                         Err(why) => (why, true),
                     };
                 }
@@ -864,6 +911,7 @@ impl mcp_rpc::ToolHost for TurnTools {
             self.idle.mark_hard_stop();
             self.cancel.store(true, Ordering::SeqCst);
         }
+        let worked = !is_presentation_tool(name) && !matches!(name, MORE_TOOLS | BACKGROUND_STATUS) && !skipped && !failed && !is_local_refusal(&text);
         let is_read_only_or_meta = super::READ_ONLY_TOOLS.contains(&name)
             || research::is_web_tool(name)
             || super::is_local_memory_write(name)
@@ -935,6 +983,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         super::steering::disarm(&mut text);
         super::project_rules::disarm(&mut text);
         if let Some(rules) = self.aether.project_rules(name, &folder, &text) { text.push_str(&format!("\n\n{rules}")); }
+        if let Some(note) = worked.then(|| self.steps_note()).flatten() { text.push_str(&format!("\n\n{note}")); }
         // What the user typed meanwhile is the last thing the model reads.
         if let Some(note) = self.typed_meanwhile() { text.push_str(&format!("\n\n{note}")); }
         (text, failed)
@@ -1031,7 +1080,8 @@ impl TurnTools {
             BACKGROUND_STATUS => return Self::told(self.aether.background_status_overview(&args)),
             MORE_TOOLS => return self.more_tools(&args),
             PROPOSE_TASKS => {
-                if self.aether.web_tainted() {
+                // A count of the steps listed before brings nothing of the web with it.
+                if self.aether.web_tainted() && args.get("tasks").is_some() {
                     return ("refused: La consulta web cierra la propuesta de tareas en este turno.".into(), true);
                 }
                 return self.propose_tasks(&args);
@@ -1849,6 +1899,7 @@ impl Aether {
                 // and unattended steps remain from the user's request or propose_tasks.
                 let mut remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
                 remaining.close(input.sent_on.is_some(), &answer.text);
+                if backlog::is_substantive_pre_ask_answer(&answer.text) && host.listed_steps().ends_with_the_answer(host.request()) { remaining.finish_listed(); }
                 if goes_on {
                     return NativeOutcome::Continue {
                         tool_results: self.next_stretch(input, &host, &remaining, &answer.text, worked, carry_session.is_some()),

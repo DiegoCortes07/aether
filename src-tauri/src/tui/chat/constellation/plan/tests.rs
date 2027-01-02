@@ -7,6 +7,30 @@ fn text(lines: &[Line<'static>]) -> Vec<String> {
 
 fn tasks(labels: &[&str]) -> AetherEvent { AetherEvent::Tasks { tasks: labels.iter().map(ToString::to_string).collect() } }
 
+/// 2027-01-02: what the model does by itself has no call to tell it apart, so only its own count says where it is.
+#[test]
+fn a_declared_plan_is_as_its_model_counts_it_and_nothing_else_moves_it() {
+    let steps = ["Leer", "Comparar", "Escribir"].map(String::from);
+    let mut plan = Plan::default();
+    plan.update(&tasks(&["Otra", "cosa", "distinta"]));
+    plan.declare(&steps, 1);
+    let counted = ["✦ Plan · 3", "✓ hecho · Leer", "◉ en curso · Comparar", "○ pendiente · Escribir"];
+    assert_eq!(text(&plan.lines(60)), counted);
+    plan.update(&tasks(&["Escribir"]));
+    plan.update(&tasks(&[]));
+    plan.attended("Escribir");
+    plan.answered();
+    assert_eq!(text(&plan.lines(60)), counted, "two are left, so its answer is not the end of any");
+    plan.declare(&steps, 2);
+    plan.answered();
+    assert_eq!((plan.gone(), plan.is_declared()), ((3, 3), true));
+    // One that nobody counts is never done because a turn ended.
+    let mut plan = Plan::default();
+    plan.update(&tasks(&["Uno", "Dos", "Tres"]));
+    plan.answered();
+    assert_eq!(plan.gone(), (0, 3));
+}
+
 fn started(tool: &str, summary: &str) -> AetherEvent { AetherEvent::ToolStart { tool: tool.into(), summary: summary.into() } }
 
 fn ended(tool: &str, ok: bool, summary: &str) -> AetherEvent { AetherEvent::Tool { tool: tool.into(), ok, summary: summary.into() } }

@@ -1,6 +1,9 @@
 //! The list of the orders («encargos») in the chat: a box that floats over the top right corner of the conversation while one
 //! of them is not over. Closed, it says how far they got and what goes on now; open, every step, struck as it gets done.
 //!
+//! The steps of what Aether itself is doing for the user are in it too (`tell`), before the orders. Alone they are open from
+//! the start, with the one in course lit and how far it got along the border under them.
+//!
 //! It is painted over the conversation, which keeps its rows and its width: only what moves the view knows of it (`covered`),
 //! so that a jump or a page leaves what it brings below the box, and the oldest row can be brought there too. The keys are
 //! never its own. `look` is where it is, what its rows say and what a press on each one does, for the drawing and for the mouse
@@ -32,8 +35,13 @@ const EVERY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 
 /// How wide it is: so many columns, and no more than these hundredths of the conversation's.
 const CLOSED: (u16, u16) = (40, 50);
 const OPEN: (u16, u16) = (60, 62);
-/// The hundredths of the height of the conversation it may cover.
+/// The same with only the steps of the chat in it, open.
+const OWN: (u16, u16) = (52, 50);
+/// The hundredths of the height of the conversation it may cover, and with only those steps, which come without being asked.
 const TALL: u16 = 80;
+const OWN_TALL: u16 = 45;
+/// The id of the steps of the chat in the list. No order has an empty one.
+const CHAT: &str = "";
 /// With fewer columns or rows than these the conversation has no room for the open one.
 const ROOMY: (u16, u16) = (44, 10);
 /// What a title keeps before anything else of its row: «Te necesita» is never cut. And the narrowest box that holds that.
@@ -41,6 +49,8 @@ const TITLE_LEAST: usize = 11;
 const LEAST: u16 = TITLE_LEAST as u16 + 6;
 /// More letters than a row of it holds.
 const WORDS: usize = 80;
+/// The note of the step of the chat that waits for the user.
+const WAITS: &str = "espera tu respuesta";
 /// What the row of a cancelled order ends in, and the note that cancelling it leaves on every step it still had.
 const CANCELLED: &str = "cancelado";
 /// How many times the open one can be tightened (`Item::rows`).
@@ -164,6 +174,34 @@ impl Item {
         Self { id: order.id.clone(), title: clean(&order.title, WORDS), at, tally: order.tally(), ended_ms: order.ended_ms, tasks, folders }
     }
 
+    /// The steps of the request in course. `asking`: it waits for the user. `working`: it goes on, by itself or with what it
+    /// left running; without either, what is left waits for another message.
+    fn of_chat(plan: &constellation::plan::Plan, asking: bool, working: bool) -> Self {
+        use constellation::plan::Status;
+        let mut tasks: Vec<Task> = plan.told().map(|(title, status)| {
+            let (at, note) = match status {
+                Status::Done | Status::Attended => (At::Done, ""),
+                Status::Failed => (At::Out, "falló"),
+                Status::Waiting => (At::Stuck, WAITS),
+                Status::Running if working => (At::Going, ""),
+                Status::Running => (At::Paused, ""),
+                Status::Pending => (At::ToCome, ""),
+            };
+            Task { at, title: clean(&title, WORDS), note: note.to_owned(), who: None }
+        }).collect();
+        if let Some(next) = tasks.iter_mut().find(|task| task.at > At::Done).filter(|_| asking) { (next.at, next.note) = (At::Stuck, WAITS.to_owned()); }
+        let at = match tasks.iter().map(|task| task.at).max() {
+            Some(At::Stuck) => At::Stuck,
+            Some(At::Out | At::Done) | None => At::Done,
+            _ if working => At::Going,
+            _ => At::Paused,
+        };
+        let tally = (tasks.iter().filter(|task| task.at == At::Done).count(), tasks.len());
+        Self { id: CHAT.to_owned(), title: "Tareas de Aether".to_owned(), at, tally, ended_ms: None, tasks, folders: Vec::new() }
+    }
+
+    fn is_chat(&self) -> bool { self.id == CHAT }
+
     /// Whether it still has a place in the list.
     fn stays(&self, now: u64) -> bool { self.ended_ms.is_none_or(|ended| now < ended.saturating_add(STAYS_MS)) }
 
@@ -192,7 +230,8 @@ impl Item {
         };
         let mut rows: Vec<Row> = counted(At::Done).into_iter().collect();
         for task in tasks().filter(|task| counted(task.at).is_none()) {
-            rows.push(task.row(width));
+            let row = task.row(width);
+            rows.push(if self.is_chat() && task.at == At::Going { row.lit(width) } else { row });
             if !task.note.is_empty() && (tight < 4 || task.at == At::Stuck) {
                 rows.push(Row::quiet(under(&task.note, if task.at == At::Stuck { theme::AMBER } else { MUTED }, width)));
             }
@@ -212,6 +251,15 @@ struct Row { line: Line<'static>, act: Option<Act> }
 impl Row {
     /// One that does nothing.
     fn quiet(spans: Vec<Span<'static>>) -> Self { Self { line: Line::from(spans), act: None } }
+
+    /// The same on a ground of its own, all along its `width` cells.
+    fn lit(mut self, width: usize) -> Self {
+        let on = theme::mix(theme::SURFACE, LAVENDER, 0.14);
+        for span in &mut self.line.spans { span.style = span.style.bg(on); }
+        let air = width.saturating_sub(self.line.width());
+        self.line.spans.push(Span::styled(" ".repeat(air), Style::new().bg(on)));
+        self
+    }
 }
 
 /// A row of `width` cells: a mark and a title and, at the other end, `end` and the arrow. The title is cut, but no shorter
@@ -246,7 +294,13 @@ fn cut(mut rows: Vec<Row>, main: Range<usize>, room: usize) -> Vec<Row> {
 }
 
 /// The box as it is over a conversation.
-pub(super) struct Look { frame: Rect, rows: Vec<Row>, ink: Color }
+pub(super) struct Look {
+    frame: Rect,
+    rows: Vec<Row>,
+    ink: Color,
+    /// How many of how many are done, along the border under the rows.
+    done: Option<(usize, usize)>,
+}
 
 impl Look {
     /// What it covers: also a blank column before its frame, so that no word under it touches its border.
@@ -262,6 +316,12 @@ impl Look {
             .style(Style::new().bg(theme::SURFACE)).padding(Padding::horizontal(1));
         let lines: Vec<Line> = self.rows.into_iter().map(|row| row.line).collect();
         Paragraph::new(lines).block(plate).render(self.frame, buf);
+        // The border between its corners.
+        let (room, y) = (self.frame.width.saturating_sub(2), self.frame.bottom() - 1);
+        let filled = self.done.filter(|(_, of)| *of > 0).map_or(0, |(done, of)| (usize::from(room) * done / of) as u16);
+        for x in self.frame.x + 1..self.frame.x + 1 + filled {
+            if let Some(cell) = buf.cell_mut((x, y)) { cell.set_symbol("━").set_fg(theme::EMERALD); }
+        }
     }
 }
 
@@ -280,6 +340,10 @@ pub(in crate::tui) struct List {
     /// The orders in it, the oldest first.
     items: Vec<Item>,
     open: bool,
+    /// The user closed it with only the steps of the chat in it, which are open unless they do. It is for this window alone.
+    folded: bool,
+    /// The steps of the chat that were over and had their time here.
+    past: Option<Vec<Task>>,
     /// The one the user opened: until it goes, or another one comes to need them.
     chosen: Option<String>,
     /// As the last frame was: the columns at the right of the conversation under the list of agents, which this box hangs beside,
@@ -319,7 +383,31 @@ impl List {
     pub(super) fn poll(&mut self, now: u64) -> bool {
         let read = self.read.lock().unwrap_or_else(PoisonError::into_inner).take();
         if read.is_none() && self.items.iter().all(|item| item.stays(now)) { return false; }
-        let mut items = read.unwrap_or_else(|| self.items.clone());
+        // The steps of the chat are not among what was read.
+        let items: Vec<Item> = match read {
+            Some(read) => self.items.iter().filter(|item| item.is_chat()).cloned().chain(read).collect(),
+            None => self.items.clone(),
+        };
+        self.take(items, now)
+    }
+
+    /// The steps of the request the chat is at, of the `plan` its conversation has open; see `Item::of_chat`. True when the
+    /// box says something else.
+    pub(super) fn tell(&mut self, plan: Option<&constellation::plan::Plan>, asking: bool, working: bool, now: u64) -> bool {
+        let mut own = plan.filter(|plan| plan.shown()).map(|plan| Item::of_chat(plan, asking, working));
+        if let Some(item) = own.as_mut().filter(|item| item.at == At::Done && !working) {
+            let was = self.items.iter().find(|old| old.is_chat()).and_then(|old| old.ended_ms);
+            item.ended_ms = was.or(Some(now));
+        }
+        if own.as_ref().is_some_and(|item| item.ended_ms.is_some() && self.past.as_ref() == Some(&item.tasks)) { return false; }
+        self.past = None;
+        if own.as_ref() == self.items.iter().find(|item| item.is_chat()) { return false; }
+        let items = own.into_iter().chain(self.items.iter().filter(|item| !item.is_chat()).cloned()).collect();
+        self.take(items, now)
+    }
+
+    fn take(&mut self, mut items: Vec<Item>, now: u64) -> bool {
+        if let Some(over) = items.iter().find(|item| item.is_chat() && !item.stays(now)) { self.past = Some(over.tasks.clone()); }
         items.retain(|item| item.stays(now));
         if items == self.items { return false; }
         let called = items.iter().any(|item| item.at == At::Stuck && !self.items.iter().any(|was| was.id == item.id && was.at == At::Stuck));
@@ -333,9 +421,16 @@ impl List {
     /// for the open one the key does nothing, like the press: they would find it changed later and not know why.
     pub(in crate::tui) fn toggle(&mut self) {
         if self.items.is_empty() || self.cramped.get() { return; }
+        if self.only_chat() { self.folded = !self.folded; return; }
         self.open = !self.open;
         let _ = settings::save_orders_open(self.open);
     }
+
+    /// Whether there is nothing in it but the steps of the chat.
+    fn only_chat(&self) -> bool { matches!(&self.items[..], [only] if only.is_chat()) }
+
+    /// Whether the steps of the chat are in the box that a conversation in `body` has.
+    pub(super) fn tells_plan(&self, body: Rect) -> bool { self.items.iter().any(Item::is_chat) && self.room(body).1 }
 
     /// The order with its steps on screen: the one the user opened, else the one that needs them, else the oldest that is
     /// not over. With all of them over, the last one to end: its last step is still to be seen struck.
@@ -351,6 +446,8 @@ impl List {
         let (title, ink) = match &self.items[..] {
             _ if at == At::Stuck => ("Te necesita".to_owned(), theme::AMBER),
             [only] => (only.title.clone(), TEXT),
+            [chat, _] if chat.is_chat() => ("Tareas y 1 encargo".to_owned(), TEXT),
+            [chat, orders @ ..] if chat.is_chat() => (format!("Tareas y {} encargos", orders.len()), TEXT),
             all => (format!("{} encargos", all.len()), TEXT),
         };
         let end = match &self.items[..] {
@@ -413,9 +510,10 @@ impl List {
     fn look(&self, body: Rect) -> Option<Look> {
         let at = self.items.iter().map(|item| item.at).max()?;
         let (body, roomy) = self.room(body);
-        let open = self.open && roomy;
-        let (widest, share) = if open { OPEN } else { CLOSED };
-        let (width, tallest) = (widest.min(part(body.width, share)), part(body.height, TALL));
+        let chat = self.only_chat();
+        let open = roomy && if chat { !self.folded } else { self.open };
+        let (widest, share) = if !open { CLOSED } else if chat { OWN } else { OPEN };
+        let (width, tallest) = (widest.min(part(body.width, share)), part(body.height, if chat && open { OWN_TALL } else { TALL }));
         if width < LEAST || tallest < 4 { return None; }
         // A blank cell and the border at each side, and the border over and under the rows.
         let (inner, room) = (usize::from(width) - 4, usize::from(tallest) - 2);
@@ -429,11 +527,15 @@ impl List {
             rows.push(Row { line: Line::from(under(self.now(at), MUTED, inner)), act });
         }
         let frame = Rect::new(body.right() - width, body.y, width, rows.len() as u16 + 2);
-        Some(Look { frame, rows, ink: if at == At::Stuck { theme::AMBER } else { theme::mix(theme::SURFACE, LAVENDER, 0.45) } })
+        let ink = if at == At::Stuck { theme::AMBER } else { theme::mix(theme::SURFACE, LAVENDER, 0.45) };
+        Some(Look { frame, rows, ink, done: chat.then(|| self.items[0].tally) })
     }
 
     /// The cells it covers of the conversation in `body`: what is under them takes no click and is not marked.
     pub(super) fn area(&self, body: Rect) -> Option<Rect> { self.look(body).map(|look| look.covers()) }
+
+    /// The last `taken` columns of the conversation are under the list of agents, in the frame that begins.
+    pub(super) fn beside(&self, taken: u16) { self.taken.set(taken); }
 
     /// A frame without the conversation has no room for the open one either.
     pub(super) fn unseen(&self) { self.cramped.set(true); }

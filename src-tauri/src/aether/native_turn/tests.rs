@@ -1454,6 +1454,47 @@ fn propose_tasks_publishes_the_clean_steps_and_the_answer_clears_them() {
     assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tasks { tasks } if tasks == &["Leer las notas", "Resumirlas"])));
 }
 
+/// 2027-01-02: «casi nunca aether deja tareas, aunque si existan». It lists all the steps first, and then only counts them.
+#[test]
+fn the_model_counts_the_steps_it_listed_and_the_chat_hears_every_count() {
+    use super::super::ConsoleMessage;
+    let r = rig(true);
+    let events = r.aether.console_events();
+    let aether = r.aether.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let (text, is_error) = mcp.call("propose_tasks", json!({"done": 1}));
+        assert!(is_error && text.contains("todavía no hay lista"), "{text}");
+        mcp.call("propose_tasks", json!({"tasks": ["Leer las notas", "Comparar las propuestas", "Escribir el resumen"], "done": 0}));
+        assert_eq!(aether.pending_tasks().len(), 3);
+        let (text, is_error) = mcp.call("propose_tasks", json!({"done": 2}));
+        assert!(!is_error && text.contains("2 de 3"), "{text}");
+        assert_eq!(aether.pending_tasks(), ["Escribir el resumen"]);
+        let (text, is_error) = mcp.call("propose_tasks", json!({"done": "todos"}));
+        assert!(is_error && text.contains("«done»"), "{text}");
+        mcp.call("propose_tasks", json!({"done": 3}));
+        assert!(aether.pending_tasks().is_empty(), "nothing is left to do");
+        answer("Hecho.")
+    });
+    let text = r.aether.native_turn(&input("haz un resumen de las notas", ""), &fake).unwrap();
+    assert!(!text.contains("Quedó pendiente"), "{text}");
+    let counts: Vec<_> = events.try_iter().filter_map(|m| match m { ConsoleMessage::Steps { steps, done } => Some((steps.len(), done)), _ => None }).collect();
+    assert_eq!(counts, [(3, 0), (3, 2), (3, 3)]);
+}
+
+#[test]
+fn a_turn_that_works_without_a_list_is_asked_for_one_only_once() {
+    let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), (1..=20).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
+    let fake = Fake::new(move |mcp, _, _| {
+        let asked: Vec<bool> = (1..=8).map(|line| mcp.call("read_file", page(&folder, line)).0.contains("el usuario no ve tus pasos")).collect();
+        assert_eq!(asked.iter().filter(|asked| **asked).count(), 1, "{asked:?}");
+        assert!(!asked[0], "a short turn is left alone");
+        answer("Hecho.")
+    });
+    r.aether.native_turn(&input("mira las notas", ""), &fake).unwrap();
+}
+
 /// 2026-12-26: with one agent to launch the list was «Lanzar el agente» and «Avisar cuando termine», and nobody has to do either.
 #[test]
 fn a_list_of_nothing_left_to_do_is_no_plan_and_no_error() {
