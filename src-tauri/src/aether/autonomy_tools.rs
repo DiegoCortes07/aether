@@ -286,7 +286,7 @@ impl Aether {
         }
         mission.shared_images = shared.clone();
         let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint, with_history: history.is_some(),
-            lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new(),
+            lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: self.direct_chat() && checkpoint.is_some(), routed: String::new(),
             original: original.map(str::to_owned), instructions, handoff_only };
         let path = op.store.path_for(&op.mission.id).map_err(&release_on_err)?;
         let path = path.to_str().ok_or_else(|| release_on_err("ruta de handoff no válida".into()))?;
@@ -313,7 +313,7 @@ impl Aether {
             }
             Ok(mut op) => {
                 // Without the picker nobody is asked here, and nothing of AETHER's is taken back without a word.
-                op.keep = self.direct_chat() && op.checkpoint.is_some();
+                op.keep = op.keep || (self.direct_chat() && op.checkpoint.is_some());
                 let budget = self.budget_gate(&op.mission.plan.repo, true);
                 let notes = [budget.exceeded, budget.notes].into_iter().flatten().collect::<Vec<_>>().join("\n");
                 self.ask_op_noted(Op::Delegate(Box::new(op)), danger, (!notes.is_empty()).then_some(notes))
@@ -339,10 +339,12 @@ impl Aether {
     }
 
     /// The pending AETHER change a delegation has to restore or keep. Checkpoints belong to a conversation, so without
-    /// one there is none to look for.
+    /// one there is none to look for. In interactive chat (`direct_chat`), AETHER's edits stay on disk as accepted
+    /// changes (reverted only via explicit `/undo`), never rolled back or leaked into an unrelated agent launch.
     fn pending_delegation_checkpoint(&self, conversation: Option<&str>, project: &Path) -> Result<Option<DelegationCheckpoint>, String> {
+        if self.direct_chat() { return Ok(None); }
         let Some(conversation) = conversation else { return Ok(None) };
-        self.checkpoint_store().ok_or("checkpoints no disponibles")?.delegation_checkpoint(&*self.runner, conversation, project, self.direct_chat())
+        self.checkpoint_store().ok_or("checkpoints no disponibles")?.delegation_checkpoint(&*self.runner, conversation, project, false)
     }
 
     pub(super) fn run_delegation(&self, op: &Delegation) -> Result<String, String> {

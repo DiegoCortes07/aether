@@ -2300,3 +2300,85 @@ fn an_interactive_launch_never_takes_a_pending_edit_back_by_itself() {
     assert!(rig.confirms().is_empty());
     assert_eq!(std::fs::read_to_string(repo.join("local.rs")).unwrap(), "SYNTHETIC_BODY");
 }
+
+#[test]
+fn interactive_picker_launch_preserves_uncommitted_prototype_and_skips_partial_diff_leak() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let proto = repo.join("design/jobs/proto.html");
+    std::fs::create_dir_all(proto.parent().unwrap()).unwrap();
+    std::fs::write(&proto, "<h1>Prototipo</h1>\n").unwrap();
+    let proposal = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{"repo":repo,"program":"claude","slug":"unrelated","task":"Improve something else",
+        "handoff":{"objective":"Improve something else","context":"CONTEXT"}}}]}).to_string();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let mut rig = rig_with_runner(root.clone(), repo.clone(), root.join("checkpoints"), &[&proposal], true, runner.clone());
+    Arc::get_mut(&mut rig.aether).unwrap().host_access = crate::aether::HostAccess::Interactive;
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    let base = root.join("agent-radar");
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(base.clone()));
+    // Simulate a created file checkpoint recorded by an earlier interactive turn (`write_file`).
+    let dir = root.join("checkpoints/tui/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
+        super::checkpoint::ManifestEntry { path: "design/jobs/proto.html".into(), created: true, hash_after: "c".repeat(40), ..Default::default() }
+    ], ..Default::default() };
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    rig.aether.enable_launch_selection();
+    let proposed = rig.aether.say("lanza un agente para otra tarea").unwrap().reply;
+    let view = rig.aether.launch_selection().unwrap_or_else(|| panic!("picker must open: {proposed}"));
+    assert!(!view.facts.asks, "interactive launch must not force a revert prompt: {:?}", view.facts);
+    assert!(!view.facts.also.iter().any(|f| f.contains("conservo mi cambio")), "{:?}", view.facts.also);
+    rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let approval = rig.aether.launch_approval().expect("staged launch approval");
+    assert!(approval.settled_by(&view.id, &view.facts.danger), "picker choice must settle directly without extra revert card");
+    let reply = rig.aether.launch_chosen(&view.id, &view.facts.danger, None).unwrap().reply;
+    assert!(reply.starts_with("Hecho."), "{reply}");
+    assert!(runner.mission.lock().unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(&proto).unwrap(), "<h1>Prototipo</h1>\n", "uncommitted prototype must remain intact");
+    let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+    let md = std::fs::read_to_string(entry.path()).unwrap();
+    assert!(!md.contains("design/jobs/proto.html") && !md.contains("## partial_diff"), "earlier prototype must not leak into unrelated handoff: {md}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn delegate_confirmation_yes_never_clobbers_already_kept_checkpoint() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("local.rs"), "SYNTHETIC_BODY").unwrap();
+    let proposal = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{"repo":repo,"program":"claude","slug":"keep-flag","task":"Keep pre-set flag",
+        "handoff":{"objective":"Keep pre-set flag","context":"CONTEXT"}}}]}).to_string();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let rig = rig_with_runner(root.clone(), repo.clone(), root.join("checkpoints"), &[&proposal], true, runner.clone());
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(root.join("agent-radar")));
+    let dir = root.join("checkpoints/tui/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
+    let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
+        super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40), ..Default::default() }
+    ], ..Default::default() };
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    rig.aether.say("delega conservando").unwrap();
+    {
+        let mut slot = rig.aether.pending.lock().unwrap();
+        let Some(crate::aether::Pending::Op { op: crate::aether::Op::Delegate(m), .. }) = slot.as_mut() else {
+            panic!("expected pending Op::Delegate");
+        };
+        assert!(m.checkpoint.is_some());
+        m.keep = true;
+    }
+    let reply = rig.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho."), "{reply}");
+    assert!(runner.mission.lock().unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(repo.join("local.rs")).unwrap(), "SYNTHETIC_BODY", "plain yes must never clobber an already-kept delegation");
+    let _ = std::fs::remove_dir_all(root);
+}

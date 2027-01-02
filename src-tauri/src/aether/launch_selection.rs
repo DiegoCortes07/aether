@@ -355,6 +355,9 @@ pub(super) struct Selection {
     pub expires_at: u64,
 }
 
+/// Brief per-agent time-limit notice shown on cloud VM tabs before launch confirmation.
+const CLOUD_AGENT_LIMIT_NOTE: &str = "Límite: máx. 4 h por agente en la VM";
+
 impl View {
     /// Project the same frozen model list into a VM choice. Neither local ranking, login profiles,
     /// host compatibility nor recommendations based on the PC's remaining quota apply to this account.
@@ -362,6 +365,7 @@ impl View {
         let mut tab = Self {
             id: id.to_owned(), program: agent.to_owned(), cloud_available: true, cloud_default: true,
             swarm_available: agent == PROGRAM_AGY && !request.task().is_empty(),
+            catalog_note: Some(CLOUD_AGENT_LIMIT_NOTE.to_owned()),
             ..Self::default()
         };
         for choice in catalog {
@@ -593,7 +597,7 @@ impl Aether {
         if let Request::Delegation(d) = request {
             if d.history_preview().is_some() { also.push("el encargo incluye el historial de este chat".to_owned()); }
             if let Some(related) = d.related_note() { also.push(format!("el encargo habla de otros agentes: {}", clean(&related.replace('\n', " · "), FACT_CHARS))); }
-            if let Some(edit) = &d.checkpoint {
+            if let Some(edit) = d.checkpoint.as_ref().filter(|_| !d.keep) {
                 asks = true;
                 also.push(format!("antes te pregunto en el chat si conservo mi cambio en {}", clean(&edit.named(), 200)));
             }
@@ -1094,7 +1098,7 @@ impl Aether {
         }
         // No `question`: this card is published by the screen once the picker closes, with nothing said after it.
         let card = AetherEvent::Confirm { title, what, danger: danger.clone(), parts, question: String::new(), expires_at };
-        let asks = over.is_some() || matches!(&pending, Pending::Op { op: Op::Delegate(m), .. } if m.checkpoint.is_some());
+        let asks = over.is_some() || matches!(&pending, Pending::Op { op: Op::Delegate(m), .. } if m.checkpoint.is_some() && !m.keep);
         *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card, selection: saved_selection, asks }), Box::new(pending)));
         drop(slot);
         // A progress notification only. A queued notification cannot publish or restore a card.
@@ -1191,6 +1195,14 @@ mod cloud_location_tests {
         assert!(call.args.get("mode").is_none() && call.args.get("effort").is_none() && call.args.get("model").is_none());
         assert!(Aether::resolve_cloud_options(&selection, Some("claude"), "", None, None, Some(LaunchMode::Swarm)).is_err());
         assert!(Aether::resolve_cloud_options(&selection, Some("agy"), "", None, None, Some(LaunchMode::Ultracode)).is_err());
+    }
+
+    #[test]
+    fn cloud_tab_surfaces_per_agent_vm_time_limit_without_overwriting_auth_note() {
+        let selection = direct_selection();
+        let tab = View::cloud_tab("launch-1", "codex", &[], &selection.request);
+        assert_eq!(tab.catalog_note.as_deref(), Some(CLOUD_AGENT_LIMIT_NOTE));
+        assert!(tab.note.is_none(), "auth warning slot must remain unset so stage_launch_with_means can populate it");
     }
 
     #[test]

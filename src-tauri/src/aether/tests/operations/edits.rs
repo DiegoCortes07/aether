@@ -327,3 +327,37 @@ fn a_file_of_a_folder_without_git_is_changed_or_its_refusal_says_the_way_on() {
     let done = std::fs::read_to_string(plain.join("servidor.js")).unwrap().contains("4000");
     assert!(done || told.contains("run_operation"), "{told}");
 }
+
+/// Interactive `write_file` prototypes stay on disk when the user later launches an agent via the picker.
+#[test]
+fn interactive_agent_launch_after_write_file_preserves_created_prototype() {
+    let chat = Chat::new(&[]);
+    chat.ask("crea un prototipo en design/jobs/proto.html", &[
+        chat.call("write_file", json!({ "path": "design/jobs/proto.html", "content": "<h1>Prototipo</h1>\n" })),
+    ]);
+    assert_eq!(chat.read("design/jobs/proto.html"), "<h1>Prototipo</h1>\n");
+
+    let handoff_base = chat.r.folder.join("agent-radar");
+    *chat.r.aether.handoff_store.lock().unwrap() = Some(edit::handoff::HandoffStore::new(handoff_base.clone()));
+    chat.r.aether.mock_mission_spawn.store(true, Ordering::SeqCst);
+    chat.r.aether.enable_launch_selection();
+    *chat.r.aether.launch_fixture.lock().unwrap() = Some(vec![
+        crate::terminal::launch_models::Choice { id: "claude-opus-5-6".into(), efforts: None },
+    ]);
+    let dispatch = json!({ "say": "", "calls": [{ "tool": "dispatch_mission", "args": {
+        "repo": chat.repo.repo, "program": "claude", "slug": "otra-tarea", "task": "Implementa otra mejora",
+        "handoff": { "objective": "Implementa otra mejora", "context": "Trabajo separado del prototipo" }
+    } }] }).to_string();
+    *chat.r.seq.replies.lock().unwrap() = VecDeque::from([dispatch]);
+
+    let proposed = chat.r.aether.say("lanza un agente para implementar otra mejora").unwrap().reply;
+    let view = chat.r.aether.launch_selection().unwrap_or_else(|| panic!("expected picker: {proposed}"));
+    assert!(!view.facts.asks, "interactive launch must not ask to revert earlier files: {:?}", view.facts);
+    chat.r.aether.choose_launch_model(&view.id, "claude-opus-5-6").unwrap();
+    let reply = chat.r.aether.launch_chosen(&view.id, &view.facts.danger, None).unwrap().reply;
+    assert!(reply.starts_with("Hecho."), "{reply}");
+    assert_eq!(chat.read("design/jobs/proto.html"), "<h1>Prototipo</h1>\n", "uncommitted prototype must survive agent launch");
+    let entry = std::fs::read_dir(handoff_base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+    let md = std::fs::read_to_string(entry.path()).unwrap();
+    assert!(!md.contains("design/jobs/proto.html") && !md.contains("## partial_diff"), "{md}");
+}

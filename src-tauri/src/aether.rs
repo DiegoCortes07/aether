@@ -4324,12 +4324,11 @@ impl Aether {
             if raw_user.contains(['?', '¿']) || user != raw_user.trim() { Answer::Other }
             else { parse_answer(user) }
         } else if let Pending::Op { op: Op::Delegate(m), .. } = operation {
-            m.keep = false;
             if m.checkpoint.is_some() && user.eq_ignore_ascii_case("sí, conserva") {
-                m.keep = !voice;
+                m.keep = m.keep || !voice;
                 Answer::Yes
             } else if m.checkpoint.is_some() && user.strip_suffix(", conserva") == Some(MAX_PHRASE) {
-                m.keep = !voice;
+                m.keep = m.keep || !voice;
                 Answer::Phrase
             } else { parse_answer(user) }
         } else { parse_answer(user) };
