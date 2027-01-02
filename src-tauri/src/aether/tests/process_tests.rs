@@ -610,10 +610,18 @@ fn routine_tools_remain_direct_even_when_the_model_asks_for_a_new_agent() {
     let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder":r.folder,"path":"notes.md"}) };
     let result = r.aether.dispatch_call(&call, "Lee el archivo notes.md", None, None, 4000, None);
     assert!(matches!(result, ToolOutcome::Result(text) if text.contains("FOUND_ME")));
-    for fetch in [false, true] {
-        let status = Call { tool: "git_status".into(), args: serde_json::json!({"folder":r.folder,"fetch":fetch}) };
+    // Local-only git_status (default includePrs:false, fetch:false) is allowed under routine hints;
+    // explicit remote/GitHub options (fetch:true or includePrs:true) remain refused.
+    let local_status = Call { tool: "git_status".into(), args: serde_json::json!({"folder":r.folder,"fetch":false}) };
+    let result = r.aether.dispatch_call(&local_status, "Trae los cambios de Git", None, None, 4000, None);
+    assert!(matches!(result, ToolOutcome::Result(ref text) if !text.contains("project_process") && !text.contains("GitHub")), "{result:?}");
+    for remote_args in [
+        serde_json::json!({"folder":r.folder,"fetch":true}),
+        serde_json::json!({"folder":r.folder,"includePrs":true}),
+    ] {
+        let status = Call { tool: "git_status".into(), args: remote_args };
         let result = r.aether.dispatch_call(&status, "Trae los cambios de Git", None, None, 4000, None);
-        assert!(matches!(result, ToolOutcome::Result(text) if text.contains("project_process") && text.contains("GitHub")));
+        assert!(matches!(result, ToolOutcome::Result(ref text) if text.contains("project_process") && text.contains("GitHub")), "{result:?}");
     }
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(r.aether.question_expires().is_none());

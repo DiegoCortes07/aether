@@ -479,11 +479,23 @@ impl Aether {
     }
 
     pub(super) fn stage_launch(&self, request: Request, danger: Vec<String>, epoch: (u64, u64)) -> ToolOutcome {
+        self.stage_launch_with_means(request, danger, epoch, None)
+    }
+
+    pub(super) fn stage_launch_with_means(
+        &self,
+        request: Request,
+        danger: Vec<String>,
+        epoch: (u64, u64),
+        precomputed: Option<dispatch::ranking::Means>,
+    ) -> ToolOutcome {
         let (program, _) = request.options();
         let program = program.to_owned();
         // Every agent the host can start for the task, best first; the request's own agent keeps its own choices.
-        let programs = self.assistant.terminals().and_then(|t| t.programs().ok()).unwrap_or_default();
-        let means = self.means(programs);
+        let means = precomputed.unwrap_or_else(|| {
+            let programs = self.assistant.terminals().and_then(|t| t.programs().ok()).unwrap_or_default();
+            self.means(programs)
+        });
         let ranked = dispatch::router::ranked(request.routed(), &means);
         let top = dispatch::router::recommend(request.routed(), &means).map(|r| r.top).unwrap_or_default();
         let id = uuid::Uuid::new_v4().to_string();
@@ -550,7 +562,19 @@ impl Aether {
     fn launch_facts(&self, request: &Request, danger: &[String]) -> Facts {
         let (place, images, saved) = match request {
             Request::Agent { raw, then, .. } => {
-                let (folder, saved) = self.assistant.launch_place(raw).unwrap_or_else(|| (raw.target_session.clone(), None));
+                // Fast-path when `target_session` is already an existing literal absolute folder under a saved root:
+                // avoids `assistant.launch_place(raw)` calling `term.programs()` + `term.list()` again just for
+                // display text (`choose_launch_held_with_selection` still enforces the full spawn gate).
+                let fast_in_root = crate::assistant::actions::is_literal_absolute_path(&raw.target_session)
+                    .then(|| workspace::real_path(std::path::Path::new(raw.target_session.trim())).ok())
+                    .flatten()
+                    .filter(|real| real.is_dir() && self.roots().iter().any(|r| {
+                        workspace::real_path(std::path::Path::new(r)).is_ok_and(|root| real.starts_with(root))
+                    }))
+                    .map(|real| (real.to_string_lossy().into_owned(), None));
+                let (folder, saved) = fast_in_root
+                    .or_else(|| self.assistant.launch_place(raw))
+                    .unwrap_or_else(|| (raw.target_session.clone(), None));
                 let reason = dispatch::worktree::inspect_folder_git_state(std::path::Path::new(&folder));
                 (dispatch::tools::folder_place_for(&folder, reason), then.as_ref().map_or(0, |t| t.images.len()), saved.is_some())
             }
@@ -852,7 +876,8 @@ impl Aether {
     }
 
     /// Starts a non-blocking, read-only VM pre-survey once the user explicitly selects "Máquina virtual" in the
-    /// launch picker, so SSH checks run in the background while they pick model and effort.
+    /// launch picker (or switches to another agent tab on the VM), so SSH checks run in the background while they pick
+    /// model and effort.
     pub(crate) fn warm_cloud_launch(&self, id: &str, program: Option<&str>) {
         if self.read_only_host() { return; }
         let info = {
@@ -868,9 +893,10 @@ impl Aether {
             }
         };
         let Some((folder, agent)) = info else { return };
+        let key = cloud_warm_key(id, &agent);
         let mut warm = self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if warm.as_ref().is_some_and(|w| w.id == id) { return; }
-        *warm = self.warm_cloud_survey(id, &folder, (!agent.is_empty()).then_some(agent.as_str()));
+        if warm.as_ref().is_some_and(|w| w.id == key) { return; }
+        *warm = self.warm_cloud_survey(&key, &folder, (!agent.is_empty()).then_some(agent.as_str()));
     }
 
     /// The final VM choice authorizes this task or handoff with the selected agent and options, including its mode.
@@ -886,7 +912,9 @@ impl Aether {
         mode: Option<LaunchMode>,
         shown: bool,
     ) -> Result<String, String> {
-        // Consume the selection once, holding the turn but not the pending lock during preparation.
+        // Consume the selection once, holding the turn lock across `enter_choice()` and dispatch so `request_scope`
+        // and `self.pending` cannot race with concurrent turns; `warm_cloud_launch` overlaps the SSH pre-survey while
+        // the user is choosing in the picker.
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         if self.read_only_host() { return Err(READ_ONLY_REFUSAL.into()); }
         let selection = match self.pending.lock().unwrap().as_ref() {
@@ -904,9 +932,11 @@ impl Aether {
             if !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id) { return Err(STALE.into()); }
             slot.take();
         }
+        let target_agent = program.unwrap_or(selection.view.program.as_str()).trim();
+        let warm_id = cloud_warm_key(id, target_agent);
         let warm = self.cloud_warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .filter(|w| w.id == id);
+            .filter(|w| w.id == warm_id || w.id == id);
         let intent = if shown && !selection.view.facts.asks { LaunchIntent::Picked } else { LaunchIntent::Propose };
         let _request = self.enter_choice();
         let outcome = match launch {
@@ -1083,6 +1113,10 @@ impl Aether {
         self.benchmark_turn(&result);
         result
     }
+}
+
+fn cloud_warm_key(id: &str, agent: &str) -> String {
+    if agent.is_empty() { id.to_owned() } else { format!("{id}\0{agent}") }
 }
 
 fn cloud_agent_call(folder: &str, task: &str, agent: &str, model: Option<&str>, effort: Option<&str>) -> Result<Call, String> {
@@ -1326,5 +1360,116 @@ pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Fo
         (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, super::FIRST_TASK_CHARS)),
         (None, Some(note)) => format!("{what} {note}"),
         _ => what,
+    }
+}
+
+#[cfg(test)]
+mod fast_launch_tests {
+    use super::*;
+    use crate::assistant::actions::Terminals;
+    use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
+    use crate::monitor::Monitor;
+    use crate::persistence::Memory;
+    use crate::store::EventStore;
+    use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct PanicProvider;
+    impl Provider for PanicProvider {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "dummy".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            panic!("LLM provider must never be invoked during fast picked launch");
+        }
+    }
+
+    struct SpyLaunchTerminals {
+        programs_calls: AtomicUsize,
+        spawn_calls: AtomicUsize,
+    }
+
+    impl Terminals for SpyLaunchTerminals {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(Vec::new()) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
+            self.programs_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: false }])
+        }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Ok(()) }
+        fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(Vec::new()) }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> {
+            let n = self.spawn_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("hosted-{n}"))
+        }
+        fn spawn_launch(&self, program: &str, cwd: &str, title: &str, _: &LaunchOptions) -> Result<String, TermError> {
+            self.spawn(program, cwd, title)
+        }
+    }
+
+    #[test]
+    fn cloud_warm_key_separates_agents_for_the_same_selection_id() {
+        assert_eq!(cloud_warm_key("sel-1", ""), "sel-1");
+        assert_ne!(cloud_warm_key("sel-1", "claude"), cloud_warm_key("sel-1", "codex"));
+        assert_eq!(cloud_warm_key("sel-1", "claude"), "sel-1\0claude");
+    }
+
+    #[test]
+    fn stage_launch_with_means_reuses_precomputed_means_and_fast_launches_without_llm() {
+        let dir = std::env::temp_dir().join(format!("aether-fast-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = workspace::real_path(&dir).unwrap();
+        let spy = Arc::new(SpyLaunchTerminals {
+            programs_calls: AtomicUsize::new(0),
+            spawn_calls: AtomicUsize::new(0),
+        });
+        let store = Arc::new(EventStore::new(32));
+        let assistant = Arc::new(Assistant::new(store, Arc::new(PanicProvider), None, Limits::default()));
+        assistant.set_terminals(spy.clone());
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.aether_add_root(&dir.to_string_lossy(), crate::collector::now_ms()).unwrap();
+        assistant.set_memory(memory);
+        let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+        let aether = Aether::with(assistant, monitor, Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(2));
+        aether.select_launch_model.store(true, Ordering::SeqCst);
+        *aether.launch_fixture.lock().unwrap() = Some(vec![launch_models::Choice { id: "claude-opus-5-6".into(), efforts: None }]);
+
+        let precomputed = dispatch::ranking::Means {
+            programs: vec![ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: false }],
+            profiles: Vec::new(),
+            quota: Default::default(),
+        };
+        let raw = RawProposal {
+            title: "Iniciar un agente".into(),
+            target_session: dir.to_string_lossy().into_owned(),
+            action: "term_spawn".into(),
+            payload: "claude".into(),
+            explanation: "test".into(),
+            launch: LaunchOptions::default(),
+        };
+        let epoch = aether.launch_epoch();
+        // Reset after `Aether::with`'s startup snapshot so we only count RPCs performed by `stage_launch_with_means`.
+        spy.programs_calls.store(0, Ordering::SeqCst);
+        let outcome = aether.stage_launch_with_means(
+            Request::Agent { raw, then: None, no_task: true, recommended: None },
+            Vec::new(),
+            epoch,
+            Some(precomputed),
+        );
+        assert!(matches!(outcome, ToolOutcome::Ask(_)));
+        assert_eq!(spy.programs_calls.load(Ordering::SeqCst), 0, "stage_launch_with_means should skip duplicate term.programs() RPC");
+
+        let view = aether.launch_selection().expect("selection staged");
+        let chosen = aether.choose_launch_for(&view.id, Some("claude"), "claude-opus-5-6", None, None).unwrap();
+        assert_eq!(chosen.model, "claude-opus-5-6");
+
+        let outcome = aether.launch_chosen(&view.id, &[], None).unwrap();
+        assert!(!outcome.reply.is_empty());
+        assert_eq!(spy.spawn_calls.load(Ordering::SeqCst), 1, "agent must have spawned once");
+        assert!(aether.launch_selection().is_none() && aether.launch_approval().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

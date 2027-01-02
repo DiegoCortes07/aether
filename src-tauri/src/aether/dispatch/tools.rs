@@ -62,6 +62,7 @@ pub(in crate::aether) struct PlannedMission {
     pub danger: Vec<String>,
     brief: Option<HandoffBrief>,
     explicit: bool,
+    means: super::ranking::Means,
 }
 
 /// Programs whose missions carry a CLI web policy (`missionWeb`) in every launch, with or without explicit web access.
@@ -900,8 +901,21 @@ impl Aether {
         }
         let requested_slug = call.text("slug");
         let named_slug = !requested_slug.is_empty();
-        let slug = if named_slug { requested_slug } else { worktree::slugify(&task) };
         let id = new_shortid();
+        let slug = if named_slug {
+            if let Err(why) = worktree::valid_slug(&requested_slug) {
+                return Err(self.refuse(TOOL, &plan_refusal(&why, true)));
+            }
+            if folder.is_none() {
+                worktree::fit_named_slug_for_repo(repo, &requested_slug, &id)
+            } else {
+                requested_slug
+            }
+        } else if folder.is_none() {
+            worktree::slug_for_repo(repo, &task, &id)
+        } else {
+            worktree::slugify(&task)
+        };
         let planned = match &folder {
             Some((path, reason)) => worktree::valid_slug(&slug).map(|()| worktree::Plan::folder_with_reason(path.clone(), &slug, *reason)),
             None => worktree::plan(&*self.runner, repo, &slug, &id),
@@ -933,14 +947,14 @@ impl Aether {
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None, shared_images: Vec::new(), web_policy: crate::aether::mission_web::Policy::No };
-        Ok(PlannedMission { request, brief, danger, explicit })
+        Ok(PlannedMission { request, brief, danger, explicit, means })
     }
 
     fn dispatch_mission_impl(&self, call: &Call, authorization: crate::aether::LaunchAuthorization, user_request: Option<&str>, original: Option<&str>) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
         let epoch = self.launch_epoch();
 
-        let PlannedMission { mut request, brief, danger, explicit } = match self.prepare_mission(call, authorization, user_request) {
+        let PlannedMission { mut request, brief, danger, explicit, means } = match self.prepare_mission(call, authorization, user_request) {
             Ok(plan) => plan, Err(outcome) => return outcome,
         };
         let typed_task = call.text("task");
@@ -958,7 +972,7 @@ impl Aether {
             // What only AETHER may say goes in here, from its own records: where the mission works and which of the
             // agents the model related to it exist.
             let brief = self.ground_brief(brief, &request.plan);
-            return self.ask_delegation(request, brief, danger, user_request, images);
+            return self.ask_delegation_with_means(request, brief, danger, user_request, images, Some(means));
         }
         if !images.is_empty() && !request.task.is_empty() {
             let shared = match self.share_mission_images(&request.id, &images) {
@@ -999,7 +1013,7 @@ impl Aether {
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
         if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) && !crate::aether::batch::collecting() {
-            return self.stage_launch(crate::aether::launch_selection::Request::Mission(Box::new(request)), danger, epoch);
+            return self.stage_launch_with_means(crate::aether::launch_selection::Request::Mission(Box::new(request)), danger, epoch, Some(means));
         }
         // C3: a cap reached stops the launches AETHER would make alone; the user's typed launch only carries the note.
         let typed = authorization == crate::aether::LaunchAuthorization::Typed;

@@ -287,19 +287,11 @@ fn say_away(panel: &mut Panel, watch: &mut away::Watch, board: &Board) -> bool {
 fn chat_panel(session: &impl Stop) -> Panel {
     if let (Ok(root), Some(parts)) = (root::data_root(), session.chat_parts()) {
         return assistant::open_with_feed(&root, parts, session.chat_feed()).map_or_else(Panel::unavailable, |chat| {
-            #[cfg(not(test))]
-            {
-                let aether = chat.backend.aether.clone();
-                let assistant_ref = chat.backend.assistant.clone();
-                let _ = std::thread::Builder::new().name("aether-cli-prewarm".into()).spawn(move || {
-                    let bridge_exe = crate::aether::native_turn::bridge_exe().ok();
-                    assistant_ref.prewarm_active_cli(
-                        |engine| aether.default_native_system(engine),
-                        bridge_exe,
-                    );
-                });
-            }
-            Panel::open(chat)
+            // Open the panel BEFORE spawning CLI prewarm so `enable_launch_selection()`, `set_console_events()`,
+            // and `show_current()` have already configured `aether.default_native_system(engine)` to match Turn 1.
+            let panel = Panel::open(chat);
+            panel.prewarm_active_cli();
+            panel
         });
     }
     let _ = session;
@@ -4261,7 +4253,13 @@ where
             Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
             Action::ModalMove(dir) => picker.step(*dir),
             // Another agent's tab of a launch choice; no other picker has tabs, so it does nothing there.
-            Action::ModalTab(forward) => { picker.switch_tab(*forward); }
+            Action::ModalTab(forward) => {
+                if picker.switch_tab(*forward) && picker.chosen_location() == provider::Location::VirtualMachine {
+                    if let (Some(id), Some(panel)) = (picker.launch_id(), panel.as_ref()) {
+                        panel.warm_cloud_launch(id, picker.launch_program());
+                    }
+                }
+            }
             // The filter of a launch choice (its families, its providers): it only narrows the rows, nothing is chosen.
             Action::ModalGroup(forward) => { picker.cycle_group(*forward); }
             Action::ModalChip(chip) => { picker.toggle_group(*chip); }
@@ -4540,7 +4538,7 @@ fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, roo
         // The worker can store the choice before it finishes: Esc stays with the picker until it has. Once the launch
         // itself starts, the picker goes and the chat shows it.
         if panel.choosing_launch() { return false; }
-        if panel.busy() || selection.as_ref().is_none_or(|s| s.id != open) {
+        if selection.as_ref().is_none_or(|s| s.id != open) || !panel.selection_ready(open) {
             state.close_modal();
             *picker = Picker::default();
             return true;
@@ -4548,8 +4546,8 @@ fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, roo
         if panel.note().is_some() && picker.len() != 0 {
             picker.answered(panel.note());
         }
-    } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
-        if let Some(selection) = selection {
+    } else if room && state.modal.is_none() && state.secret.is_none() && !panel.is_halting() && !panel.choosing_launch() {
+        if let Some(selection) = selection.filter(|s| panel.selection_ready(&s.id)) {
             *picker = Picker::for_launch(selection);
             picker.settle(std::time::Instant::now());
             state.modal = Some(Modal::Provider);

@@ -910,6 +910,25 @@ fn handoff_store_writes_no_commits_finish_for_zero_commit_git_repo() {
 
 #[cfg(test)]
 #[test]
+fn handoff_store_write_with_known_folder_reason_applies_classification_without_reprobing() {
+    let root = std::env::temp_dir().join(format!("aether-handoff-known-{}", uuid::Uuid::new_v4()));
+    let plain_dir = root.join("plain");
+    fs::create_dir_all(&plain_dir).unwrap();
+    let store = HandoffStore::new(root.join("agent-radar"));
+    let handoff = bare("Implementa mejoras");
+    // Known worktree classification (`Some(None)`) keeps branch finish even on a plain directory without running git.
+    let wt_path = store.write_with_folder_reason(&plain_dir, "aa11bb", &handoff, Some(None)).unwrap();
+    let wt_written = fs::read_to_string(&wt_path).unwrap();
+    assert!(wt_written.contains("RAMA LISTA PARA INTEGRAR"), "{wt_written}");
+    // Known folder classification (`Some(Some(FolderReason::NoCommits))`) writes folder finish directly.
+    let folder_path = store.write_with_folder_reason(&plain_dir, "cc22dd", &handoff, Some(Some(FolderReason::NoCommits))).unwrap();
+    let folder_written = fs::read_to_string(&folder_path).unwrap();
+    assert!(folder_written.contains(NO_COMMITS_FOLDER_FINISH) && folder_written.contains(TASK_DONE_INSTRUCTION), "{folder_written}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(test)]
+#[test]
 fn immutable_user_request_and_history_refusals_tell_model_not_to_retry() {
     let req_err = bare("Arregla esto").with_user_request("Usa token=ghp_123456789012345678901234567890123456").err().unwrap();
     assert!(req_err.starts_with(USER_REQUEST_REFUSAL_PREFIX), "{req_err}");
@@ -1017,6 +1036,18 @@ impl HandoffStore {
     /// Call only after approval. Invalid ids and destinations never create a file;
     /// an existing handoff is never opened for writing.
     pub(crate) fn write(&self, project: &Path, mission_id: &str, handoff: &Handoff) -> Result<PathBuf, String> {
+        self.write_with_folder_reason(project, mission_id, handoff, None)
+    }
+
+    /// Like [`write`], accepting an already-resolved folder classification (`Some(None)` for a verified Git worktree
+    /// mission, `Some(Some(reason))` for a folder mission) so approved dispatches do not spawn redundant `git` probes.
+    pub(crate) fn write_with_folder_reason(
+        &self,
+        project: &Path,
+        mission_id: &str,
+        handoff: &Handoff,
+        known_folder_reason: Option<Option<FolderReason>>,
+    ) -> Result<PathBuf, String> {
         let destination = self.path_for(mission_id)?;
         let problem = |_| "no se pudo guardar el handoff".to_owned();
         let base = &self.0;
@@ -1039,10 +1070,15 @@ impl HandoffStore {
         // with no commits yet is a folder mission and must not carry branch/commit instructions.
         let resolved = if handoff.folder_reason.is_some() {
             handoff.clone()
-        } else if let Some(reason) = crate::aether::dispatch::worktree::inspect_folder_git_state(&project) {
-            handoff.for_folder_with_reason(reason)
         } else {
-            handoff.clone()
+            let reason = match known_folder_reason {
+                Some(known) => known,
+                None => crate::aether::dispatch::worktree::inspect_folder_git_state(&project),
+            };
+            match reason {
+                Some(reason) => handoff.for_folder_with_reason(reason),
+                None => handoff.clone(),
+            }
         };
         let handoff = &resolved;
         let norm = |p: &Path| crate::assistant::norm(&p.to_string_lossy());

@@ -13,14 +13,73 @@ use crate::terminal::protocol::SessionInfo;
 /// Tests start with none, so no real file is read unless configured or seeded in memory.
 pub(crate) fn system_profiles() -> Vec<ProfileInfo> {
     #[cfg(test)] { Vec::new() }
-    #[cfg(not(test))] { crate::terminal::gentle_profiles::list_with_presets(&|key| std::env::var(key).ok()) }
+    #[cfg(not(test))]
+    {
+        cached_system_profiles()
+    }
 }
 
 /// The models each of those profiles gives its roles (`gentle_profiles::role_models`): what says which providers a profile
 /// really uses. Tests start with none, like `system_profiles`, so no real file is read.
 fn system_role_models() -> Vec<(String, Vec<String>)> {
     #[cfg(test)] { Vec::new() }
-    #[cfg(not(test))] { crate::terminal::gentle_profiles::role_models(&|key| std::env::var(key).ok()) }
+    #[cfg(not(test))]
+    {
+        cached_system_role_models()
+    }
+}
+
+#[cfg(not(test))]
+const SYSTEM_PROFILES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(not(test))]
+fn profiles_env_and_mtime_key() -> (Vec<Option<String>>, Option<(u64, u128)>) {
+    let env_key = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"]
+        .into_iter()
+        .map(|k| std::env::var(k).ok())
+        .collect::<Vec<_>>();
+    let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok());
+    let fingerprint = home.and_then(|h| {
+        let path = std::path::PathBuf::from(h).join(".gentle-ai").join("profiles.json");
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        Some((meta.len(), mtime))
+    });
+    (env_key, fingerprint)
+}
+
+#[cfg(not(test))]
+fn cached_system_profiles() -> Vec<ProfileInfo> {
+    type Key = (Vec<Option<String>>, Option<(u64, u128)>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Key, Vec<ProfileInfo>)>>> = std::sync::OnceLock::new();
+    let key = profiles_env_and_mtime_key();
+    let now = std::time::Instant::now();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((at, ref cached_key, ref profiles)) = *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+        if *cached_key == key && now.saturating_duration_since(at) < SYSTEM_PROFILES_TTL {
+            return profiles.clone();
+        }
+    }
+    let fresh = crate::terminal::gentle_profiles::list_with_presets(&|k| std::env::var(k).ok());
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, key, fresh.clone()));
+    fresh
+}
+
+#[cfg(not(test))]
+fn cached_system_role_models() -> Vec<(String, Vec<String>)> {
+    type Key = (Vec<Option<String>>, Option<(u64, u128)>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Key, Vec<(String, Vec<String>)>)>>> = std::sync::OnceLock::new();
+    let key = profiles_env_and_mtime_key();
+    let now = std::time::Instant::now();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((at, ref cached_key, ref roles)) = *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+        if *cached_key == key && now.saturating_duration_since(at) < SYSTEM_PROFILES_TTL {
+            return roles.clone();
+        }
+    }
+    let fresh = crate::terminal::gentle_profiles::role_models(&|k| std::env::var(k).ok());
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, key, fresh.clone()));
+    fresh
 }
 
 /// Terminals listed in one answer (alive ones first, then the newest), matching `global::MAX_GLOBAL_TARGETS`.
@@ -663,7 +722,7 @@ fn merge_tips_cache() -> &'static std::sync::Mutex<MergeTipsCache> {
     CACHE.get_or_init(|| std::sync::Mutex::new(MergeTipsCache::default()))
 }
 
-fn read_small_git_file(path: &std::path::Path) -> Option<String> {
+pub(in crate::aether::dispatch) fn read_small_git_file(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(path).ok()?.take(4097).read_to_string(&mut text).ok()?;
@@ -674,8 +733,69 @@ fn is_valid_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Reads `.git/config` up to 64 KB to confirm `core.bare != true`.
+/// Returns `Some(true)` if bare, `Some(false)` if confirmed non-bare (or no config file), or `None` if
+/// the config file is unreadable or exceeds 64 KB (fail-closed so the caller falls back to `git`).
+fn bare_git_config_status(common_dir: &std::path::Path) -> Option<bool> {
+    use std::io::Read;
+    const MAX_CONFIG_BYTES: usize = 64 * 1024;
+    let config_path = common_dir.join("config");
+    let file = match std::fs::File::open(&config_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let mut cfg = String::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64).read_to_string(&mut cfg).ok()?;
+    if cfg.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let mut in_core = false;
+    for line in cfg.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_core = trimmed.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if in_core {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("bare") && v.trim().eq_ignore_ascii_case("true") {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Resolves `(git_dir, common_dir)` directly from `root/.git` without walking up ancestors (zero spawns).
+/// Validates that the resolved git directories have `HEAD` and `objects/` and are not a bare repo config.
+pub(in crate::aether::dispatch) fn resolve_exact_git_dirs(root: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let marker = root.join(".git");
+    let meta = std::fs::symlink_metadata(&marker).ok()?;
+    let (git_dir, common_dir) = if meta.is_dir() {
+        (marker.clone(), marker)
+    } else if meta.is_file() {
+        let text = read_small_git_file(&marker)?;
+        let target = text.strip_prefix("gitdir: ")?.trim();
+        if target.is_empty() || target.replace('\\', "/").starts_with("//") { return None; }
+        let git_dir = root.join(target);
+        let common_dir = read_small_git_file(&git_dir.join("commondir"))
+            .filter(|c| !c.is_empty() && !c.replace('\\', "/").starts_with("//"))
+            .map(|c| git_dir.join(c))
+            .unwrap_or_else(|| git_dir.clone());
+        (git_dir, common_dir)
+    } else {
+        return None;
+    };
+    if !git_dir.join("HEAD").is_file() || !common_dir.join("objects").is_dir() || bare_git_config_status(&common_dir) != Some(false) {
+        return None;
+    }
+    Some((git_dir, common_dir))
+}
+
 /// Resolves `(git_dir, common_dir)` by walking up from `path` looking for a `.git` file or folder (zero spawns).
-fn resolve_git_dirs(path: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+pub(in crate::aether::dispatch) fn resolve_git_dirs(path: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let mut cur = Some(path);
     for _ in 0..16 {
         let dir = cur?;
@@ -702,10 +822,7 @@ fn resolve_git_dirs(path: &std::path::Path) -> Option<(std::path::PathBuf, std::
     None
 }
 
-/// Resolves `(Some(branch_short_name) or None if detached, full_head_oid)` directly from `.git/HEAD`,
-/// loose ref files, or `packed-refs` without spawning `git`.
-fn resolve_head_ref_and_oid(path: &std::path::Path) -> Option<(Option<String>, String)> {
-    let (git_dir, common_dir) = resolve_git_dirs(path)?;
+fn resolve_head_in_dirs(git_dir: &std::path::Path, common_dir: &std::path::Path) -> Option<(Option<String>, String)> {
     let head = read_small_git_file(&git_dir.join("HEAD"))?;
     if let Some(ref_name) = head.strip_prefix("ref: ").map(str::trim).filter(|r| !r.is_empty()) {
         if ref_name.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
@@ -719,6 +836,80 @@ fn resolve_head_ref_and_oid(path: &std::path::Path) -> Option<(Option<String>, S
         return Some((branch, oid));
     }
     is_valid_oid(&head).then_some((None, head))
+}
+
+/// Resolves `(Some(branch_short_name) or None if detached, full_head_oid)` directly from `root/.git`
+/// without walking up ancestors or spawning `git`.
+pub(in crate::aether::dispatch) fn resolve_exact_head_ref_and_oid(root: &std::path::Path) -> Option<(Option<String>, String)> {
+    let (git_dir, common_dir) = resolve_exact_git_dirs(root)?;
+    if common_dir.join("reftable").is_dir() {
+        return None;
+    }
+    resolve_head_in_dirs(&git_dir, &common_dir)
+}
+
+/// Resolves `refs/heads/<branch>` directly from `root/.git` without spawning `git`.
+/// Returns `Some(Some(oid))` if found, `Some(None)` if confirmed absent in files backend,
+/// or `None` if direct resolution cannot conclude (reftable, symref, oversized/unreadable `packed-refs`,
+/// or invalid `.git`, so the caller falls back to `git`).
+pub(in crate::aether::dispatch) fn resolve_branch_tip(root: &std::path::Path, branch: &str) -> Option<Option<String>> {
+    if branch.is_empty() || branch.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return None;
+    }
+    let (git_dir, common_dir) = resolve_exact_git_dirs(root)?;
+    if common_dir.join("reftable").is_dir() {
+        return None;
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    // If a loose ref file exists in either git_dir or common_dir, it MUST resolve to a direct OID;
+    // a symbolic ref (`ref: ...`) or unreadable/oversized file fails closed (`None`) to `git`.
+    for candidate in [git_dir.join(&ref_name), common_dir.join(&ref_name)] {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                let text = read_small_git_file(&candidate)?;
+                return is_valid_oid(&text).then_some(Some(text));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    lookup_packed_ref_exact(&common_dir.join("packed-refs"), &ref_name)
+}
+
+/// Resolves `(Some(branch_short_name) or None if detached, full_head_oid)` directly from `.git/HEAD`,
+/// loose ref files, or `packed-refs` without spawning `git`.
+pub(in crate::aether::dispatch) fn resolve_head_ref_and_oid(path: &std::path::Path) -> Option<(Option<String>, String)> {
+    let (git_dir, common_dir) = resolve_git_dirs(path)?;
+    resolve_head_in_dirs(&git_dir, &common_dir)
+}
+
+/// Exact `packed-refs` lookup: returns `Some(Some(oid))` if found, `Some(None)` if confirmed absent
+/// (file missing or completely scanned <= 4 MiB), or `None` if oversized/unreadable (fail-closed fallback).
+fn lookup_packed_ref_exact(packed_path: &std::path::Path, ref_name: &str) -> Option<Option<String>> {
+    use std::io::{BufRead, BufReader};
+    const MAX_PACKED_BYTES: u64 = 4 * 1024 * 1024;
+    let file = match std::fs::File::open(packed_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    if file.metadata().ok()?.len() > MAX_PACKED_BYTES {
+        return None;
+    }
+    let reader = BufReader::new(file);
+    for line in reader.lines() {
+        let line = line.ok()?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, name)) = trimmed.split_once(' ') {
+            if name.trim() == ref_name && is_valid_oid(oid) {
+                return Some(Some(oid.to_owned()));
+            }
+        }
+    }
+    Some(None)
 }
 
 fn lookup_packed_ref(packed_path: &std::path::Path, ref_name: &str) -> Option<String> {
