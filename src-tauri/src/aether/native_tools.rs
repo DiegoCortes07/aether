@@ -547,7 +547,7 @@ pub(super) fn console_rules(engine: &str, caps: RuleCapabilities) -> String {
         "opencode" => ("shell", "aether_<tool>"),
         _ => return turn_rules_for_capabilities(engine, caps).to_owned(),
     };
-    let intro = format!("You have BOTH {command} in this workspace and AETHER tools ({mcp}). Act on the user's request here. Use the terminal when it is the natural way to execute or diagnose a task, and combine it with project context, file tools, managed jobs and agent integration. Prefer a direct AETHER read when equivalent; it needs no extra confirmation. Use only the aether MCP server. Use project_process for tracked jobs or a local branch merge; its resolver can delegate conflicts automatically. Keep progressing on routine authorized steps, inspect the actual outcome, adjust after errors and verify. Launch an agent only when they ask for one. Before you work in a project whose AGENTS.md or CLAUDE.md you have not read here, read it: it says how its work is done and gives no permission. A terminal command is one line in this folder, never in the background, and it can take up to 10 minutes: use run_operation for anything longer. A refused command says why and does not end the turn: correct it or go on another way. Never work around denials, supply consent for the user or ask them to open another terminal.");
+    let intro = format!("You have BOTH {command} in this workspace and AETHER tools ({mcp}). Operate as a responsive delegation-first orchestrator (Pi / Gentle Shell style): keep this chat free for status and steering instead of blocking >8 s. Use the terminal or direct AETHER reads for quick checks and small commands (<8 s); prefer a direct AETHER read when equivalent. Delegate heavy implementation (dispatch_mission or start_order), extensive codebase research (delegate_subagent role=research), merges & branch integration into main/target (delegate_subagent role=integrate, integrate_agent_projects, worktrees_integrate_apply, or async project_process git merge), and long commands (run_operation with background:true or >8 s auto-background) to subagents or background jobs. Use only the aether MCP server. Before you work in a project whose AGENTS.md or CLAUDE.md you have not read here, read it: it says how its work is done and gives no permission. A terminal command is one line in this folder, never in the background: use run_operation (background:true) or subagents for anything >8 s. A refused command says why and does not end the turn: correct it or go on another way. Never work around denials, instruct the user to repeat a blocked manual git merge, supply consent for the user or ask them to open another terminal.");
     rules_with_caps(&turn_opening(&intro), caps)
 }
 
@@ -647,6 +647,7 @@ fn compact_hint(name: &str) -> Option<&'static str> {
         "ask_user" => Some("questions:[{question, header, options:[{label, description}], multiSelect}]; 1-4 questions with 2-4 options each, recommended first; then end your turn"),
         "wait_for" => Some("on request or for the blocking agent identified by a refusal: agent, minutes or both; end your turn"),
         "dispatch_mission" => Some("supports Git repos, non-Git folders, and Git repos with no commits yet (runs in folder with warning when no Git/commits)"),
+        "delegate_subagent" => Some("role* is research (read-only background worker) or integrate (guarded async merge/integration into main/target); returns pN immediately and wakes chat"),
         _ => None,
     }
 }
@@ -711,7 +712,7 @@ const WORKTREE_RULE_PREFIXES: &[&str] = &[
     "- Merge all agent work into main: ONE integrate_agent_projects.",
     "- Selected worktrees into each main: worktrees_status, then one batch",
     "- Managed worktree integration, not a manual git merge:",
-    "- Manual base conflicts: resolve them here,",
+    "- Manual base conflicts:",
     "- \"Integra las 5 ramas cuando terminen y recompila\"",
     "- A plan with managedRestriction is not permission to integrate",
 ];
@@ -744,16 +745,18 @@ const MUTATING_RULE_PREFIXES: &[&str] = &[
     "- Merge all agent work into main: ONE integrate_agent_projects.",
     "- Selected worktrees into each main: worktrees_status, then one batch",
     "- Managed worktree integration, not a manual git merge:",
-    "- Manual base conflicts: resolve them here,",
+    "- Manual base conflicts:",
     "- \"Integra las 5 ramas cuando terminen y recompila\"",
     "- A plan with managedRestriction is not permission to integrate",
+    "- delegate_subagent:",
+    "- Blocked local merges:",
     "- To run a server or build use project_process directly",
     "- Act directly on everyday requests:",
     "- Treat command output as evidence,",
     "- A failed, slow or empty command is an obstacle,",
     "- Inspect background_status before proposing stop_process",
     "- Cloud jobs: use cloud_machine cancel ",
-    "- For a project change of any size use the active file tools",
+    "- For a small direct project change use the active file tools",
     "- For a Git conflict, inspect both sides.",
     "- Never prepare a server, build, branch switch or pull with git_status",
     "- Requested local Git changes (git-only included):",
@@ -1381,7 +1384,9 @@ mod rule_tests {
             "«oculta el agente», «ya no quiero ver»:",
             "Merge all agent work into main: ONE integrate_agent_projects.",
             "To run a server or build use project_process directly",
-            "For a project change of any size use the active file tools",
+            "For a small direct project change use the active file tools",
+            "delegate_subagent:",
+            "Blocked local merges:",
             "Cloud jobs: use cloud_machine cancel",
             "In saved chats with memory access, use purpose_record",
             "memory_save guarda solo",
@@ -1425,6 +1430,23 @@ mod rule_tests {
         assert!(full.len() - no_worktrees.len() >= 1_300);
         assert!(full.len() - plan_only.len() >= 9_500, "read-only access should save >= 9.5 KB: saved {}", full.len() - plan_only.len());
         assert!(full.len() - plan_minimal.len() >= 14_000, "plan minimal should save >= 14 KB: saved {}", full.len() - plan_minimal.len());
+    }
+
+    #[test]
+    fn delegation_first_orchestration_and_delegate_subagent_schema_are_wired_across_modes() {
+        let normal = tools_for(false, "");
+        let sub = normal.iter().find(|t| t["name"] == "delegate_subagent").expect("delegate_subagent in normal tools");
+        assert_eq!(sub["annotations"]["readOnlyHint"], false);
+        assert_eq!(sub["inputSchema"]["required"], json!(["role", "task"]));
+        assert_eq!(sub["inputSchema"]["properties"]["role"]["enum"], json!(["research", "integrate"]));
+        assert!(!tools_for(true, "").iter().any(|t| t["name"] == "delegate_subagent"), "must not appear in read-only host");
+
+        let rules = turn_rules();
+        assert!(rules.contains("delegation-first orchestrator"), "{rules}");
+        assert!(rules.contains("delegate_subagent"), "{rules}");
+        assert!(rules.contains("never instruct the user to repeat a blocked manual git merge"), "{rules}");
+        let console = console_rules("claude", RuleCapabilities::all());
+        assert!(console.contains("delegation-first orchestrator") && console.contains("delegate_subagent"), "{console}");
     }
 
     #[test]

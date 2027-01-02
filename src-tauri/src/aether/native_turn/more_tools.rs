@@ -40,10 +40,10 @@ impl Focus {
                 if picker_active && name == "recommend_agent" {
                     return false;
                 }
-                matches!(name, "recommend_agent" | "dispatch_mission" | "start_agent" | "message_agent"
+                matches!(name, "recommend_agent" | "dispatch_mission" | "start_agent" | "message_agent" | "delegate_subagent"
                     | "batch_actions" | "mission_status" | "mission_handoff" | "add_root" | "start_order" | "dispatch_pipeline")
             }
-            Self::Command => matches!(name, "run_operation" | "project_process" | "run_command" | "stop_process"
+            Self::Command => matches!(name, "run_operation" | "project_process" | "run_command" | "stop_process" | "delegate_subagent"
                 | "git" | "git_status" | "pc_status" | "search" | "read_file" | "list_dir" | "add_root"),
             Self::Stop => matches!(name, "agent_status" | "mission_status"),
         }
@@ -71,7 +71,7 @@ pub(super) struct Group {
 static GROUPS: [Group; 10] = [
     Group { name: "encargos", about: "agentes que trabajan solos hasta dejar todo junto, comprobado y en su rama; ver y cambiar los que siguen", base: &[] },
     Group { name: "integracion", about: "integrar las ramas y los worktrees de los agentes, resolver sus conflictos y programar integraciones",
-        base: &["worktrees_integrate_plan", "worktrees_integrate_apply", "resolve_worktree_conflicts", "integrate_agent_projects",
+        base: &["delegate_subagent", "worktrees_integrate_plan", "worktrees_integrate_apply", "resolve_worktree_conflicts", "integrate_agent_projects",
             "agent_integration_status", "schedule_worktree_integration", "list_scheduled_integrations", "cancel_scheduled_integration"] },
     Group { name: "misiones", about: "preguntar al agente de una misión, ver lo que dejó pendiente y pasar su trabajo", base: &["ask_mission_agent", "mission_followups", "mission_handoff"] },
     Group { name: "ocultos", about: "ver los agentes ocultos y volver a mostrarlos", base: &["unhide_agent", "hidden_agents"] },

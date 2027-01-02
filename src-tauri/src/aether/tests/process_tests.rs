@@ -955,3 +955,39 @@ fn blocked_merge_after_approval_surfaces_non_retry_manual_merge_receipt() {
         && followup.contains("do not force, blindly repeat, or instruct the user to repeat a blocked manual `git merge`"),
         "{followup}");
 }
+
+#[test]
+fn approved_local_merge_in_terminal_runs_asynchronously_without_blocking_chat_and_wakes_on_completion() {
+    let (r, repo) = isolated_git_chat("git merge reports");
+    let _console = in_terminal(&r);
+    let path = &repo.repo;
+    r.memory.cloud_enable_for_test(path);
+    fixture_git(path, &["config", "core.autocrlf", "false"]);
+    std::fs::write(path.join("extensions.txt"), "plugins\n").unwrap();
+    fixture_git(path, &["add", "--", "extensions.txt"]);
+    fixture_git(path, &["commit", "-m", "base text"]);
+    fixture_git(path, &["switch", "-c", "reports"]);
+    std::fs::write(path.join("extensions.txt"), "plugins\nreports\n").unwrap();
+    fixture_git(path, &["add", "--", "extensions.txt"]);
+    fixture_git(path, &["commit", "-m", "add reports"]);
+    let incoming = fixture_git(path, &["rev-parse", "HEAD"]);
+    fixture_git(path, &["switch", "main"]);
+    std::fs::write(path.join("extensions.txt"), "plugins\nanalytics\n").unwrap();
+    fixture_git(path, &["commit", "-am", "local text"]);
+    let before = fixture_git(path, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.root.join("fixture.system"),
+        "[filter \"lfs\"]\nclean = false\nsmudge = false\nprocess = false\nrequired = true\n").unwrap();
+
+    r.seq.replies.lock().unwrap().push_back(r#"{"replacement":"analytics\nreports\n"}"#.into());
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"Fusión en segundo plano completada."}"#.into());
+
+    let ask = r.aether.say("Fusiona la rama reports en main").unwrap().reply;
+    assert!(ask.contains("git merge reports"), "{ask}");
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.contains("en segundo plano") && started.contains("/kill p1"), "{started}");
+    // Main turn is free immediately; wait for the background merge worker to complete and wake Aether.
+    until("async merge did not finish and wake", || r.aether.process_indicator().is_none() && r.aether.wake_due());
+    assert_eq!(fixture_git(path, &["show", "-s", "--format=%P", "HEAD"]), format!("{before} {incoming}"));
+    assert_eq!(fixture_git(path, &["show", "HEAD:extensions.txt"]), "plugins\nanalytics\nreports");
+    assert!(fixture_git(path, &["status", "--porcelain"]).is_empty());
+}

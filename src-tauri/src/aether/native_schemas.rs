@@ -456,7 +456,7 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("name", text("Program name that pc_status gives for that pid")),
         ]),
         "pc_status" => ("This PC live metrics (rendimiento, CPU, RAM, disks, processes; never run_operation).", &[], vec![]),
-        "run_operation" => ("Run a local command (up to 30 min; >20 s runs in background). Never use for PC metrics (use pc_status) or stopping agents.", &["command"], vec![
+        "run_operation" => ("Run a local command (up to 30 min; >8 s runs in background). Never use for PC metrics (use pc_status) or stopping agents.", &["command"], vec![
             ("command", text(if cfg!(windows) {
                 "Windows PowerShell 5.1 (no '&&', use ';'), non-interactive; 1 line in supervised mode"
             } else {
@@ -466,7 +466,14 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("purpose", text("Short intended effect")),
             ("background", flag("Do not wait for its end")),
         ]),
-        "run_command" => ("Run a requested project check; one longer than 20 s goes on and brings you back. Default limit: 10 min. For longer checks, use run_operation (30 min), or verify.quick/verify.full with the project's timeoutSecs per step.", &["folder", "command"], vec![
+        "delegate_subagent" => ("Offload deep read-only research or guarded branch integration into main/target without blocking the chat turn.", &["role", "task"], vec![
+            ("role", one_of(&["research", "integrate"], "research: strictly read-only background worker returning pN; integrate: guarded async merge/integration into main or target")),
+            ("task", text("Concrete research question or integration objective (<=4000 chars)")),
+            ("folder", text("Absolute repo path under roots (required for integrate unless a single Git root exists; optional for research)")),
+            ("branches", list(text("Local branch name"), "Optional explicit local branches to integrate (integrate role)")),
+            ("target", text("Optional target branch such as main or develop (integrate role)")),
+        ]),
+        "run_command" => ("Run a requested project check; one longer than 8 s goes on and brings you back. Default limit: 10 min. For longer checks, use run_operation (30 min), or verify.quick/verify.full with the project's timeoutSecs per step.", &["folder", "command"], vec![
             ("folder", text(REPOSITORY)),
             ("command", text("verify.quick, verify.full, allowed check, or build (git-only local once)")),
         ]),

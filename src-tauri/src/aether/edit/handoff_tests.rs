@@ -852,3 +852,19 @@ fn agent_web_research_standalone_prompt_keeps_completion_last_and_no_task_empty(
     let too_long = "Busca en internet ".to_owned() + &"x".repeat(crate::aether::FIRST_TASK_CHARS);
     assert_eq!(with_task_done_instruction(too_long.clone()), too_long, "the task is not dropped or shortened when the established cap cannot fit its completion marker");
 }
+
+#[test]
+fn integration_handoff_replaces_do_not_integrate_finish_and_stays_policy_clean() {
+    let base = handoff(HandoffBrief { objective: "Integra las ramas feature/a y feature/b en main".into(), ..Default::default() });
+    assert!(base.markdown().contains("No integres la rama ni publiques nada"), "default finish stays unchanged");
+
+    let integrated = base.with_integration_target("main");
+    let md = integrated.markdown();
+    assert!(!md.contains("No integres la rama ni publiques nada"), "integration handoff must not contradict integration goal: {md}");
+    assert!(md.contains("INTEGRACIÓN LISTA (main): sí") && md.contains("No publiques nada fuera del repositorio local"), "{md}");
+    assert_eq!(danger(md), Danger::None, "integration finish words must never trigger policy danger");
+
+    let git_only_integrated = integrated.with_git_only();
+    assert!(git_only_integrated.markdown().contains(crate::aether::cloud_policy::MISSION_INSTRUCTION));
+    assert!(git_only_integrated.markdown().contains("INTEGRACIÓN LISTA (main): sí"));
+}

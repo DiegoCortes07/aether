@@ -10,8 +10,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{atomic::Ordering, Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// How long a call waits for the end of what it started.
-pub(super) const PATIENCE: Duration = Duration::from_secs(20);
+/// How long a call waits for the end of what it started before detaching to background so the chat stays responsive.
+pub(super) const PATIENCE: Duration = Duration::from_secs(8);
 /// How long it goes on waiting for a job that was cut with its turn.
 const TEARDOWN: Duration = Duration::from_secs(5);
 /// How often it looks at its turn meanwhile.
@@ -168,6 +168,44 @@ impl Aether {
             Aether::arrive(&engine, &sink, &memory, &origin, news, (!stopped).then_some(output.as_str()));
         }).map_err(|_| "no pude abrir el hilo del trabajo; no se ejecutó nada".to_owned())?;
         Ok(opened)
+    }
+
+    /// Spawns a non-blocking tracked background job immediately without blocking on `PATIENCE`.
+    /// Streams output via `exec::followed(&task.live, ...)` and wakes Aether on completion via `Aether::arrive`.
+    pub(in crate::aether) fn spawn_background_job<W: Work>(
+        &self,
+        kind: Kind,
+        op_kind: &str,
+        title: String,
+        folder: String,
+        mut work: W,
+    ) -> Result<String, String> {
+        let task = self.processes.register_for(kind, title.clone(), None, self.conversation_key())?;
+        if task.stopping() || self.stop.load(Ordering::SeqCst) || self.read_only_host() {
+            return Err("Inicio cancelado.".into());
+        }
+        let id = task.id().to_owned();
+        let origin = self.origin().project_job();
+        let ticket = self.background.list(op_kind, &folder, &title, crate::collector::now_ms(), origin.chat_id());
+        ticket.step(&id);
+        let engine = self.me.get().cloned().unwrap_or_default();
+        let sink = self.sink.clone();
+        let memory = self.assistant.memory();
+        let thread_id = id.clone();
+        std::thread::Builder::new().name(format!("aether-{thread_id}")).spawn(move || {
+            let end = catch_unwind(AssertUnwindSafe(|| exec::followed(&task.live, || work.run(&task))))
+                .unwrap_or_else(|_| Err("se interrumpió por un error de Aether".into()));
+            let (_, state) = work.state(&end);
+            task.ended(&state, origin.chat_id());
+            let (job_id, news, stopped) = (task.id().to_owned(), format!("{} · {} · {state}", task.id(), task.title), task.stopping());
+            drop(task);
+            drop(ticket);
+            let output = work.tell(&job_id, engine.upgrade().as_deref(), end);
+            if let Some(memory) = memory {
+                Aether::arrive(&engine, &sink, &memory, &origin, news, (!stopped).then_some(output.as_str()));
+            }
+        }).map_err(|_| "no pude abrir el hilo del subagente; no se ejecutó nada".to_owned())?;
+        Ok(id)
     }
 }
 
