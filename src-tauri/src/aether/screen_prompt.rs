@@ -11,7 +11,7 @@ use crate::terminal::protocol::SessionInfo;
 /// Lines of the screen's end looked at: a prompt is drawn at the bottom.
 const LAST_LINES: usize = 20;
 /// Words a question to the user is drawn with (lowercase, without spaces), and a «Yes» answers.
-const ASKS: [&str; 11] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust",
+const ASKS: [&str; 12] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust", "doyoutrustthefilesinthisfolder",
     // Codex's.
     "wouldyouliketorunthefollowingcommand", "wouldyouliketomakethefollowingedits", "wouldyouliketograntthesepermissions", "doyouwanttoapprovenetworkaccess"];
 /// The ones with options of their own, where a «yes» is only something an agent wrote: Codex's, and Claude Code's for the
@@ -58,21 +58,73 @@ const OPTION_CHARS: usize = 48;
 /// The keys OpenCode draws after its options, in their same row.
 const KEYS: [&str; 3] = ["ctrl+", "⇆", "enterconfirm"];
 
+/// Diff lines, source listings, comments and test runner rows often mention `allow`/`deny` without being a modal.
+fn looks_like_code_or_log(raw: &str) -> bool {
+    let t = raw.trim_start();
+    if t.is_empty() { return false; }
+    if t.starts_with("@@") || t.starts_with("+++") || t.starts_with("---") || t.starts_with('+')
+        || t.starts_with("//") || t.starts_with("/*") || t.starts_with("* ")
+        || t.starts_with("test ") || t.starts_with("fn ") || t.starts_with("pub ")
+        || t.starts_with("let ") || t.starts_with("const ") || t.starts_with("use ")
+        || t.starts_with("assert") || t.starts_with("error[") || t.starts_with("warning:")
+    {
+        return true;
+    }
+    if let Some((num, rest)) = t.split_once(['|', '│']) {
+        let num = num.trim();
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+            return true;
+        }
+    }
+    t.contains("::") || t.contains("=>") || t.contains("->") || t.contains(';') || t.contains('{') || t.contains('}')
+}
+
 /// An approval drawn another way: one of [`APPROVAL`], or an «allow» option next to a «deny» or «reject» one.
 fn approval(tail: &[String]) -> Option<String> {
     let flats: Vec<String> = tail.iter().map(|l| flat(l)).collect();
-    let option = |f: &String, words: [&str; 2]| {
+    let code: Vec<bool> = tail.iter().map(|l| looks_like_code_or_log(l)).collect();
+    let option = |i: usize, words: [&str; 2]| {
+        if code[i] { return false; }
+        let f = &flats[i];
         let options = &f[..KEYS.iter().filter_map(|key| f.find(key)).min().unwrap_or(f.len())];
         options.chars().count() <= OPTION_CHARS && words.iter().any(|w| options.contains(w))
     };
-    let at = flats.iter().rposition(|f| APPROVAL.iter().any(|a| f.contains(a)))
+    let at = flats.iter().enumerate().rev()
+        .find_map(|(i, f)| (!code[i] && APPROVAL.iter().any(|a| f.contains(a))).then_some(i))
         .or_else(|| {
-            let deny = flats.iter().rposition(|f| option(f, ["deny", "reject"]))?;
-            flats[..=deny].iter().rposition(|f| option(f, ["allow", "approve"])).filter(|a| deny - a <= 4)
+            let deny = (0..flats.len()).rev().find(|&i| option(i, ["deny", "reject"]))?;
+            (0..=deny).rev().find(|&i| option(i, ["allow", "approve"])).filter(|a| deny - a <= 4)
         })?;
     let from = at.saturating_sub(2);
     let text: Vec<String> = tail[from..(at + 2).min(tail.len())].iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
     Some(crate::assistant::clean(&text.join(" · "), 240))
+}
+
+/// Whether the agent's last chat message immediately above an idle composer asks the user an explicit question
+/// (for broadcasts, so an unrelated broadcast message does not accidentally answer it). Never matches bare
+/// onboarding keywords such as `login`, `api key`, `trust` or `allow`.
+pub(super) fn open_chat_question(program: &str, shown: &[String]) -> bool {
+    let Some(composer) = super::first_task::composer_slice(program, shown) else { return false };
+    let above_len = shown.len().saturating_sub(composer.len());
+    let is_chrome = |line: &str| {
+        let t = line.trim();
+        t.is_empty() || t.chars().all(|c| matches!(c, '─' | '━' | '│' | '┃' | '╭' | '╮' | '╰' | '╯' | ' '))
+    };
+    let recent: Vec<&str> = shown[..above_len].iter().rev()
+        .map(String::as_str)
+        .filter(|line| !is_chrome(line))
+        .take(6)
+        .filter(|line| !looks_like_code_or_log(line))
+        .collect();
+    const ASKING: [&str; 15] = [
+        "do you want", "would you like", "should i ", "want me to", "shall i ",
+        "which option", "how would you like",
+        "¿quieres", "¿deseas", "¿prefieres", "¿te gustaría", "¿lo hago", "¿sigo", "¿continúo", "¿procedo",
+    ];
+    recent.iter().any(|line| {
+        let lower = line.to_lowercase();
+        lower.contains('?') && ASKING.iter().any(|phrase| lower.contains(phrase))
+    })
 }
 
 #[cfg(test)]
@@ -152,5 +204,17 @@ mod tests {
         let mut old = lines("Do you want to proceed?\n❯ 1. Yes");
         old.extend((0..30).map(|n| format!("● Write(f{n}.js)")));
         assert!(question(&old).is_none());
+    }
+
+    #[test]
+    fn code_diffs_and_auth_test_logs_with_allow_and_deny_are_not_approval_modals() {
+        for output in [
+            "+  fn allow_login(req: &Req) -> bool {\n+  fn deny_login(req: &Req) -> bool {",
+            "  42 | allow_token(&session);\n  43 | deny_token(&session);",
+            "test auth::allow_session ... ok\ntest auth::deny_expired ... ok",
+            "// allow valid api key, deny revoked token\nconst MODE = \"(y/n)\";",
+        ] {
+            assert!(question(&lines(output)).is_none(), "false positive on code/log:\n{output}");
+        }
     }
 }

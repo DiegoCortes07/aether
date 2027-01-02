@@ -258,10 +258,18 @@ impl Aether {
         let folder = guarded(&target.cwd, &Access { roots: self.roots(), seen: vec![] }, true).ok()?;
         self.mission_repo_allowed(&folder).ok()?;
         if crate::assistant::actions::under_root(&target.cwd, &self.roots()).is_none() { return None; }
-        // Its question can be in the transcript or only drawn in place: with either, the user confirms first.
+        // Only a genuinely still terminal showing an interactive prompt falls back to confirmation; never scan raw
+        // scrollback with startup heuristics while the agent is actively working.
         let host = list.iter().find(|s| s.id == target.hosted_id)?;
-        let read = [term.tail(&target.hosted_id, 30).ok()?, super::super::screen_prompt::lines_now(&*term, host)];
-        if read.iter().any(|lines| crate::aether::looks_like_question(lines)) { return None; }
+        if super::global::terminal_still(host) {
+            let shown = super::super::screen_prompt::shown_now(&*term, host);
+            let input = super::super::first_task::current_input(&host.program, &shown);
+            if super::super::screen_prompt::question(input).is_some()
+                || super::super::live_wait::detect(&host.program, &shown).is_some()
+            {
+                return None;
+            }
+        }
         let raw = RawProposal {
             title: "Mensaje a un agente".into(), target_session: target.reference, action: "term_write".into(),
             payload: text, explanation: "Instrucción local explícita del usuario".into(), launch: Default::default(),

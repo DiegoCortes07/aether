@@ -203,6 +203,14 @@ fn waiting_state_map(events: &[crate::model::AgentEvent]) -> HashMap<String, &'s
         .collect()
 }
 
+/// Minimum terminal silence before heuristic PTY prompt detection can block a follow-up message.
+/// Aligned with `first_task::BUSY_IDLE_MS`: a terminal actively streaming output is working, not frozen on a modal.
+pub(super) const MIN_PROMPT_IDLE_MS: u64 = 700;
+
+pub(super) fn terminal_still(session: &SessionInfo) -> bool {
+    session.idle_ms.is_none_or(|ms| ms >= MIN_PROMPT_IDLE_MS)
+}
+
 fn waiting_reason(
     session: &SessionInfo,
     owner: Option<&ExpectedOwner>,
@@ -225,6 +233,9 @@ fn waiting_reason(
             });
         }
     }
+    if !terminal_still(session) {
+        return None;
+    }
     let shown = crate::aether::screen_prompt::shown_now(term, session);
     if let Some(question) = crate::aether::screen_prompt::question(crate::aether::first_task::current_input(&session.program, &shown)) {
         return Some(format!("esperando respuesta del usuario ({})", clean(&question, 120)));
@@ -232,22 +243,21 @@ fn waiting_reason(
     if let Some(prompt) = crate::aether::live_wait::detect(&session.program, &shown) {
         return Some(format!("posible {} pendiente en pantalla", prompt.need.label()));
     }
-    // What it asked in its chat stays above its input: the message would be the answer.
-    crate::aether::looks_like_question(&shown).then(|| "esperando permiso o pregunta en pantalla".into())
+    // Only an explicit open chat question above an idle composer blocks a broadcast (never startup prose heuristics).
+    crate::aether::screen_prompt::open_chat_question(&session.program, &shown)
+        .then(|| "esperando permiso o pregunta en pantalla".into())
 }
 
 /// The prompt of its own `session` shows now, that a text and its Enter would answer. What it only wrote in its chat is not
 /// one: its input is free, and a message to one agent is often the answer to that.
 fn own_prompt(session: &SessionInfo, owner: Option<&ExpectedOwner>, waiting_perm: &[String], term: &dyn Terminals) -> Option<String> {
-    use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
     if owner.is_some_and(|o| waiting_perm.contains(&o.session_id)) { return Some("espera un permiso".into()); }
+    if !terminal_still(session) { return None; }
     let shown = crate::aether::screen_prompt::shown_now(term, session);
     let input = crate::aether::first_task::current_input(&session.program, &shown);
     if let Some(question) = crate::aether::screen_prompt::question(input) { return Some(format!("pregunta «{}»", clean(&question, 120))); }
     if let Some(prompt) = crate::aether::live_wait::detect(&session.program, &shown) { return Some(format!("espera {}", prompt.need.label())); }
-    // Only where the input is told apart from the chat above it: elsewhere these words are also an agent's own prose.
-    (matches!(session.program.as_str(), PROGRAM_CLAUDE | PROGRAM_CODEX | PROGRAM_AGY) && crate::aether::looks_like_question(input))
-        .then(|| "muestra una pregunta en pantalla".into())
+    None
 }
 
 impl Aether {

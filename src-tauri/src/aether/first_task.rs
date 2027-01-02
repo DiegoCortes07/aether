@@ -40,20 +40,36 @@ const MAX_PRESSES: usize = 8;
 /// task typed there is all the line holds, and no option of a dialog reads like that. Without it a folded task left no
 /// composer to find, and the whole screen was judged again (2026-12-19).
 pub(super) fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [String] {
+    composer_slice(program, screen).unwrap_or(screen)
+}
+
+/// The tail of `screen` starting at the agent's own composer line, or `None` when no recognizable composer is drawn
+/// (for instance while the agent is streaming tool output mid-turn).
+pub(super) fn composer_slice<'a>(program: &str, screen: &'a [String]) -> Option<&'a [String]> {
     use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
     let at = screen.iter().enumerate().rev().find_map(|(i, line)| {
         let line = line.trim().trim_matches('│').trim();
-        let footer = || screen[i + 1..].iter().take(4).any(|line| line.trim().starts_with("? for shortcuts"));
+        let footer = || screen[i + 1..].iter().take(4).any(|l| {
+            let t = l.trim();
+            t.starts_with("? for shortcuts")
+                || t.contains("for shortcuts")
+                || t.contains("ctrl+c to exit")
+                || t.contains("shift+tab to cycle")
+                || t.contains("bypass permissions on")
+        });
         // The transcript drops cursor moves, so the marker can arrive with its spaces gone.
         let folded = || line.strip_prefix(['❯', '>']).is_some_and(|rest| squeeze(rest).to_lowercase().starts_with("[pastedtext#"));
+        let menu_option = |rest: &str| rest.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit());
         match program {
-            PROGRAM_CLAUDE if line == "❯" || folded() => Some(i),
-            PROGRAM_CODEX if line == "›" || (line.starts_with("› ") && footer()) => Some(i),
-            PROGRAM_AGY if line == ">" => Some(i),
+            PROGRAM_CLAUDE if line == "❯" || folded()
+                || (line.starts_with("❯ ") && !menu_option(&line["❯".len()..]) && footer()) => Some(i),
+            PROGRAM_CODEX if line == "›" || (line.starts_with("› ") && !menu_option(&line["›".len()..]) && footer()) => Some(i),
+            PROGRAM_AGY if line == ">" || folded()
+                || (line.starts_with("> ") && !menu_option(&line[1..]) && footer()) => Some(i),
             _ => None,
         }
     });
-    at.map_or(screen, |i| &screen[i..])
+    at.map(|i| &screen[i..])
 }
 
 pub(super) fn asks_now(program: &str, screen: &[String]) -> bool {
@@ -635,5 +651,18 @@ mod tests {
         }
         assert!(Delivery::Sent.report("codex").contains("aún no veo actividad suya"));
         assert!(Delivery::Refused.report("gentle-shell").contains("quedó en su editor"));
+    }
+
+    #[test]
+    fn composer_slice_recognizes_placeholder_composers_and_returns_none_while_streaming() {
+        let agy_idle = lines(&["Fixed login token verification.", "", "> Auto mode: edits & safe commands", "  ctrl+c to exit"]);
+        assert_eq!(composer_slice("agy", &agy_idle).unwrap()[0], "> Auto mode: edits & safe commands");
+        let claude_idle = lines(&["Fixed login flow.", "❯ Try \"run tests\"", "  ? for shortcuts"]);
+        assert_eq!(composer_slice("claude", &claude_idle).unwrap()[0], "❯ Try \"run tests\"");
+        let streaming = lines(&["● Editing src/auth/login.rs", "+ fn allow_login() {}", "+ fn deny_login() {}"]);
+        assert!(composer_slice("claude", &streaming).is_none());
+        assert!(composer_slice("agy", &streaming).is_none());
+        let menu = lines(&["Do you trust this folder?", "❯ 1. Yes, proceed", "  2. No, exit", "  ? for shortcuts"]);
+        assert!(composer_slice("claude", &menu).is_none(), "a numbered menu option is never a composer");
     }
 }

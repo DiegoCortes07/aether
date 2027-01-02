@@ -760,3 +760,52 @@ fn read_only_host_refuses_model_global_actions_while_allowing_typed_send_all_and
     let done_stop = r.aether.say("sí").unwrap().reply;
     assert!(done_stop.contains("2 detenidos, 0 omitidos, 0 fallidos"), "{done_stop}");
 }
+
+#[test]
+fn active_auth_agent_printing_login_or_allow_code_is_not_blocked_while_real_idle_prompts_still_block() {
+    // Bug #3 regression: an authentication agent printing login/sign-in/api-key/allow/deny code must still accept
+    // follow-up findings (both while actively streaming and when idle without a real modal).
+    let mut active_auth = live_session("auth1", "claude", r"C:\work\auth", 1);
+    active_auth.idle_ms = Some(150);
+    let mut idle_auth = live_session("auth2", "agy", r"C:\work\auth-agy", 2);
+    idle_auth.idle_ms = Some(3_000);
+    let mut real_modal = live_session("wait1", "agy", r"C:\work\wait-agy", 3);
+    real_modal.idle_ms = Some(3_000);
+
+    let r = rig(vec![active_auth, idle_auth, real_modal]);
+    let auth_output = vec![
+        "● Editing src/auth/login.rs".into(),
+        "+  // sign in with api key and trust store".into(),
+        "+  fn allow_login() -> bool { true }".into(),
+        "+  fn deny_login() -> bool { false }".into(),
+        "Please select login provider or choose theme in test fixture".into(),
+    ];
+    let agy_modal: Vec<String> = include_str!("../../../tests/fixtures/pty_wait/agy-approval.txt")
+        .lines().map(str::to_owned).collect();
+
+    r.host.screens.lock().unwrap().insert("auth1".into(), auth_output.clone());
+    r.host.screens.lock().unwrap().insert("auth2".into(), auth_output);
+    r.host.screens.lock().unwrap().insert("wait1".into(), agy_modal);
+
+    // Single-target `may_type` / `message_agent` delivers to active and idle auth agents, but blocks on real modal.
+    assert!(r.aether.may_type("t-auth1").is_ok(), "active auth agent must not be blocked");
+    assert!(r.aether.may_type("t-auth2").is_ok(), "idle auth agent with auth prose/code must not be blocked");
+    let blocked = r.aether.may_type("t-wait1").err().expect("idle real AGY approval modal must still block");
+    assert!(blocked.contains("no escribí nada"), "{blocked}");
+
+    // Broadcast also delivers to auth1 and auth2 while omitting wait1.
+    r.model(&[
+        call_json("message_agent", serde_json::json!({
+            "target": "all",
+            "instruction": { "objective": "Hallazgo de autenticación: revisar expiración de token." }
+        })),
+        r#"{"say":"Listo."}"#.into(),
+    ]);
+    r.aether.say("envía el hallazgo a todos los agentes").unwrap();
+    let done = r.aether.say("sí").unwrap().reply;
+    let log = r.host.log.lock().unwrap().clone();
+    assert!(log.iter().any(|l| l.starts_with("auth1:")), "auth1 must receive finding: {log:?}");
+    assert!(log.iter().any(|l| l.starts_with("auth2:")), "auth2 must receive finding: {log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("wait1:")), "wait1 modal must not be overwritten: {log:?}");
+    assert!(done.contains("2 entregados, 1 omitido, 0 fallidos"), "{done}");
+}
