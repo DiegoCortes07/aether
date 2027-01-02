@@ -198,13 +198,13 @@ fn an_agent_without_changes_or_without_success_leaves_no_branch() {
     assert!(settled(&db, &r));
 
     *cloud.states.borrow_mut() = vec![(0, "running")];
-    *cloud.answer.borrow_mut() = concat!("API Error: 401 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz");
+    *cloud.answer.borrow_mut() = concat!("API Error: 500 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz");
     let r = finish(&cloud, &mut db, &Work::agent(None, "Mira otra vez").unwrap(), "failed");
     let report = tell(&cloud, &db, &r, false);
-    assert!(!report.ok && report.text.contains("falló tras") && report.text.contains("Error que dio: «API Error: 401"), "{}", report.text);
+    assert!(!report.ok && report.text.contains("falló tras") && report.text.contains("Error que dio: «API Error: 500"), "{}", report.text);
     assert!(!report.text.contains("sk-proj-abc") && !report.text.contains("No pude leer el motivo"), "{}", report.text);
     let output = report.output.unwrap();
-    assert!(output.starts_with("API Error: 401 · clave ") && !output.contains("sk-proj-abc"), "{output}");
+    assert!(output.starts_with("API Error: 500 · clave ") && !output.contains("sk-proj-abc"), "{output}");
     assert_eq!(git(&cloud.pc, &["branch", "--list"]), branches);
 }
 
@@ -290,19 +290,80 @@ fn an_explicit_remote_auth_failure_is_actionable_and_does_not_continue() {
     assert!(report.text.contains("authentication failed or timed out"), "evidence: {}", report.text);
     assert!(report.text.contains("Comprueba la sesión") && report.text.contains("agotó el tiempo"), "{}", report.text);
     assert!(report.text.contains("Código de salida: 1"), "exit evidence: {}", report.text);
+    assert!(report.text.contains("auth_login") && report.text.contains("agent=\"claude\""), "guided login hint: {}", report.text);
     assert_eq!(report.output, None, "authentication failures must not trigger an automatic follow-up");
 
-    // A longer provider message that quotes the phrase is not itself the exact known diagnostic.
-    *cloud.answer.borrow_mut() = "API Error: authentication failed or timed out while connecting";
+    // A non-auth server error keeps the normal continuation path.
+    *cloud.answer.borrow_mut() = "API Error: 500 internal server error";
     let report = tell(&cloud, &db, &r, false);
-    assert_ne!(report.output, None, "unrelated output keeps the normal continuation path");
+    assert_ne!(report.output, None, "non-auth failures keep the normal continuation path");
     assert!(!report.text.contains("No lo reintentaré automáticamente"), "{}", report.text);
+}
+
+#[test]
+fn remote_auth_failures_cover_all_five_providers_and_surface_multiline_redacted_stderr() {
+    let (cloud, mut db) = lab(super::super::tests::VM);
+    let cases = [
+        ("codex", "Not logged in. Please run `codex login`.", None, None),
+        ("claude", "API Error: 401 Unauthorized", None, None),
+        (
+            "agy",
+            "authentication failed or timed out",
+            Some("\u{1b}[31mError: org.freedesktop.secrets failed to unlock keyring\u{1b}[0m\ntoken ya29.a0AfH6SMC_1234567890abcdef123456\nplease re-authenticate with agy login"),
+            Some("auth"),
+        ),
+        ("gentle-shell", "OAuth error: invalid_grant (token has expired)", None, None),
+        ("opencode", "provider.auth: missing credentials", None, Some("auth")),
+    ];
+
+    for (profile, primary, stderr, kind) in cases {
+        *cloud.states.borrow_mut() = vec![(0, "running")];
+        *cloud.answer.borrow_mut() = primary;
+        *cloud.answer_stderr.borrow_mut() = stderr;
+        *cloud.answer_error_kind.borrow_mut() = kind;
+        *cloud.answer_signal.borrow_mut() = None;
+        let r = finish(&cloud, &mut db, &Work::agent(Some(profile), "Comprueba").unwrap(), "failed");
+        let report = tell(&cloud, &db, &r, false);
+        assert!(!report.ok, "{profile}");
+        assert_eq!(report.output, None, "{profile} auth failure must halt auto-retry: {}", report.text);
+        assert!(
+            report.text.contains(&format!("agent=\"{profile}\"")) && report.text.contains("machine=\"nube\""),
+            "{profile}: {}",
+            report.text
+        );
+        if stderr.is_some() {
+            assert!(report.text.contains("Salida de error (stderr):\n"), "multiline stderr header: {}", report.text);
+            assert!(
+                report.text.contains("  Error: org.freedesktop.secrets failed to unlock keyring\n  token "),
+                "stderr must stay multiline with ANSI stripped: {}",
+                report.text
+            );
+            assert!(
+                !report.text.contains("ya29.a0AfH6SMC") && !report.text.contains('\u{1b}'),
+                "stderr must redact secrets and strip ANSI: {}",
+                report.text
+            );
+        }
+    }
+
+    // Structured signal on a non-auth failure surfaces without losing continuation.
+    *cloud.states.borrow_mut() = vec![(0, "running")];
+    *cloud.answer.borrow_mut() = "El proveedor cerró la conexión.";
+    *cloud.answer_stderr.borrow_mut() = Some("write error: file too large");
+    *cloud.answer_error_kind.borrow_mut() = None;
+    *cloud.answer_signal.borrow_mut() = Some("SIGXFSZ");
+    let r = finish(&cloud, &mut db, &Work::agent(Some("agy"), "Prueba").unwrap(), "failed");
+    let report = tell(&cloud, &db, &r, false);
+    assert!(report.text.contains("Señal observada: SIGXFSZ."), "{}", report.text);
+    assert!(report.text.contains("write error: file too large"), "{}", report.text);
+    let output = report.output.unwrap();
+    assert!(output.contains("SIGXFSZ") && output.contains("write error: file too large"), "{output}");
 }
 
 #[test]
 fn what_an_agent_did_before_it_failed_is_for_the_model_and_not_for_the_chat() {
     let (cloud, mut db) = lab(AGENT);
-    *cloud.answer.borrow_mut() = "API Error: 401";
+    *cloud.answer.borrow_mut() = "API Error: 500 internal server error";
     let r = finish(&cloud, &mut db, &Work::agent(None, "Mira").unwrap(), "failed");
     let events = EventStore::new(8);
     for (run, text) in [(r.id(), "Leo el parser"), ("otro", "De otro encargo")] {
@@ -318,7 +379,7 @@ fn what_an_agent_did_before_it_failed_is_for_the_model_and_not_for_the_chat() {
         let live = Io { events: Some(&events), say: io.say, now: io.now, wait: io.wait, request: io.request };
         report(&db, &repo, &r, Some("main"), false, &live)
     }).unwrap();
-    assert_eq!(told.output.as_deref(), Some("Leo el parser\ncargo check\nAPI Error: 401"));
+    assert_eq!(told.output.as_deref(), Some("Leo el parser\ncargo check\nAPI Error: 500 internal server error"));
     assert!(!told.text.contains("Leo el parser") && !told.text.contains("cargo check"), "{}", told.text);
 }
 

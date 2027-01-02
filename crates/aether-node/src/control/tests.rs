@@ -49,3 +49,32 @@ fn command_deadline_applies_even_to_a_pipe_inherited_by_a_descendant() {
         &[], Duration::from_millis(150), 10);
     assert!(matches!(reply, Err(super::Failure::TimedOut)));
 }
+
+#[test]
+fn run_capturing_reads_both_streams_handles_truncation_and_enforces_deadline() {
+    use std::path::Path;
+    let out = super::run_capturing(
+        Path::new("/bin/sh"),
+        &["-c", "printf 'out-line\\n'; printf 'err-line-longer\\n' >&2; exit 7"],
+        &[],
+        Duration::from_secs(3),
+        64,
+        8,
+    )
+    .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.stdout, b"out-line\n");
+    assert!(!out.stdout_truncated);
+    assert_eq!(out.stderr, b"err-line");
+    assert!(out.stderr_truncated);
+
+    let timed = super::run_capturing(
+        Path::new("/bin/sh"),
+        &["-c", "/usr/bin/sleep 15 & exit 0"],
+        &[],
+        Duration::from_millis(150),
+        64,
+        64,
+    );
+    assert!(matches!(timed, Err(super::Failure::TimedOut)));
+}

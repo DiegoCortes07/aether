@@ -8,7 +8,7 @@ use crate::aether::{
     workspace::{pin_git_env, Runner, SystemRunner},
 };
 use aether_run::sha256;
-use std::{collections::BTreeMap, fs, process::Command, sync::{Mutex, MutexGuard}};
+use std::{collections::{BTreeMap, VecDeque}, fs, process::Command, sync::{Mutex, MutexGuard}};
 
 const HOST: &str = "nube.invalid";
 const MINUTES: u64 = 60_000;
@@ -55,6 +55,12 @@ pub(super) struct Cloud {
     pub caps: Shared<Vec<&'static str>>,
     pub closing: Shared<bool>,
     pub answer: Shared<&'static str>,
+    pub answer_stderr: Shared<Option<&'static str>>,
+    pub answer_signal: Shared<Option<&'static str>>,
+    pub answer_error_kind: Shared<Option<&'static str>>,
+    pub auth_providers: Shared<Vec<aether_run::auth::AuthProviderStatus>>,
+    pub auth_polls: Shared<VecDeque<aether_run::auth::AuthPollResponse>>,
+    pub auth_inputs: Shared<Vec<String>>,
     pub log: Shared<String>,
     /// The commit an agent left, its pack and how many files it changed.
     work: Shared<Option<(String, Vec<u8>, u64)>>,
@@ -103,7 +109,9 @@ pub(super) fn lab(accounts: &[Account]) -> (Cloud, Store) {
         temp, pc, project, now: Shared::new(1000), seen: Default::default(), wire: Default::default(), said: Default::default(), mirror: Default::default(),
         sent: Default::default(), states: Shared::new(vec![(0, "running")]), silent: Default::default(), models: Default::default(),
         caps: Shared::new(vec!["hello", "probe", "sources", "agent_answer", "log"]), closing: Shared::new(false),
-        answer: Shared::new("Listo."), log: Default::default(), work: Default::default(), admitted: Default::default(),
+        answer: Shared::new("Listo."), answer_stderr: Default::default(), answer_signal: Default::default(),
+        answer_error_kind: Default::default(), auth_providers: Default::default(), auth_polls: Default::default(),
+        auth_inputs: Default::default(), log: Default::default(), work: Default::default(), admitted: Default::default(),
     };
     cloud.commit("README.md", "uno\n", "Primer commit");
     for account in accounts { cloud.register(&db, *account); }
@@ -188,7 +196,12 @@ impl Cloud {
         }
         Ok(match self.result(machine, op, state, body) {
             Ok(mut result) => {
-                if !matches!(op, "hello" | "probe" | "sources" | "put" | "usage") {
+                if !matches!(
+                    op,
+                    "hello" | "probe" | "sources" | "put" | "usage"
+                        | "agent_auth_status" | "agent_auth_start" | "agent_auth_poll"
+                        | "agent_auth_input" | "agent_auth_cancel"
+                ) {
                     let hash = if body["spec_sha"].is_null() { self.admitted.borrow().clone() } else { body["spec_sha"].clone() };
                     let mut named = vec![("run", body["run"].clone()), ("attempt", json!(1))];
                     // The first answer to a build only says that it was accepted.
@@ -240,7 +253,67 @@ impl Cloud {
             },
             "agent_suspend" => agent("suspended", json!("quota_checkpoint"), json!(1)),
             "agent_cancel" => agent("ended", json!("cancelled"), Value::Null),
-            "agent_answer" => Ok(json!({"text":*self.answer.borrow(), "failed":state == "failed", "cut":false})),
+            "agent_answer" => {
+                let mut res = json!({"text":*self.answer.borrow(), "failed":state == "failed", "cut":false});
+                if state == "failed" {
+                    if let Some(stderr) = *self.answer_stderr.borrow() {
+                        res["stderr"] = json!(stderr);
+                        res["stderr_cut"] = json!(false);
+                    }
+                    if let Some(signal) = *self.answer_signal.borrow() {
+                        res["signal"] = json!(signal);
+                    }
+                    if let Some(kind) = *self.answer_error_kind.borrow() {
+                        res["error_kind"] = json!(kind);
+                    }
+                }
+                Ok(res)
+            }
+            "agent_auth_status" => {
+                let mut providers = self.auth_providers.borrow().clone();
+                if let Some(wanted) = body.get("profile").and_then(Value::as_str) {
+                    providers.retain(|p| p.profile == wanted);
+                }
+                let resp = aether_run::auth::AuthStatusResponse {
+                    machine: machine.id.clone(),
+                    checked_at_ms: self.now.get(),
+                    providers,
+                };
+                Ok(serde_json::to_value(resp).unwrap())
+            }
+            "agent_auth_start" | "agent_auth_poll" => {
+                let resp = self.auth_polls.borrow_mut().pop_front().unwrap_or_else(|| {
+                    aether_run::auth::AuthPollResponse {
+                        session_id: body["session_id"].as_str().unwrap_or_default().to_owned(),
+                        profile: body["profile"].as_str().unwrap_or("agy").to_owned(),
+                        state: aether_run::auth::AuthSessionState::Starting,
+                        url: None,
+                        user_code: None,
+                        prompt: None,
+                        prompt_kind: None,
+                        output: String::new(),
+                        next: body.get("after").and_then(Value::as_u64).unwrap_or(0),
+                        exit_code: None,
+                        detail: None,
+                        verification: None,
+                    }
+                });
+                Ok(serde_json::to_value(resp).unwrap())
+            }
+            "agent_auth_input" => {
+                self.auth_inputs
+                    .borrow_mut()
+                    .push(body["input"].as_str().unwrap_or_default().to_owned());
+                Ok(json!({
+                    "session_id": body["session_id"],
+                    "accepted": true,
+                    "state": "completing",
+                }))
+            }
+            "agent_auth_cancel" => Ok(json!({
+                "session_id": body["session_id"],
+                "state": "cancelled",
+            })),
             "agent_result" | "agent_checkpoint" | "agent_snapshot" => Ok(self.offer(body)),
             "agent_recv" | "agent_checkpoint_recv" | "agent_snapshot_recv" => {
                 let work = self.work.borrow();

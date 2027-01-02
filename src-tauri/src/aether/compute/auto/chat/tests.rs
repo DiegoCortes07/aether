@@ -213,7 +213,7 @@ fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
     const ASK: &str = "Quiero saber si el parser está bien";
     let (h, cloud, _) = rig();
     cloud.states.set(vec![(0, "failed")]);
-    cloud.answer.set(concat!("unexpected status 401 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz"));
+    cloud.answer.set(concat!("unexpected status 500 · clave sk-proj-", "abcdefghijklmnop", "qrstuvwxyz"));
     h.aether.say(ASK).unwrap();
     asked(&h, &cloud, json!({"action":"agent","agent":"codex","task":"Revisa el parser"}));
     h.aether.say("sí").unwrap();
@@ -229,7 +229,7 @@ fn an_agent_that_fails_brings_the_model_back_with_the_request_and_the_reason() {
     h.aether.wake().unwrap();
     let prompt = reader.read.lock().unwrap()[0].clone();
     assert!(prompt.lines().any(|line| line.contains("Lo que había pedido") && line.contains(ASK)), "{prompt}");
-    for text in ["- Codex no terminó en la nube: falló tras", "Error que dio: «unexpected status 401", "  | unexpected status 401"] {
+    for text in ["- Codex no terminó en la nube: falló tras", "Error que dio: «unexpected status 500", "  | unexpected status 500"] {
         assert!(prompt.contains(text), "{text}: {prompt}");
     }
     assert!(!prompt.contains("sk-proj-abc"), "{prompt}");
@@ -2887,4 +2887,304 @@ fn an_old_node_or_a_copy_that_is_not_the_one_asked_for_leaves_nothing_and_can_be
     mode.store(0, Ordering::SeqCst);
     answered(&h, &cloud, json!({"action":"result","id":&r.id()[..8]}));
     until("the copy", || (h.aether.missions.lock().unwrap().len() == 1).then_some(()));
+}
+
+#[test]
+fn cloud_auth_status_verifies_providers_handles_legacy_read_only_overview_and_picker_warning() {
+    use aether_run::auth::{AuthProviderStatus, AuthState, AUTH_LOGIN_CAPABILITY, AUTH_STATUS_CAPABILITY};
+
+    let (h, cloud, _) = rig();
+    // Legacy node without `agent_auth_status` capability reports actionable upgrade guidance without needing `folder`.
+    let legacy = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_status"}) }).unwrap() {
+        Direct::Answer(text) => text,
+        other => panic!("expected answer, got {other:?}"),
+    };
+    assert!(legacy.contains("prepare") && legacy.contains("aether-node"), "{legacy}");
+
+    // Enable auth capabilities and populate provider probe states.
+    cloud.caps.borrow_mut().extend([AUTH_STATUS_CAPABILITY, AUTH_LOGIN_CAPABILITY]);
+    cloud.auth_providers.set(vec![
+        AuthProviderStatus {
+            profile: "claude".into(),
+            configured: true,
+            installed: true,
+            version: Some("2.1.0".into()),
+            model: Some("opus".into()),
+            session_alias: Some("vm".into()),
+            contained: true,
+            state: AuthState::Ready,
+            reason_code: "ok".into(),
+            detail: None,
+            supports_guided_login: true,
+            checked_at_ms: 1000,
+        },
+        AuthProviderStatus {
+            profile: "agy".into(),
+            configured: true,
+            installed: true,
+            version: Some("1.9.0".into()),
+            model: Some("gemini".into()),
+            session_alias: Some("vm".into()),
+            contained: true,
+            state: AuthState::NeedsLogin,
+            reason_code: "not_logged_in".into(),
+            detail: Some("inicia sesión con Google".into()),
+            supports_guided_login: true,
+            checked_at_ms: 1000,
+        },
+    ]);
+
+    // Live check works without `folder`, caches into `compute_machine_auth`, and surfaces guided login hint.
+    let report = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_status"}) }).unwrap() {
+        Direct::Answer(text) => text,
+        other => panic!("expected answer, got {other:?}"),
+    };
+    assert!(report.contains("Claude: listo") && report.contains("Antigravity: sin sesión"), "{report}");
+    assert!(report.contains("action=\"auth_login\""), "{report}");
+
+    // `status` overview appends cached auth summary line; launch picker gets zero-SSH cached warning only for `agy`.
+    let overview = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"status"}) }).unwrap() {
+        Direct::Answer(text) => text,
+        other => panic!("expected status answer, got {other:?}"),
+    };
+    assert!(overview.contains("Sesiones comprobadas: ") && overview.contains("Antigravity sin sesión"), "{overview}");
+    assert!(h.aether.cloud_auth_profile_warning("claude").is_none());
+    let warn = h.aether.cloud_auth_profile_warning("agy").expect("expected cached warning for agy");
+    assert!(warn.contains("Antigravity") && warn.contains("auth_login"), "{warn}");
+
+    // `provider` is refused outside `auth_login`, and `auth_status` refuses unrelated run fields.
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_status","provider":"openai"}) }).unwrap(),
+        Direct::Refused(why) if why.contains("auth_login")
+    ));
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_status","task":"hola"}) }).unwrap(),
+        Direct::Refused(why) if why.contains("auth_status")
+    ));
+
+    // Read-only host still allows `auth_status` while refusing `auth_login` and `auth_cancel`.
+    h.aether.restrict_fixture(true);
+    let ro_report = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_status","agent":"agy"}) }).unwrap() {
+        Direct::Answer(text) => text,
+        other => panic!("auth_status must work in read-only host, got {other:?}"),
+    };
+    assert!(ro_report.contains("Antigravity: sin sesión") && !ro_report.contains("Claude:"), "{ro_report}");
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_login","agent":"agy"}) }).unwrap(),
+        Direct::Refused(_)
+    ));
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_cancel"}) }).unwrap(),
+        Direct::Refused(_)
+    ));
+}
+
+#[test]
+fn cloud_auth_login_guides_browser_intercepts_code_zero_leak_and_verifies_ready() {
+    use aether_run::auth::{
+        AuthPollResponse, AuthPromptKind, AuthProviderStatus, AuthSessionState, AuthState,
+        AUTH_LOGIN_CAPABILITY, AUTH_STATUS_CAPABILITY,
+    };
+
+    const OAUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=secret_state_987&code_challenge=pkce_xyz";
+    const USER_CODE: &str = "WDJB-MJHT";
+    const VERIFICATION_CODE: &str = "4/0AX4XfWh_SecretVerificationCode99";
+
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([AUTH_STATUS_CAPABILITY, AUTH_LOGIN_CAPABILITY]);
+
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let op = body["op"].as_str().unwrap_or_default();
+        match op {
+            "agent_auth_start" => {
+                far.seen.borrow_mut().push(format!("{op} {}", machine.id));
+                let sid = body["session_id"].as_str().unwrap().to_owned();
+                let resp = AuthPollResponse {
+                    session_id: sid,
+                    profile: "agy".into(),
+                    state: AuthSessionState::AwaitingBrowser,
+                    url: Some(OAUTH_URL.into()),
+                    user_code: Some(USER_CODE.into()),
+                    prompt: None,
+                    prompt_kind: None,
+                    output: String::new(),
+                    next: 1,
+                    exit_code: None,
+                    detail: None,
+                    verification: None,
+                };
+                Ok(json!({"rid": body["rid"], "ok": true, "result": serde_json::to_value(resp).unwrap()}))
+            }
+            "agent_auth_poll" => {
+                far.seen.borrow_mut().push(format!("{op} {}", machine.id));
+                let sid = body["session_id"].as_str().unwrap().to_owned();
+                let resp = if far.auth_inputs.borrow().is_empty() {
+                    AuthPollResponse {
+                        session_id: sid,
+                        profile: "agy".into(),
+                        state: AuthSessionState::AwaitingCode,
+                        url: Some(OAUTH_URL.into()),
+                        user_code: None,
+                        prompt: Some("Paste verification code".into()),
+                        prompt_kind: Some(AuthPromptKind::Code),
+                        output: String::new(),
+                        next: 2,
+                        exit_code: None,
+                        detail: None,
+                        verification: None,
+                    }
+                } else {
+                    AuthPollResponse {
+                        session_id: sid,
+                        profile: "agy".into(),
+                        state: AuthSessionState::Succeeded,
+                        url: None,
+                        user_code: None,
+                        prompt: None,
+                        prompt_kind: None,
+                        output: String::new(),
+                        next: 3,
+                        exit_code: Some(0),
+                        detail: None,
+                        verification: Some(AuthProviderStatus {
+                            profile: "agy".into(),
+                            configured: true,
+                            installed: true,
+                            version: Some("1.9.0".into()),
+                            model: Some("gemini".into()),
+                            session_alias: Some("vm".into()),
+                            contained: true,
+                            state: AuthState::Ready,
+                            reason_code: "ok".into(),
+                            detail: Some("sesión verificada".into()),
+                            supports_guided_login: true,
+                            checked_at_ms: now_ms(),
+                        }),
+                    }
+                };
+                Ok(json!({"rid": body["rid"], "ok": true, "result": serde_json::to_value(resp).unwrap()}))
+            }
+            _ => far.reply(machine, body),
+        }
+    }));
+
+    // Confirmation card appears first without starting anything on the VM.
+    let question = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_login","agent":"antigravity"}) }).unwrap() {
+        Direct::Asked(q) => q,
+        other => panic!("expected confirmation card, got {other:?}"),
+    };
+    assert!(question.contains("Antigravity") && question.contains("«nube»") && question.contains("¿Lo hago?"), "{question}");
+    assert!(!cloud.seen.borrow().iter().any(|op| op.starts_with("agent_auth_start")));
+
+    // Confirm and wait until the watcher transitions to `AwaitingCode`.
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.contains("Antigravity") && started.contains("«nube»"), "{started}");
+    until("ephemeral oauth url shown", || {
+        h.events.lock().unwrap().iter().any(|ev| matches!(ev, AetherEvent::Say { text, .. } if text.contains(OAUTH_URL) && text.contains(USER_CODE))).then_some(())
+    });
+    until("awaiting code input", || h.aether.cloud_auth_awaiting_input().then_some(()));
+    assert!(h.aether.cloud_machine_prompt("cómo sigue").contains("auth_login"));
+
+    // Ephemeral OAuth URL query params & user code must NEVER enter persisted chat history.
+    assert!(h.aether.history().iter().all(|turn| !turn.text.contains("secret_state_987") && !turn.text.contains(USER_CODE)));
+
+    // Pasting the verification code is intercepted BEFORE turn/memory/LLM and sent straight to VM.
+    let ack = h.aether.say(VERIFICATION_CODE).unwrap().reply;
+    assert!(ack.contains("Código enviado a la VM") && !ack.contains(VERIFICATION_CODE), "{ack}");
+    assert_eq!(cloud.auth_inputs.borrow().as_slice(), &[VERIFICATION_CODE.to_owned()]);
+
+    // Watcher verifies `Succeeded`, persists cached Ready status, clears active session, and never wakes the LLM.
+    let done = notice(&h, "Sesión verificada: Antigravity quedó listo en «nube»");
+    idle(&h);
+    assert!(done.contains("1.9.0"), "{done}");
+    assert!(!h.aether.cloud_auth_awaiting_input());
+    assert!(!h.aether.wake_due());
+
+    // Zero-leak verification: raw code & OAuth query params never entered chat history or audit log.
+    assert!(h.aether.history().iter().all(|turn| {
+        !turn.text.contains(VERIFICATION_CODE) && !turn.text.contains("secret_state_987") && !turn.text.contains(USER_CODE)
+    }));
+    let auth_audits: Vec<_> = h.memory.audit_list(20).into_iter().filter(|row| row.action_kind == auth::AUDIT).collect();
+    assert_eq!(auth_audits.len(), 1);
+    assert_eq!(auth_audits[0].execution_status, "ok");
+    assert!(auth_audits[0].approved_by_user);
+    assert!(!auth_audits[0].payload.contains(VERIFICATION_CODE) && !auth_audits[0].payload.contains("secret_state_987"));
+
+    // Cached verification is now Ready -> no picker warning and overview displays ready status.
+    assert!(h.aether.cloud_auth_profile_warning("agy").is_none());
+    let overview = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"status"}) }).unwrap() {
+        Direct::Answer(text) => text,
+        other => panic!("expected status answer, got {other:?}"),
+    };
+    assert!(overview.contains("Sesiones comprobadas: Antigravity listo"), "{overview}");
+}
+
+#[test]
+fn cloud_auth_cancel_stops_active_login_via_chat_intercept_and_tool() {
+    use aether_run::auth::{AuthPollResponse, AuthSessionState, AUTH_LOGIN_CAPABILITY, AUTH_STATUS_CAPABILITY};
+
+    let (h, cloud, _) = rig();
+    cloud.caps.borrow_mut().extend([AUTH_STATUS_CAPABILITY, AUTH_LOGIN_CAPABILITY]);
+
+    let far = cloud.clone();
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        far.now.set(now_ms());
+        let op = body["op"].as_str().unwrap_or_default();
+        if matches!(op, "agent_auth_start" | "agent_auth_poll") {
+            far.seen.borrow_mut().push(format!("{op} {}", machine.id));
+            let sid = body["session_id"].as_str().unwrap().to_owned();
+            let resp = AuthPollResponse {
+                session_id: sid,
+                profile: "codex".into(),
+                state: AuthSessionState::AwaitingBrowser,
+                url: Some("https://auth.openai.com/activate".into()),
+                user_code: Some("ABCD-1234".into()),
+                prompt: None,
+                prompt_kind: None,
+                output: String::new(),
+                next: 1,
+                exit_code: None,
+                detail: None,
+                verification: None,
+            };
+            return Ok(json!({"rid": body["rid"], "ok": true, "result": serde_json::to_value(resp).unwrap()}));
+        }
+        far.reply(machine, body)
+    }));
+
+    // Cancelling with no active session is refused clearly.
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_cancel"}) }).unwrap(),
+        Direct::Refused(why) if why.contains("en marcha")
+    ));
+
+    // Start login, wait for active snapshot, then cancel via natural chat word `"cancelar"`.
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_login","agent":"codex"}) }).unwrap(),
+        Direct::Asked(_)
+    ));
+    h.aether.say("sí").unwrap();
+    until("session registered", || h.aether.cloud_auth.get(&h.aether.conversation_key()).map(|_| ()));
+
+    let reply = h.aether.say("cancelar").unwrap().reply;
+    assert!(reply.contains("Cancelé el inicio de sesión de Codex en «nube»"), "{reply}");
+    idle(&h);
+    assert!(cloud.seen.borrow().iter().any(|op| op == "agent_auth_cancel nube"));
+    assert!(h.aether.cloud_auth.get(&h.aether.conversation_key()).is_none());
+
+    // Start a second login and cancel via `cloud_machine(action="auth_cancel")`.
+    assert!(matches!(
+        h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_login","agent":"codex"}) }).unwrap(),
+        Direct::Asked(_)
+    ));
+    h.aether.say("sí").unwrap();
+    until("second session registered", || h.aether.cloud_auth.get(&h.aether.conversation_key()).map(|_| ()));
+    let cancelled = match h.aether.run_direct(&Call { tool: TOOL.into(), args: json!({"action":"auth_cancel","machine":"nube"}) }).unwrap() {
+        Direct::Answer(text) => text,
+        other => panic!("expected cancel answer, got {other:?}"),
+    };
+    assert!(cancelled.contains("Cancelé el inicio de sesión de Codex en «nube»"), "{cancelled}");
+    idle(&h);
 }

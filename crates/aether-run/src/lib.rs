@@ -1,6 +1,7 @@
 //! Provider-neutral, version-1 run contract. This crate validates decisions; it does not dispatch work.
 
 pub mod agent;
+pub mod auth;
 pub mod bundle;
 pub mod deliver;
 pub mod usage;

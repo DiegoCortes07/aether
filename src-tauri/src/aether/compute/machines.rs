@@ -160,6 +160,16 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS compute_machine_vitals (
            machine_id TEXT PRIMARY KEY REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
            rented_json TEXT, usage_json TEXT, usage_ms INTEGER, contact_ms INTEGER
+         ) STRICT;
+         -- Last verified per-provider authentication status (non-secret labels/details only).
+         CREATE TABLE IF NOT EXISTS compute_machine_auth (
+           machine_id TEXT NOT NULL REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+           profile TEXT NOT NULL,
+           state TEXT NOT NULL,
+           reason_code TEXT NOT NULL,
+           detail TEXT,
+           checked_ms INTEGER NOT NULL,
+           PRIMARY KEY(machine_id, profile)
          ) STRICT;"
     ).map_err(sql)
 }
@@ -394,10 +404,22 @@ fn forget_authorizations(tx: &Transaction<'_>, id: &str, now: i64) -> Result<(),
         "compute_machine_vitals"] {
         tx.execute(&format!("DELETE FROM {table} WHERE machine_id=?1"), [id]).map_err(sql)?;
     }
+    delete_auth_rows(tx, id)?;
     tx.execute("UPDATE compute_machine_grants SET build=0,agent=0,revision=revision+1,changed_ms=?2 WHERE machine_id=?1",
         params![id, now]).map_err(sql)?;
     tx.execute("UPDATE compute_machines SET observed_fingerprint=NULL,linux=NULL,x64=NULL,systemd_persistent=NULL,
         memory_mib=NULL,tools_json='[]' WHERE machine_id=?1", [id]).map_err(sql)?;
+    Ok(())
+}
+
+fn delete_auth_rows(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
+    let known: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_auth')",
+        [], |r| r.get(0),
+    ).map_err(sql)?;
+    if known {
+        tx.execute("DELETE FROM compute_machine_auth WHERE machine_id=?1", [id]).map_err(sql)?;
+    }
     Ok(())
 }
 
@@ -504,6 +526,125 @@ pub(super) fn record_caps(db: &Connection, id: &str, list: &[String]) -> Result<
         params![id, encoded],
     ).map_err(sql)?;
     Ok(())
+}
+
+/// Last observed non-secret authentication state for one agent profile on a paired VM account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::aether) struct CachedAuth {
+    pub profile: String,
+    pub state: aether_run::auth::AuthState,
+    pub reason_code: String,
+    #[allow(dead_code)]
+    pub detail: Option<String>,
+    #[allow(dead_code)]
+    pub checked_ms: u64,
+}
+
+fn auth_state_str(state: aether_run::auth::AuthState) -> &'static str {
+    use aether_run::auth::AuthState;
+    match state {
+        AuthState::Ready => "ready",
+        AuthState::NeedsLogin => "needs_login",
+        AuthState::Expired => "expired",
+        AuthState::Unconfigured => "unconfigured",
+        AuthState::MissingBinary => "missing_binary",
+        AuthState::VersionMismatch => "version_mismatch",
+        AuthState::HeadlessEnvBlocked => "headless_env_blocked",
+        AuthState::ProbeTimeout => "probe_timeout",
+        AuthState::Error => "error",
+        AuthState::Unknown => "unknown",
+    }
+}
+
+fn parse_auth_state(raw: &str) -> aether_run::auth::AuthState {
+    use aether_run::auth::AuthState;
+    match raw {
+        "ready" => AuthState::Ready,
+        "needs_login" => AuthState::NeedsLogin,
+        "expired" => AuthState::Expired,
+        "unconfigured" => AuthState::Unconfigured,
+        "missing_binary" => AuthState::MissingBinary,
+        "version_mismatch" => AuthState::VersionMismatch,
+        "headless_env_blocked" => AuthState::HeadlessEnvBlocked,
+        "probe_timeout" => AuthState::ProbeTimeout,
+        "error" => AuthState::Error,
+        _ => AuthState::Unknown,
+    }
+}
+
+/// Persist verified per-provider authentication states for `machine_id`. Stores only sanitized,
+/// redacted status labels and bounded details — never tokens or credentials.
+pub(super) fn record_auth_status(
+    db: &Connection,
+    machine_id: &str,
+    providers: &[aether_run::auth::AuthProviderStatus],
+) -> Result<(), String> {
+    let known: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_auth')",
+        [], |r| r.get(0),
+    ).map_err(sql)?;
+    if !known {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS compute_machine_auth (
+               machine_id TEXT NOT NULL REFERENCES compute_machines(machine_id) ON DELETE RESTRICT,
+               profile TEXT NOT NULL,
+               state TEXT NOT NULL,
+               reason_code TEXT NOT NULL,
+               detail TEXT,
+               checked_ms INTEGER NOT NULL,
+               PRIMARY KEY(machine_id, profile)
+             ) STRICT;",
+        ).map_err(sql)?;
+    }
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    for p in providers {
+        if !aether_run::agent::profiles().any(|id| id == p.profile.as_str()) {
+            return Err(fail("invalid remote agent profile in auth status"));
+        }
+        let reason = crate::assistant::clean(&p.reason_code, 64);
+        let detail = p
+            .detail
+            .as_deref()
+            .map(|d| crate::assistant::clean(d, 300))
+            .filter(|d| !d.is_empty());
+        let checked_ms = db_integer(p.checked_at_ms)?;
+        tx.execute(
+            "INSERT INTO compute_machine_auth(machine_id,profile,state,reason_code,detail,checked_ms)
+             VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(machine_id,profile) DO UPDATE SET
+               state=excluded.state,reason_code=excluded.reason_code,
+               detail=excluded.detail,checked_ms=excluded.checked_ms",
+            params![machine_id, p.profile, auth_state_str(p.state), reason, detail, checked_ms],
+        ).map_err(sql)?;
+    }
+    tx.commit().map_err(sql)?;
+    Ok(())
+}
+
+/// Cached per-provider authentication statuses for `machine_id`, ordered by profile.
+/// Fails closed to an empty list on legacy registries without `compute_machine_auth`.
+pub(super) fn auth_status(db: &Connection, machine_id: &str) -> Result<Vec<CachedAuth>, String> {
+    let known: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='compute_machine_auth')",
+        [], |r| r.get(0),
+    ).map_err(sql)?;
+    if !known { return Ok(Vec::new()); }
+    let mut stmt = db.prepare(
+        "SELECT profile,state,reason_code,detail,checked_ms FROM compute_machine_auth
+         WHERE machine_id=?1 ORDER BY profile",
+    ).map_err(sql)?;
+    let rows = stmt.query_map([machine_id], |r| {
+        let state_raw: String = r.get(1)?;
+        let checked: i64 = r.get(4)?;
+        Ok(CachedAuth {
+            profile: r.get(0)?,
+            state: parse_auth_state(&state_raw),
+            reason_code: r.get(2)?,
+            detail: r.get(3)?,
+            checked_ms: from_db_integer(checked)?,
+        })
+    }).map_err(sql)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(sql)
 }
 
 /// Project ids the authenticated host last reported in its pinned probe.
@@ -676,6 +817,7 @@ pub(crate) fn confirm_new_pin(db: &Connection, id: &str, expected_revision: u64,
     tx.execute("DELETE FROM compute_machine_projects WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_caps WHERE machine_id=?1", [id]).map_err(sql)?;
     tx.execute("DELETE FROM compute_machine_vitals WHERE machine_id=?1", [id]).map_err(sql)?;
+    delete_auth_rows(&tx, id)?;
     tx.execute("UPDATE compute_machines SET pinned_host_key=?2,fingerprint=?3,observed_fingerprint=NULL,state='pairing',
         linux=NULL,x64=NULL,systemd_persistent=NULL,memory_mib=NULL,tools_json='[]',seen_ms=?4,revision=revision+1 WHERE machine_id=?1",
         params![id, key, fingerprint, now_ms]).map_err(sql)?;
@@ -1092,5 +1234,81 @@ mod tests {
         let blocked = block_pin(&db, &active.id, active.revision, 12).unwrap();
         confirm_new_pin(&db, &active.id, blocked.revision, &key(8), 13).unwrap();
         assert!(!has_cap(&db, &active.id, aether_run::BUILD_QUEUE_CAPABILITY).unwrap());
+    }
+
+    #[test]
+    fn machine_auth_status_persists_redacts_updates_and_clears_on_pin_replacement() {
+        use aether_run::auth::{AuthProviderStatus, AuthState};
+        let db = db();
+        let machine = paired(&db);
+        assert!(auth_status(&db, &machine.id).unwrap().is_empty());
+        let active = record_probe(&db, &machine.id, &probe(key(7)), 11).unwrap();
+
+        let status = vec![
+            AuthProviderStatus {
+                profile: "agy".into(),
+                configured: true,
+                installed: true,
+                version: Some("1.0".into()),
+                model: Some("gemini-4-neon-high".into()),
+                session_alias: Some("vm".into()),
+                contained: true,
+                state: AuthState::NeedsLogin,
+                reason_code: "not_logged_in".into(),
+                detail: Some(concat!("failed with ya29.", "a0AfH6SMC9x8y7z6w5v4u3t2s1r0q").into()),
+                supports_guided_login: true,
+                checked_at_ms: 100,
+            },
+            AuthProviderStatus {
+                profile: "claude".into(),
+                configured: true,
+                installed: true,
+                version: Some("2.0".into()),
+                model: Some("opus".into()),
+                session_alias: Some("vm".into()),
+                contained: false,
+                state: AuthState::Ready,
+                reason_code: "ok".into(),
+                detail: None,
+                supports_guided_login: true,
+                checked_at_ms: 100,
+            },
+        ];
+        record_auth_status(&db, &active.id, &status).unwrap();
+        let rows = auth_status(&db, &active.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].profile, "agy");
+        assert_eq!(rows[0].state, AuthState::NeedsLogin);
+        assert!(rows[0].detail.as_deref().unwrap().contains("[redacted]"));
+        assert!(!rows[0].detail.as_deref().unwrap().contains("AfH6SMC"));
+        assert_eq!(rows[1].profile, "claude");
+        assert_eq!(rows[1].state, AuthState::Ready);
+
+        // Updating one provider keeps the other and bumps its cached state.
+        let updated = vec![AuthProviderStatus {
+            state: AuthState::Ready,
+            reason_code: "verified".into(),
+            detail: None,
+            checked_at_ms: 200,
+            ..status[0].clone()
+        }];
+        record_auth_status(&db, &active.id, &updated).unwrap();
+        let rows = auth_status(&db, &active.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, AuthState::Ready);
+        assert_eq!(rows[0].checked_ms, 200);
+
+        // Unknown profile is rejected.
+        let bad = vec![AuthProviderStatus { profile: "evil".into(), ..status[0].clone() }];
+        assert!(record_auth_status(&db, &active.id, &bad).is_err());
+
+        // Pin replacement wipes cached auth rows.
+        let blocked = block_pin(&db, &active.id, active.revision, 12).unwrap();
+        confirm_new_pin(&db, &active.id, blocked.revision, &key(8), 13).unwrap();
+        assert!(auth_status(&db, &active.id).unwrap().is_empty());
+
+        // Legacy DB without table fails closed to empty.
+        db.execute("DROP TABLE compute_machine_auth", []).unwrap();
+        assert!(auth_status(&db, &active.id).unwrap().is_empty());
     }
 }

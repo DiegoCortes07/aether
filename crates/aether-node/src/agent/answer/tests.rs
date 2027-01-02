@@ -107,3 +107,43 @@ fn an_unretainable_final_record_overrides_older_answers_and_close_events() {
     ]);
     assert_eq!(last_words("codex", &bytes), Some(("No se pudo conservar un registro final del agente; no se puede confirmar su respuesta.".into(), true)));
 }
+
+#[test]
+fn failed_answer_retains_redacted_stderr_alongside_provider_error_and_marks_auth_kind() {
+    use crate::agent::tests::{Fixture, RUN};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let f = Fixture::new("answer-auth-stderr");
+    let (digest, start) = f.prepare();
+    let mut status = f.seed_running(&start);
+    let dir = f.0.run_dir(RUN, 1);
+    let write_priv = |name: &str, body: &str| {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_priv(
+        "agent.log",
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"authentication failed or timed out\"}}\n",
+    );
+    let secret = "ya29.a0AbCdEf0123456789AbCdEf0123456789";
+    write_priv(
+        crate::agent::ERRORS,
+        &format!("oauth refresh failed: invalid_grant Bearer {secret}\n"),
+    );
+    status.state = "ended".into();
+    status.reason = Some("agent_failed".into());
+    status.exit_code = Some(1);
+    crate::agent::state::write_status(&dir, &status).unwrap();
+
+    let reply = read(&f.0, RUN, 1, 1, &digest).unwrap();
+    assert_eq!(reply["text"], "authentication failed or timed out");
+    assert_eq!(reply["failed"], true);
+    assert_eq!(reply["error_kind"], "auth");
+    let stderr = reply["stderr"].as_str().unwrap();
+    assert!(stderr.contains("invalid_grant"), "{stderr}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(stderr.contains("[redacted]"), "{stderr}");
+    assert_eq!(reply["stderr_cut"], false);
+    assert!(reply.get("signal").is_none());
+}

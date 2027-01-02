@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cell::Cell, cmp::Reverse, io::Write, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, PoisonError}, time::{Duration, Instant}};
 
+pub(in crate::aether) mod auth;
 pub(in crate::aether) mod chat;
 pub(in crate::aether) mod delivery;
 mod deliver;

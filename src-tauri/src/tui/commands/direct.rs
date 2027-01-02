@@ -89,6 +89,8 @@ pub(crate) enum Direct {
     Integrations { action: Option<CloudAction>, folder: Option<String> },
     /// `/nube`: the machines of the user and the jobs of a project in them.
     Machines { folder: Option<String> },
+    /// `/nube auth [máquina]`: verifies real provider authentication on paired VM agent accounts.
+    MachinesAuth { machine: Option<String> },
     /// A typed Compute request. It is intentionally not an agent-tool `Call`.
     Compute { command: &'static str, args: String },
 }
@@ -252,7 +254,16 @@ impl Direct {
             },
             "compilar" | "equipos" | "gasto" | "ausencia" | "llevar" =>
                 Some(Direct::Compute { command: find(word_typed)?.name, args: arg.trim().to_owned() }),
-            "nube" => optional_folder(arg).map(|folder| Direct::Machines { folder }),
+            "nube" => match word(arg) {
+                Some((first, after)) if first.eq_ignore_ascii_case("auth") => {
+                    if after.trim().is_empty() {
+                        Some(Direct::MachinesAuth { machine: None })
+                    } else {
+                        only_word(after).map(|machine| Direct::MachinesAuth { machine: Some(machine) })
+                    }
+                }
+                _ => optional_folder(arg).map(|folder| Direct::Machines { folder }),
+            },
             "memory" => Some(Direct::Memory { query: rest(arg) }),
             "profile" => if arg.trim().is_empty() { Some(Direct::Profile { name: None }) } else { only_word(arg).map(|name| Direct::Profile { name: Some(name) }) },
             // The folder is the whole rest of the line (a path may hold blanks), quotes and a leading `@` dropped.
@@ -369,7 +380,7 @@ impl Direct {
             Direct::Prs => "prs",
             Direct::Integrations { .. } => "integrations",
             Direct::Compute { command, .. } => command,
-            Direct::Machines { .. } => "nube",
+            Direct::Machines { .. } | Direct::MachinesAuth { .. } => "nube",
         }
     }
 
@@ -408,6 +419,11 @@ impl Direct {
             Direct::Machines { folder: typed } => {
                 let mut args = json!({ "action": "status" });
                 if let Some(folder) = typed.as_deref().or(folder) { args["folder"] = json!(folder); }
+                ("cloud_machine", args)
+            }
+            Direct::MachinesAuth { machine } => {
+                let mut args = json!({ "action": "auth_status" });
+                if let Some(machine) = machine { args["machine"] = json!(machine); }
                 ("cloud_machine", args)
             }
             Direct::Roots => ("list_roots", json!({})),

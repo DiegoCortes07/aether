@@ -10,16 +10,33 @@ use aether_run::agent::{PROFILE_ANTIGRAVITY, PROFILE_CLAUDE, PROFILE_CODEX, PROF
 use serde_json::{json, Value};
 
 const MAX_CHARS: usize = 6000;
+const MAX_STDERR_CHARS: usize = 4096;
 
 pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_sha: &str) -> Result<Value, String> {
     if !super::valid_identity(run, attempt, epoch, spec_sha) { return Err("invalid agent identity".into()); }
     let (status, spec) = { let _guard = node.guard()?; node.checked(run, Some(spec_sha), false)? };
     if !matches!(status.state.as_str(), "ended" | "waiting" | "suspended") { return Err("agent has not stopped".into()); }
     let dir = node.run_dir(run, attempt);
-    let tail = quota::final_tail(&dir.join("agent.log")).map_err(|()| "agent log unavailable")?;
+    let is_failed = status.reason.as_deref() == Some("agent_failed");
+    let log_path = dir.join("agent.log");
+    let err_path = dir.join(super::ERRORS);
+    let stderr_raw = if is_failed { read_stderr(&err_path) } else { None };
+    let tail = match quota::final_tail(&log_path) {
+        Ok(tail) => tail,
+        Err(())
+            if is_failed
+                && stderr_raw.is_some()
+                && matches!(std::fs::symlink_metadata(&log_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Vec::new()
+        }
+        Err(()) => return Err("agent log unavailable".into()),
+    };
     let mut words = last_words(&spec.profile, &tail);
-    if status.reason.as_deref() == Some("agent_failed") {
+    let mut signal_name: Option<&'static str> = None;
+    if is_failed {
         if observed_file_limit(&dir, &status) {
+            signal_name = Some("SIGXFSZ");
             // Keep both facts on one line: the chat clips the start, the continuation keeps the last lines.
             let cause = SIGXFSZ_NOTE.trim_start();
             let message = match words {
@@ -28,19 +45,52 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
             };
             words = Some((message, true));
         } else if !matches!(words, Some((_, true))) {
-            words = complaint(&dir.join(super::ERRORS)).or(words);
+            if let Some((err_text, _)) = &stderr_raw {
+                words = Some((err_text.clone(), true));
+            }
         }
     }
-    let (text, failed) = words.unwrap_or_default();
-    let (text, cut) = plain(&text);
-    Ok(json!({"run": status.run, "attempt": status.attempt, "epoch": status.epoch, "spec_sha": status.spec_sha,
-        "text": text, "failed": failed, "cut": cut}))
+    let (raw_text, failed) = words.unwrap_or_default();
+    let (text, cut) = if is_failed && failed {
+        plain_redacted(&raw_text, MAX_CHARS)
+    } else {
+        plain(&raw_text)
+    };
+    let mut result = json!({
+        "run": status.run,
+        "attempt": status.attempt,
+        "epoch": status.epoch,
+        "spec_sha": status.spec_sha,
+        "text": text,
+        "failed": failed,
+        "cut": cut,
+    });
+    if is_failed {
+        let mut stderr_for_classify: Option<String> = None;
+        if let Some((err_text, read_cut)) = stderr_raw {
+            let (cleaned, char_cut) = plain_redacted(&err_text, MAX_STDERR_CHARS);
+            if !cleaned.is_empty() && cleaned != text {
+                stderr_for_classify = Some(cleaned.clone());
+                result["stderr"] = json!(cleaned);
+                result["stderr_cut"] = json!(read_cut || char_cut);
+            }
+        }
+        if let Some(sig) = signal_name {
+            result["signal"] = json!(sig);
+        }
+        if aether_run::auth::classify_auth_error(&text, stderr_for_classify.as_deref()) {
+            result["error_kind"] = json!("auth");
+        }
+    }
+    Ok(result)
 }
 
-/// The end of an error output. None of an attempt that an older node ran, which kept none.
-fn complaint(path: &std::path::Path) -> Option<(String, bool)> {
-    let (tail, _) = read_tail(path, STDERR_TAIL_BYTES).ok()?;
-    said(&json!(String::from_utf8_lossy(&tail)), true)
+/// The end of an error output, plus whether it was already truncated before reading.
+/// Returns `None` for an older attempt with no error file or empty stderr.
+fn read_stderr(path: &std::path::Path) -> Option<(String, bool)> {
+    let (tail, whole) = read_tail(path, STDERR_TAIL_BYTES).ok()?;
+    let (text, _) = said(&json!(String::from_utf8_lossy(&tail)), true)?;
+    Some((text, !whole))
 }
 
 /// The closing message, and whether it is an error of the provider instead of an answer.
@@ -102,6 +152,14 @@ fn plain(text: &str) -> (String, bool) {
     let text = crate::plain::plain(text);
     let mut kept = text.trim().chars();
     let start: String = kept.by_ref().take(MAX_CHARS).collect();
+    let cut = kept.next().is_some();
+    (start, cut)
+}
+
+fn plain_redacted(text: &str, max_chars: usize) -> (String, bool) {
+    let text = crate::redact::redact_plain(text);
+    let mut kept = text.trim().chars();
+    let start: String = kept.by_ref().take(max_chars).collect();
     let cut = kept.next().is_some();
     (start, cut)
 }

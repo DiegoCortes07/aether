@@ -39,7 +39,9 @@ macro_rules! sources {
 /// What the machine compiles. A test compares this list with the folders.
 const SOURCES: &[(&str, &str)] = sources![
     "crates/aether-node/Cargo.lock", "crates/aether-node/Cargo.toml",
-    "crates/aether-node/src/agent.rs", "crates/aether-node/src/agent/answer.rs", "crates/aether-node/src/agent/checkpoint.rs",
+    "crates/aether-node/src/agent.rs", "crates/aether-node/src/agent/answer.rs",
+    "crates/aether-node/src/agent/auth.rs", "crates/aether-node/src/agent/auth/pty_session.rs",
+    "crates/aether-node/src/agent/checkpoint.rs",
     "crates/aether-node/src/agent/events.rs", "crates/aether-node/src/agent/launch.rs",
     "crates/aether-node/src/agent/overflow.rs",
     "crates/aether-node/src/agent/preflight.rs", "crates/aether-node/src/agent/programs.rs",
@@ -56,10 +58,11 @@ const SOURCES: &[(&str, &str)] = sources![
     "crates/aether-node/src/isolation.rs", "crates/aether-node/src/lib.rs",
     "crates/aether-node/src/main.rs", "crates/aether-node/src/power.rs", "crates/aether-node/src/preflight.rs",
     "crates/aether-node/src/plain.rs", "crates/aether-node/src/private_state.rs", "crates/aether-node/src/progress.rs",
-    "crates/aether-node/src/queue.rs", "crates/aether-node/src/readiness.rs", "crates/aether-node/src/storage.rs",
-    "crates/aether-node/src/usage.rs",
+    "crates/aether-node/src/queue.rs", "crates/aether-node/src/readiness.rs", "crates/aether-node/src/redact.rs",
+    "crates/aether-node/src/storage.rs", "crates/aether-node/src/usage.rs",
     "crates/aether-run/Cargo.lock", "crates/aether-run/Cargo.toml",
     "crates/aether-run/src/agent.rs", "crates/aether-run/src/agent/activity.rs",
+    "crates/aether-run/src/auth.rs",
     "crates/aether-run/src/bundle.rs", "crates/aether-run/src/deliver.rs",
     "crates/aether-run/src/lib.rs", "crates/aether-run/src/usage.rs", "crates/aether-run/src/windows_release.rs",
 ];

@@ -983,6 +983,8 @@ pub struct Aether {
     memory_status: Mutex<Arc<Mutex<memory::status::Status>>>,
     /// Read-only VM pre-survey started once the user explicitly selects "Máquina virtual" in the launch picker.
     cloud_warm: Mutex<Option<Arc<compute::auto::WarmSurvey>>>,
+    /// Active guided VM provider authentication sessions keyed by conversation.
+    cloud_auth: compute::auto::auth::ActiveAuthSessions,
     #[cfg(test)]
     transcript_roots: Arc<Mutex<Option<Vec<PathBuf>>>>,
     #[cfg(test)]
@@ -3197,6 +3199,7 @@ impl Aether {
         self.rebind_deferred(|| self.waits.forget(self.conversation_key().as_ref()));
         self.processes.forget(self.waits.chat_id(self.conversation_key().as_ref()));
         self.orders.forget(self.conversation_key().as_deref());
+        let _ = self.cloud_auth.forget(&self.conversation_key());
         self.clear_web();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -3631,6 +3634,7 @@ impl Aether {
         // Control never goes to the model, consumes a pending confirmation, or waits on a busy turn.
         if !voice && paths.is_empty() {
             if let Some(reply) = self.process_control(text) { return Ok(TurnOutcome { reply }); }
+            if let Some(reply) = self.cloud_auth_intercept(text) { return Ok(TurnOutcome { reply }); }
             // Neither do words for an order: it goes on by itself, also while the chat is busy.
             if let Some(deed) = view.is_none_or(|view| view.typed.is_none()).then(|| self.order_say(text, true)).flatten() {
                 let reply = self.order_done(text, deed);

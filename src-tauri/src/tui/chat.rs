@@ -2292,6 +2292,7 @@ fn card_title(title: &str) -> &str {
         "aether_cloud_machine" => "Máquina en la nube",
         "aether_cloud_delivery" => "Entrega verificada en la nube",
         "aether_cloud_vm" => "Máquina virtual (gcloud)",
+        "aether_cloud_auth" => "Autenticación en la nube",
         "mcp_call" => "Usar una herramienta MCP",
         other => other,
     }
@@ -2831,7 +2832,7 @@ fn topic(tool: &str) -> Option<&'static str> {
         "start_order" | "order_tell" | "orders_status" => "encargos",
         "verification_status" => "verificación",
         "terminal_tail" | "run_command" | "aether_run" => "terminales",
-        "cloud_machine" | "aether_cloud_machine" | "cloud_integration" | "aether_cloud_integration" => "nube",
+        "cloud_machine" | "aether_cloud_machine" | "aether_cloud_delivery" | "aether_cloud_vm" | "aether_cloud_auth" | "cloud_integration" | "aether_cloud_integration" => "nube",
         "project_process" | "aether_project_process" | "run_operation" | "stop_process" | "background_status" | "pc_status" => "procesos",
         "project_card" | "list_projects" | "scan_projects" | "create_project" | "add_root" | "list_workspaces" => "proyectos",
         "audit" => "auditoría",

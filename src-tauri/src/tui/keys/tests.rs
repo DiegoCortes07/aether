@@ -3662,3 +3662,37 @@ fn the_form_takes_no_key_outside_the_input_and_no_line_break_of_a_paste() {
     s.burst_break = true;
     assert_eq!(s.handle(key(K::Enter)), Action::None);
 }
+
+#[test]
+fn codigo_command_opens_masked_cloud_auth_secret_and_wipe_submitted_clears_buffers() {
+    for cmd in ["/codigo", "/código", "/CODIGO", "/CÓDIGO"] {
+        let mut s = typing();
+        type_str(&mut s, cmd);
+        assert_eq!(s.handle(key(K::Enter)), Action::SecretStart, "{cmd}");
+        assert_eq!(s.secret_target, Some(SecretTarget::CloudAuth), "{cmd}");
+        assert!(s.secret_is_empty());
+        assert_eq!(SecretTarget::CloudAuth.label(), "login en la nube");
+    }
+    assert_eq!(SecretTarget::from_arg("cloud-auth"), None);
+    assert_eq!(SecretTarget::from_arg("codigo"), None);
+
+    // Trailing argument after `/codigo` is refused without becoming a chat message or saving history.
+    let mut refused = typing();
+    type_str(&mut refused, "/codigo 4/0AX4SecretCode");
+    assert!(matches!(refused.handle(key(K::Enter)), Action::ShellRefused(msg) if msg.contains("/codigo")));
+    assert!(refused.secret.is_none());
+    assert!(refused.undo.is_empty());
+
+    // `wipe_submitted` clears retained submitted draft, chips, undo, and paste history.
+    let mut submitted = typing();
+    submitted.paste("4/0AX4XfWh_SecretVerificationCode99");
+    assert_eq!(submitted.handle(key(K::Enter)), Action::Submit("4/0AX4XfWh_SecretVerificationCode99".into()));
+    assert!(submitted.submitted.is_some());
+    submitted.wipe_submitted();
+    assert!(submitted.submitted.is_none());
+    assert!(submitted.sent_written.is_none());
+    assert!(submitted.undo.is_empty());
+    assert!(submitted.pasted.is_empty());
+    submitted.restore_submitted("");
+    assert!(submitted.input.is_empty());
+}

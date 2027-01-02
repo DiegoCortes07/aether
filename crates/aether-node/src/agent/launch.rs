@@ -120,12 +120,24 @@ pub(super) fn policy_matches(approved: &AgentPolicy, current: &AgentPolicy) -> b
     approved == current
 }
 
+#[cfg(test)]
 pub(super) fn fail_before_spawn(
     node: &AgentNode,
     run: &str,
     attempt: u32,
     epoch: u64,
     digest: &str,
+) -> Result<i32, String> {
+    fail_before_spawn_with_note(node, run, attempt, epoch, digest, "")
+}
+
+pub(super) fn fail_before_spawn_with_note(
+    node: &AgentNode,
+    run: &str,
+    attempt: u32,
+    epoch: u64,
+    digest: &str,
+    note: &str,
 ) -> Result<i32, String> {
     if !super::valid_identity(run, attempt, epoch, digest) {
         return Err("invalid agent attempt identity".into());
@@ -134,15 +146,64 @@ pub(super) fn fail_before_spawn(
     let (mut status, _) = node.checked(run, Some(digest), false)
         .map_err(|_| "agent identity changed before launch")?;
     if status.state == "running" || status.state == "accepted" {
+        let dir = node.run_dir(run, attempt);
+        write_pre_spawn_note(&dir, note);
         status.state = "ended".into();
         status.reason = Some("agent_failed".into());
         status.exit_code = None;
         status.quota_until_ms = None;
-        write_status(&node.run_dir(run, attempt), &status)
+        write_status(&dir, &status)
             .map_err(|_| "agent failure state unavailable")?;
     }
     drop(guard);
     Err("agent failed before process creation".into())
+}
+
+/// Persists a redacted pre-spawn diagnostic to `agent.err` without following symlinks or
+/// overwriting any non-empty or non-private file.
+fn write_pre_spawn_note(dir: &std::path::Path, note: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let cleaned = crate::redact::redact_plain(note);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut end = trimmed.len().min(STDERR_TAIL_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bytes = &trimmed.as_bytes()[..end];
+    if bytes.is_empty() {
+        return;
+    }
+    let path = dir.join(ERRORS);
+    let mut file = match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&path)
+            else {
+                return;
+            };
+            let Ok(meta) = file.metadata() else { return };
+            if !crate::private_state::private_regular(&meta) || meta.len() != 0 {
+                return;
+            }
+            file
+        }
+        Err(_) => return,
+    };
+    let _ = file.write_all(bytes);
+    let _ = file.flush();
 }
 
 /// A child exists or may have exited, but no authoritative completion was

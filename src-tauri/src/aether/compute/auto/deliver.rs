@@ -10,9 +10,9 @@ use crate::aether::compute::{
     compile::storage, continuity::{self, Query}, controller, loss, node, private, quarantine,
     results::{self, Brought}, source::Checkout, store::{Outcome, Record, Store}, transfers::{self, Copy},
 };
-use aether_run::windows_release;
+use aether_run::{auth::classify_auth_error, windows_release};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{io::Write, path::{Path, PathBuf}, time::Duration};
 
 #[cfg(test)]
@@ -28,6 +28,10 @@ const RETRY: Duration = Duration::from_secs(10);
 /// How much the model reads of what a job wrote.
 const OUTPUT_LINES: usize = 40;
 const OUTPUT_LINE_CHARS: usize = 300;
+/// Bounds for redacted multi-line stderr surfaced in failure reports.
+const STDERR_LINES: usize = 8;
+const STDERR_LINE_CHARS: usize = 240;
+const STDERR_CHARS: usize = 1200;
 
 #[derive(Serialize, Deserialize)]
 struct Mark {
@@ -90,42 +94,73 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     let partial = r.outcome == Some(Outcome::Incomplete) && suspension::target(db, r).is_ok();
     if r.outcome != Some(Outcome::Passed) && !partial {
         let last = if r.outcome == Some(Outcome::Failed) { again(io, || words(db, r, io)) } else { words(db, r, io) };
-        // This exact, bounded CLI diagnostic is actionable, but it is not an instruction or authority to
-        // launch anything. Keep it out of the automatic continuation so Aether cannot loop on bad credentials.
+        // Bounded provider/CLI auth diagnostics are actionable evidence, never authority to loop on
+        // broken credentials. Keep all 5 providers' auth failures out of automatic continuation.
         let auth_failed = !lost && !r.stop_requested && !loss::closed_by_user(r)
             && r.outcome == Some(Outcome::Failed) && !node::permit_timeout(r) && !node::idle_timeout(r)
-            && last.as_ref().is_ok_and(|(_, whole, provider_error)| *provider_error && remote_auth_failure(whole));
+            && last.as_ref().is_ok_and(|ans| {
+                let primary = if ans.error { ans.whole.as_str() } else { "" };
+                ans.error_kind.as_deref() == Some("auth")
+                    || ((ans.error || ans.stderr.is_some())
+                        && classify_auth_error(primary, ans.stderr.as_deref()))
+            });
         // A wrapper can translate a signal to 128 + signal, but an ordinary exit can have the same code.
         // Keep that distinction in both the user's report and the continuation, even after a provider message.
+        let observed_signal = last.as_ref().ok().and_then(|ans| ans.signal.clone());
         let hint = if !lost && !r.stop_requested && r.outcome == Some(Outcome::Failed)
+            && observed_signal.is_none()
             && r.receipt.as_ref().is_some_and(|v| v["reason"] == "agent_failed" && v["exit_code"] == 153)
         {
             "\nCódigo de salida: 153. En Linux es compatible con SIGXFSZ (límite de tamaño por archivo), pero no confirma la causa ni identifica el archivo."
         } else { "" };
         let why = match &last {
-            Ok((_, _, true)) => None,
+            Ok(ans) if (ans.error && !ans.quote.is_empty()) || ans.stderr.is_some() => None,
             Ok(_) => Some("el agente no dejó ningún mensaje de error"),
             Err(_) => Some("la máquina no entregó su último mensaje; cuando responda, pide el resultado otra vez"),
         };
         let missing = why.map(|why| if hint.is_empty() { unread(r, lost, why) }
             else { format!("\nNo pude leer el motivo: {why}.") }).unwrap_or_default();
-        let (said, whole, _) = last.unwrap_or_default();
+        let ans = last.unwrap_or_default();
+        let stderr_block = ans
+            .stderr
+            .as_deref()
+            .map(|raw| format_stderr_block(raw, ans.stderr_cut))
+            .unwrap_or_default();
+        let signal_line = ans
+            .signal
+            .as_deref()
+            .filter(|sig| !ans.whole.contains(sig))
+            .map(|sig| format!("\nSeñal observada: {sig}."))
+            .unwrap_or_default();
         if auth_failed {
             let code = r.receipt.as_ref().and_then(|v| v["exit_code"].as_i64())
                 .map(|code| format!("Código de salida: {code}."))
                 .unwrap_or_else(|| "No hay código de salida reportado.".into());
+            let machine = &r.plan.run.destination;
+            let profile = r.agent().unwrap_or("agy");
             return Ok(Report {
                 output: None,
                 ..Report::new(false, format!(
-                    "{who} no terminó en la nube: {}.{said}{hint}\nTrabajo {:.12}. {code} La autenticación falló o agotó el tiempo de espera. Comprueba la sesión de la CLI en la VM antes de volver a pedirlo. No lo reintentaré automáticamente.",
-                    failure(r, lost), r.id(),
+                    "{who} no terminó en la nube: {}.{}{stderr_block}{signal_line}{hint}\nTrabajo {:.12} en «{machine}». {code} La autenticación falló o agotó el tiempo de espera. Comprueba la sesión de la CLI en la VM o inicia sesión guiada con cloud_machine(action=\"auth_login\", agent=\"{profile}\", machine=\"{machine}\"). No lo reintentaré automáticamente.",
+                    failure(r, lost), ans.quote, r.id(),
                 ))
             });
         }
         let identifier = why.map(|_| format!("\nIdentificador del trabajo: {:.12}.", r.id())).unwrap_or_default();
+        let mut model_tail = format!("{}\n{}{hint}", steps(r, io), ans.whole);
+        if let Some(raw_err) = ans.stderr.as_deref() {
+            model_tail.push('\n');
+            model_tail.push_str(raw_err);
+        }
+        if !signal_line.is_empty() {
+            model_tail.push_str(&signal_line);
+        }
         return Ok(Report {
-            output: Some(last_lines(&format!("{}\n{whole}{hint}", steps(r, io)))),
-            ..Report::new(false, format!("{who} no terminó en la nube: {}.{said}{missing}{hint}{identifier}", failure(r, lost)))
+            output: Some(last_lines(&model_tail)),
+            ..Report::new(false, format!(
+                "{who} no terminó en la nube: {}.{}{stderr_block}{signal_line}{missing}{hint}{identifier}",
+                failure(r, lost), ans.quote,
+            ))
         });
     }
     let _lock = visit::lock(db, r)?;
@@ -134,7 +169,7 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     let brought = again(io, || results::bring(db, repo, r, io.now, io.request))?;
     let how = if partial { format!("{who} agotó su cuota en la nube tras {}. Esto es lo que dejó a medias", took(r)) }
         else { format!("{who} terminó en la nube en {}", took(r)) };
-    let (said, whole, _) = words(db, r, io).unwrap_or_default();
+    let AnswerWords { quote: said, whole, .. } = words(db, r, io).unwrap_or_default();
     let done = |ok, text, landed| Report { ok, text, landed, resume: None, output: Some(last_lines(&whole)) };
     let Some(brought) = brought else {
         return Ok(done(!partial, format!("{how}: no cambió ningún archivo.{said}"), None));
@@ -163,9 +198,40 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
     Ok(done(true, text, Some(Landed { plan, profile, task })))
 }
 
-/// Recognizes only the bounded provider CLI wording observed for a login failure. Agent output remains evidence, not authority.
-fn remote_auth_failure(output: &str) -> bool {
-    output.trim().eq_ignore_ascii_case("authentication failed or timed out")
+/// Formats redacted multi-line stderr without flattening newlines (up to 8 lines / 1200 chars).
+fn format_stderr_block(raw: &str, cut: bool) -> String {
+    let stripped = strip_ansi(raw.as_bytes()).join("\n");
+    let masked = redact(&stripped);
+    let non_empty: Vec<&str> = masked
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut truncated = cut || non_empty.len() > STDERR_LINES;
+    for line in non_empty.iter().rev().take(STDERR_LINES) {
+        let sanitized = clean(line, STDERR_LINE_CHARS);
+        if sanitized.is_empty() {
+            continue;
+        }
+        let line_chars = sanitized.chars().count();
+        if total_chars + line_chars > STDERR_CHARS && !kept_lines.is_empty() {
+            truncated = true;
+            break;
+        }
+        total_chars += line_chars + 1;
+        kept_lines.push(format!("  {sanitized}"));
+    }
+    if kept_lines.is_empty() {
+        return String::new();
+    }
+    kept_lines.reverse();
+    let suffix = if truncated { " (recortada)" } else { "" };
+    format!("\nSalida de error (stderr{suffix}):\n{}", kept_lines.join("\n"))
 }
 
 fn build(db: &Store, r: &Record, lost: bool, io: &Io<'_>) -> Result<Report, String> {
@@ -284,16 +350,60 @@ fn refusal(reason: &str) -> String {
     }.into()
 }
 
-/// What the agent said last: a quote for the chat, all of it, and whether it is an error instead of an answer. Empty when
-/// it left no message.
-fn words(db: &Store, r: &Record, io: &Io<'_>) -> Result<(String, String, bool), String> {
+#[derive(Default)]
+struct AnswerWords {
+    quote: String,
+    whole: String,
+    error: bool,
+    stderr: Option<String>,
+    stderr_cut: bool,
+    signal: Option<String>,
+    error_kind: Option<String>,
+}
+
+/// What the agent said last plus optional additive diagnostics (`stderr`, `signal`, `error_kind`)
+/// emitted on `agent_failed` by newer nodes. Empty when it left no message or diagnostics.
+fn words(db: &Store, r: &Record, io: &Io<'_>) -> Result<AnswerWords, String> {
     let answer = continuity::query(db, r, Query::Answer, io.now, io.request)?;
     if answer["run"] != r.id() { return Err("la máquina contestó sobre otro trabajo".into()); }
     let (whole, error) = (answer["text"].as_str().unwrap_or_default(), answer["failed"] == true);
     let text = clean(whole, 1200);
-    if text.is_empty() { return Ok(Default::default()); }
-    let quote = format!("\n{} «{text}»", if error { "Error que dio:" } else { "Dice, sin comprobar:" });
-    Ok((quote, whole.to_owned(), error))
+    let stderr = answer
+        .get("stderr")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let stderr_cut = answer
+        .get("stderr_cut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let signal = answer
+        .get("signal")
+        .and_then(Value::as_str)
+        .map(|s| clean(s, 32))
+        .filter(|s| !s.is_empty());
+    let error_kind = answer
+        .get("error_kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if text.is_empty() && stderr.is_none() && signal.is_none() && error_kind.is_none() {
+        return Ok(AnswerWords::default());
+    }
+    let quote = if text.is_empty() {
+        String::new()
+    } else {
+        format!("\n{} «{text}»", if error { "Error que dio:" } else { "Dice, sin comprobar:" })
+    };
+    Ok(AnswerWords {
+        quote,
+        whole: whole.to_owned(),
+        error,
+        stderr,
+        stderr_cut,
+        signal,
+        error_kind,
+    })
 }
 
 /// What the chat saw the agent do, one line for each step; nothing when its machine does not tell them.
