@@ -329,12 +329,15 @@ impl Ask {
         if plan.source.dirty { code.push_str(". Lo que no está en un commit se queda aquí"); }
         facts.push(("Código que sale de este PC", code));
         let limit = if plan.cut_short {
-            format!("hasta las {until}, porque la máquina se apaga sola")
+            match plan.job {
+                Job::Agent { .. } => format!("hasta las {until}, porque la máquina se apaga sola (máx. 4 h por agente)"),
+                Job::Build { .. } => format!("hasta las {until}, porque la máquina se apaga sola (máx. 2 h 30 min)"),
+            }
         } else {
             match plan.job {
-                Job::Agent { .. } => "4 h de trabajo".into(),
-                Job::Build { .. } if plan.concurrent => "2 h y media de trabajo (+ hasta 6 h en cola)".into(),
-                Job::Build { .. } => "2 h y media de trabajo".into(),
+                Job::Agent { .. } => format!("4 h de trabajo (hasta las {until}, independiente del apagado de la VM)"),
+                Job::Build { .. } if plan.concurrent => format!("2 h y media de trabajo (+ hasta 6 h en cola; hasta las {until})"),
+                Job::Build { .. } => format!("2 h y media de trabajo (hasta las {until})"),
             }
         };
         facts.push(("Límite", limit));
@@ -719,14 +722,18 @@ fn overview(
 
 fn state(db: &Store, r: &Record, step: Option<&str>, now: u64) -> String {
     if r.phase != Phase::Ended {
+        let expired = r.phase == Phase::Uncertain && now >= r.plan.run.permit.deadline_ms;
         let step = step.filter(|step| !step.is_empty()).map_or_else(|| {
-            if r.phase == Phase::Uncertain && now >= r.plan.run.permit.deadline_ms {
-                "plazo vencido sin recibo final".into()
-            } else {
-                doing(r)
-            }
+            if expired { "plazo vencido sin recibo final".into() } else { doing(r) }
         }, str::to_owned);
-        return format!("{step} · desde hace {}", elapsed(now.saturating_sub(r.created_ms)));
+        let limit = if expired {
+            String::new()
+        } else if r.agent().is_some() {
+            format!(" · límite del agente 4 h (hasta las {})", db.clock(r.plan.run.permit.deadline_ms))
+        } else {
+            format!(" · límite hasta las {}", db.clock(r.plan.run.permit.deadline_ms))
+        };
+        return format!("{step} · desde hace {}{limit}", elapsed(now.saturating_sub(r.created_ms)));
     }
     match r.outcome {
         _ if !deliver::settled(db, r) => "terminó; falta traer su resultado".into(),
@@ -1508,7 +1515,12 @@ impl Aether {
             } else {
                 "sin cierre en registro local (no verificado en la VM; usa cloud_machine action=\"status\" para estado real)"
             };
-            lines.push(format!("id: {:.12}{folder} · {} · {note}", r.id(), what(r)));
+            let limit = if r.agent().is_some() {
+                format!(" · límite 4 h (hasta las {})", db.clock(r.plan.run.permit.deadline_ms))
+            } else {
+                format!(" · límite hasta las {}", db.clock(r.plan.run.permit.deadline_ms))
+            };
+            lines.push(format!("id: {:.12}{folder} · {}{limit} · {note}", r.id(), what(r)));
             if lines.len() >= 8 { return lines; }
         }
         for project in seen_projects {
@@ -1776,12 +1788,23 @@ impl Aether {
             Approval::VmManage { plan, .. } => return self.start_cloud_vm(ask, *plan, ran),
             Approval::RestartVm(cycle) => return self.start_cloud_vm_restart(ask, *cycle, ran),
             Approval::AuthLogin { plan } => return self.start_cloud_auth(ask, *plan, ran),
-            Approval::Start { plan, repair, .. } => {
+            Approval::Start { plan, until, repair, .. } => {
                 let summary = match &plan.job {
                     Job::Agent { profile, task, .. } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
                     Job::Build { level: "release" } => format!("la compilación en «{}»", plan.machine()),
                     Job::Build { level: windows_release::RECIPE } => format!("la compilación para Windows en «{}»", plan.machine()),
                     Job::Build { .. } => format!("las pruebas en «{}»", plan.machine()),
+                };
+                let limit_note = if plan.cut_short {
+                    match &plan.job {
+                        Job::Agent { .. } => format!(" Límite de este agente: hasta las {until} (por apagado de la VM; máx. 4 h)."),
+                        Job::Build { .. } => format!(" Límite: hasta las {until} (por apagado de la VM)."),
+                    }
+                } else {
+                    match &plan.job {
+                        Job::Agent { .. } => format!(" Límite de este agente: 4 h (hasta las {until}, independiente del apagado de la VM)."),
+                        Job::Build { .. } => format!(" Límite de compilación: 2 h y media (hasta las {until})."),
+                    }
                 };
                 // Keep the prompt out of the receipt. The worker retains the original chat.
                 let name = match &plan.job {
@@ -1831,7 +1854,7 @@ impl Aether {
                         attend(db, repo, &plan.source.project, r.id(), plan.source.branch.as_deref(), io, Some(trace))
                     }));
                 match started {
-                    Ok(()) => { *ran = true; format!("Solicitud registrada: {summary}. Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
+                    Ok(()) => { *ran = true; format!("Solicitud registrada: {summary}.{limit_note} Te aviso aquí cuando termine; mientras, puedes seguir hablándome.") }
                     Err(why) => format!("No pude hacerlo: {why}"),
                 }
             }

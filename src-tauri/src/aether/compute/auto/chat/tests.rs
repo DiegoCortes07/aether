@@ -3227,3 +3227,30 @@ fn permit_elapsed_and_expired_uncertain_runs_never_claim_vm_stopped_responding()
     assert!(!status.contains("Sigo pendiente de"), "expired uncertain run must not re-spawn background alerts: {status}");
     assert!(h2.aether.background.running().is_empty());
 }
+
+#[test]
+fn cloud_agent_card_launch_receipt_status_and_local_context_surface_4h_limit_independently() {
+    let (h, cloud, _) = rig();
+    cloud.states.set(vec![(0, "completed")]);
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisar límites"}));
+    let c = card(&h);
+    assert!(
+        c.contains("Límite: 4 h de trabajo (hasta las ") && c.contains("independiente del apagado de la VM"),
+        "{c}"
+    );
+    let said = h.aether.say("sí").unwrap().reply;
+    assert!(
+        said.contains("Límite de este agente: 4 h (hasta las ") && said.contains("independiente del apagado de la VM"),
+        "{said}"
+    );
+    idle(&h);
+
+    // An open agent run surfaces its own 4h limit in both offline local context and status overview.
+    let (h2, cloud2, _, _) = working(true);
+    let ctx = h2.aether.cloud_local_jobs_context();
+    assert!(ctx.contains("límite 4 h (hasta las "), "{ctx}");
+    let status = answered(&h2, &cloud2, json!({"action":"status"}));
+    assert!(status.contains("límite del agente 4 h (hasta las "), "{status}");
+    cloud2.states.set(vec![(0, "completed")]);
+    idle(&h2);
+}

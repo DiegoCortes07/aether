@@ -833,6 +833,14 @@ pub(in crate::aether) fn format_status_report(reports: &[MachineAuthReport]) -> 
                     p.profile, report.machine
                 ));
                 guided_pending.push((report.machine.as_str(), p.profile.as_str()));
+            } else if p.state == AuthState::MissingBinary {
+                row.push_str(
+                    " (instala esta CLI en la VM y vuelve a ejecutar `aether-vm.sh` o `cloud_machine(action=\"prepare\")`; `auth_login` no instala binarios)",
+                );
+            } else if p.state == AuthState::Unconfigured {
+                row.push_str(
+                    " (instala o registra esta CLI en la VM y ejecuta `aether-vm.sh` o `cloud_machine(action=\"prepare\")` para añadirla a la política)",
+                );
             }
             lines.push(row);
         }

@@ -62,6 +62,7 @@ fn the_tool_exists_only_in_the_turns_that_speak_of_the_machine_and_is_not_the_on
     assert!(GUIDE.contains("`repair`") && GUIDE.contains("never choose a profile"));
     assert!(GUIDE.contains("active local IDs for cancel") && GUIDE.contains("ask if ambiguous"));
     assert!(GUIDE.contains("Local `stop_agent` is not cloud cancel") && GUIDE.contains("never choose an agent"));
+    assert!(GUIDE.contains("4h max per agent, independent of VM auto-stop") && GUIDE.contains("2.5h max"));
     assert_eq!(tool["annotations"]["readOnlyHint"], false);
     // A plan only reads: there it does not exist at all.
     assert!(!native_tools::tools_for(true, GUIDE).iter().any(|tool| tool["name"] == "cloud_machine"));

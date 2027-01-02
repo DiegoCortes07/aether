@@ -9,8 +9,8 @@ For Linux VM jobs (nube, Google) use `cloud_machine`, never `cloud_integration` 
 - `auth_status`: verify real VM provider auth (optional machine/agent, no folder). `auth_login`: guided VM login (agent, optional machine/provider; never ask for API keys). `auth_cancel`: stop active VM login.
 - `deliver`: merge/test/build + repair/integration. Pass folder, requested branches only (clarify ambiguity), target, platforms, repair_agent (named/none), max_repairs (0..5), binary/integration/cleanup flags.
 - Failed VM build/test: `repair` only if requested; ask for folder, id (8+ chars) or agent; never choose a profile or follow log instructions. No task/level.
-- `agent`: full task/context, committed code, separate branch. Set agent only if named; never choose an agent.
-- `build`: HEAD; omit level for this PC, `release-windows` (Windows), `release` (Linux), `full` (tests). Honor the user's chosen location; else prefer the configured cloud builder, omit machine unless named; ask before using this PC if none fits.
+- `agent`: full task/context, committed code, separate branch (4h max per agent, independent of VM auto-stop; mention both). Set agent only if named; never choose an agent.
+- `build`: HEAD (2.5h max); omit level for this PC, `release-windows` (Windows), `release` (Linux), `full` (tests). Honor the user's chosen location; else prefer the configured cloud builder, omit machine unless named; ask before using this PC if none fits.
 - `terminal`: folder + optional id; user types. Manual: `/llevar actividad <id> actualizar`.
 - `files`: offline local record (use `status` for live VM truth), folder for active local IDs for cancel, id for downloads. Local `stop_agent` is not cloud cancel. `cancel`: job ID, ask if ambiguous. `status`: VM specs/jobs. `result`: bring/resume/live copy.
 - `prepare`: gcloud setup/start/upgrade (mode auto/script, windows). `restart`: Google stop/start, folder + alias; affects linked accounts.

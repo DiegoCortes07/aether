@@ -412,3 +412,23 @@ fn start_poll_input_cancel_enforce_url_allowlist_persist_verification_and_strip_
         .unwrap();
     assert!(cloud.seen.borrow().iter().any(|s| s == "agent_auth_cancel nube"));
 }
+
+#[test]
+fn format_status_report_gives_installer_guidance_for_missing_or_unconfigured_providers() {
+    let report = MachineAuthReport {
+        machine: "nube-2".into(),
+        user: "agent".into(),
+        reachable: true,
+        supported: true,
+        error: None,
+        providers: vec![
+            sample_provider(PROFILE_CLAUDE, AuthState::Ready, "logged_in", None),
+            sample_provider(PROFILE_OPENCODE, AuthState::MissingBinary, "binary_missing", None),
+            sample_provider(PROFILE_CODEX, AuthState::Unconfigured, "not_in_policy", None),
+        ],
+    };
+    let text = format_status_report(&[report]);
+    assert!(text.contains("OpenCode: CLI no instalada") && text.contains("auth_login` no instala binarios"), "{text}");
+    assert!(text.contains("Codex: no configurado en la política") && text.contains("aether-vm.sh"), "{text}");
+    assert!(text.contains("cloud_machine(action=\"prepare\")"), "{text}");
+}
