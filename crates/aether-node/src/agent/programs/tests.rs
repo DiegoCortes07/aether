@@ -248,7 +248,7 @@ fn swarm_applies_only_to_the_approved_agy_task_and_preserves_the_selected_model(
         let task = ordinary.clone().with_model(model).unwrap().with_mode(LaunchMode::Swarm).unwrap();
         let args = arguments(&task, &config, None, "").unwrap();
         assert_eq!(args, ["--input-format", "stream-json", "--output-format", "stream-json",
-            "--mode", "accept-edits", "--sandbox", "--no-server", "--model", model]);
+            "--mode", "auto", "--sandbox", "--no-server", "--model", model]);
         let message = |task: &AgentSpec| {
             let sent = input(task);
             assert_eq!(sent.iter().filter(|&&byte| byte == b'\n').count(), 1);
@@ -464,7 +464,7 @@ fn terminals_resume_only_the_given_id_inside_a_private_pid_namespace() {
     for (profile, flags, model) in [
         ("codex", format!("resume {id} --sandbox workspace-write --ask-for-approval on-request"), "model-1"),
         ("claude", format!("--resume {id} --permission-mode acceptEdits --strict-mcp-config --settings {CLAUDE_SETTINGS}"), "model-1"),
-        ("agy", format!("--conversation {id} --mode accept-edits --sandbox"), "model-1"),
+        ("agy", format!("--conversation {id} --mode auto --sandbox"), "model-1"),
         (PROFILE_OPENCODE, format!("--session {OPENCODE_ID}"), "openai/gpt-test"),
         ("gentle-shell", format!("--isolated -- --session-dir {}/sessions --session {id} --no-mcp", state.display()), "model-1"),
     ] {
@@ -825,4 +825,18 @@ fn agy_prepares_gemini_and_cache_and_contained_for_auth_masks_runtime_dir() {
     assert!(home.join(".claude").is_dir());
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn antigravity_launches_in_auto_sandbox_mode_for_autonomous_and_interactive_runs() {
+    let config = program();
+    let task = spec(PROFILE_ANTIGRAVITY);
+    let autonomous = arguments(&task, &config, None, "").unwrap();
+    assert!(autonomous.windows(3).any(|w| w == ["--mode", "auto", "--sandbox"]), "{autonomous:?}");
+    assert!(!autonomous.iter().any(|arg| arg == "accept-edits"), "{autonomous:?}");
+
+    let id = "01940baa-b63a-724a-81a1-3ea5267d0ff0";
+    let interactive_args = arguments(&task, &config, Some(id), "").unwrap();
+    assert!(interactive_args.windows(3).any(|w| w == ["--mode", "auto", "--sandbox"]), "{interactive_args:?}");
+    assert!(!interactive_args.iter().any(|arg| arg == "accept-edits"), "{interactive_args:?}");
 }

@@ -158,7 +158,7 @@ fn arguments(
             if let Some(effort) = effort { out.extend(["--effort".into(), effort.to_owned()]); }
             out
         }
-        (PROFILE_ANTIGRAVITY, Some(id)) => vec!["--conversation", id, "--mode", "accept-edits", "--sandbox", "--model", model]
+        (PROFILE_ANTIGRAVITY, Some(id)) => vec!["--conversation", id, "--mode", "auto", "--sandbox", "--model", model]
             .into_iter().map(str::to_owned).collect(),
         (PROFILE_OPENCODE, Some(id)) => vec!["--session".into(), id.to_owned()],
         (PROFILE_CODEX, None) => {
@@ -177,7 +177,7 @@ fn arguments(
         }
         (PROFILE_ANTIGRAVITY, None) => {
             let mut out = vec!["--input-format", "stream-json", "--output-format", "stream-json",
-                "--mode", "accept-edits", "--sandbox", "--no-server"];
+                "--mode", "auto", "--sandbox", "--no-server"];
             // Only an explicitly approved swarm gets a slash command. input() fixes the first token of that message.
             if spec.mode != Some(LaunchMode::Swarm) { out.push("--disable-slash-commands"); }
             out.extend(["--model", model]);

@@ -257,9 +257,16 @@ process creation fails **before** the task process exists, the same
 is invented. A concurrent cancellation or stop takes precedence.
 
 Once the child may have received the task, a delivery or wait error does not
-prove termination. Input writes and child supervision are deadline-aware; a
-clock failure or expiry stops the child and exits the wrapper so systemd kills
-the remaining unit cgroup. The worker cannot report success or trigger a replacement.
+prove termination. Input writes and child supervision (both autonomous workers
+and interactive terminal visits) are deadline-aware. When the sealed execution
+budget proves the 4-hour permit elapsed on the same boot, the worker stops the
+child and records `state: "ended"`, `reason: "permit_elapsed"`, `exit_code: null`
+before systemd `RuntimeMaxSec` tears down the unit cgroup. If systemd stops a
+running or attended unit before the wrapper can write, `agent_status` and
+`agent_visit` reconcile it to `ended/permit_elapsed` only after confirming the
+unit is inactive and the sealed budget on the same kernel boot has elapsed;
+reboots, doubtful clocks, or pre-expiry crashes remain `uncertain`. The worker
+cannot report success or trigger a replacement.
 The existing systemd `LimitFSIZE` caps each file, including the private
 JSON log, at 64 MiB. It is not a total disk quota. For both unattended and interactive Codex,
 the node starts the configured program with `SIGXFSZ` ignored. A direct
@@ -293,7 +300,7 @@ Aether does not rewrite the operator's mirror or relax the service limit.
 |---|---|---|
 | Codex | `exec --json --sandbox workspace-write` | its own: writes in the checkout, commands without network |
 | Claude | `--print --output-format stream-json --permission-mode acceptEdits` | its own sandbox, required: it refuses to start without it and cannot leave it |
-| Antigravity | `--input-format stream-json --mode accept-edits --sandbox` | its own terminal sandbox inside the one of the node |
+| Antigravity | `--input-format stream-json --mode auto --sandbox` | its own terminal sandbox inside the one of the node |
 | OpenCode | `run --model <provider/model> --format json` (stdin) | the node's sandbox; configure the provider in the VM account first |
 | Gentle Shell | `-- --print --mode json --session-dir <attempt>/sessions --no-mcp` | only the one of the node |
 
@@ -324,6 +331,12 @@ very long session loses ordinary events instead of stopping at the size limit.
 
 A changed policy starts nothing that was approved under the previous one. Runs that
 were already there can still be followed, cancelled and collected.
+
+Antigravity launches with `--mode auto --sandbox` inside the node's `bwrap`
+confinement so edits and sandboxed commands (such as tests and builds) do not
+stall on per-command prompts. Both CLI flags and Antigravity rule changes take
+effect per launched session: an already-running session must be restarted or
+relaunched after updating rules on the VM or upgrading `aether-node`.
 
 ## Resuming an agent
 
@@ -357,7 +370,7 @@ The node refuses linked mount paths or a missing bubblewrap binary.
 |---|---|
 | Codex | `resume <id> --sandbox workspace-write --ask-for-approval on-request` |
 | Claude | `--resume <id> --permission-mode acceptEdits --strict-mcp-config --settings <required sandbox>` |
-| Antigravity | `--conversation <id> --mode accept-edits --sandbox` |
+| Antigravity | `--conversation <id> --mode auto --sandbox` |
 | OpenCode | `--session <id>` |
 | Gentle Shell | `--isolated -- --session-dir <attempt>/sessions --session <id> --no-mcp` (`--home <folder>` replaces `--isolated` when configured) |
 
@@ -387,6 +400,21 @@ desktop-only run does not exercise the node's pipes, file limits or PTY.
 ## Limits
 
 - These profiles are not a general CLI runner or session migration mechanism.
+- Each cloud agent attempt is bounded by its own 4-hour active execution permit
+  (independent of VM auto-stop); opening an interactive terminal does not extend
+  that clock.
+- Missing provider CLIs (for example OpenCode) must be installed on the VM and
+  registered by re-running `aether-vm.sh` or `cloud_machine(action="prepare")`;
+  guided `auth_login` only authenticates profiles already installed and
+  configured in policy.
+- Autonomous `agent-exec` units run with `PrivateDevices=yes` without a fresh
+  `devpts` mount, and Claude enforces its own nested sandbox. Launching nested
+  PTY/TUI processes (such as Aether's terminal screen) inside an autonomous
+  Claude session can therefore fail depending on the VM kernel/namespace setup
+  (even if `tmux` works in a given run).
+- `agy --input-format stream-json` has no verified interactive approval-reply
+  wire schema in this repository yet; autonomous VM tasks rely on
+  `--mode auto --sandbox` and require external Linux VM validation of `agy` CLI.
 - Claude, Antigravity and Gentle Shell were tried without a screen on a PC. Their
   confinement on a node with a real login is still to be observed.
 - No real Codex session, SSH connection, or remote account was accessed during
