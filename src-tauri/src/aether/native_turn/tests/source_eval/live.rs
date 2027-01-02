@@ -320,6 +320,10 @@ fn opencode_user_config(host: &Host) -> Option<PathBuf> {
 }
 
 fn runner(host: &Host, engine: &str) -> Option<Box<dyn NativeRunner>> {
+    runner_with_pool(host, engine, optional("AETHER_PROBE_WARM").as_deref() == Some("1"))
+}
+
+fn runner_with_pool(host: &Host, engine: &str, warm: bool) -> Option<Box<dyn NativeRunner>> {
     match engine {
         "claude" if availability::claude(host) == Availability::Ready =>
             Some(Box::new(crate::assistant_claude::ClaudeProvider::detect_with(host).native_runner())),
@@ -333,7 +337,7 @@ fn runner(host: &Host, engine: &str) -> Option<Box<dyn NativeRunner>> {
                 crate::assistant_agy::default_workspace(),
                 crate::assistant_agy::DEFAULT_MODEL.into(),
             )
-            .with_warm_pool(false);
+            .with_warm_pool(warm);
             if let Some(home) = &host.home {
                 runner = runner.with_gemini_source(home.join(".gemini"));
             }
@@ -348,7 +352,7 @@ fn runner(host: &Host, engine: &str) -> Option<Box<dyn NativeRunner>> {
                 String::new(),
             )
             .with_user_config(opencode_user_config(host))
-            .with_warm_pool(false);
+            .with_warm_pool(warm);
             Some(Box::new(runner))
         }
         _ => None,
@@ -762,7 +766,8 @@ mod operation_probe {
         }
         let mut receipts = acted(&r).into_iter().filter(|entry| entry.action_kind == "aether_operation").collect::<Vec<_>>();
         receipts.sort_by_key(|entry| entry.timestamp);
-        assert_eq!(receipts.len(), 2);
+        let statuses: Vec<&str> = receipts.iter().map(|e| e.execution_status.as_str()).collect();
+        assert_eq!(receipts.len(), 2, "{engine}: expected 2 operation receipts, got statuses={statuses:?}, proof_in_reply={}", answer.contains(&proof));
         assert!(receipts.iter().all(|entry| entry.approved_by_user == (route == Route::Shell)));
         assert_eq!(receipts[0].execution_status, "failed");
         assert_eq!(receipts[1].execution_status, if route == Route::Shell { "ok" } else { "auto_ok" });
