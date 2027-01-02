@@ -272,3 +272,20 @@ fn terminal_refuses_expired_attempt_even_after_admission() {
     write_status(&f.0.run_dir(RUN, 1), &status).unwrap();
     assert_eq!(start(&f.0, RUN, &digest, 0).unwrap_err(), "attempt permit expired");
 }
+
+#[test]
+fn finish_expired_records_permit_elapsed_for_matching_attended_visit_only() {
+    let (f, digest, mut status) = admitted("finish-expired", true);
+    let dir = f.0.run_dir(RUN, 1);
+    status.state = "running".into();
+    write_status(&dir, &status).unwrap();
+    status.state = "attended".into();
+    status.visit = 2;
+    write_status(&dir, &status).unwrap();
+    // Stale visit number never closes a newer visit.
+    finish_expired(&f.0, RUN, &digest, 1).unwrap();
+    assert_eq!(f.0.checked(RUN, Some(&digest), false).unwrap().0.state, "attended");
+    finish_expired(&f.0, RUN, &digest, 2).unwrap();
+    let (saved, _) = f.0.checked(RUN, Some(&digest), false).unwrap();
+    assert_eq!((saved.state.as_str(), saved.reason.as_deref(), saved.exit_code), ("ended", Some("permit_elapsed"), None));
+}

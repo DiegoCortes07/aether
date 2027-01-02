@@ -1109,6 +1109,16 @@ fn drive_delivery(
                 let run_id = rec.state.active_run_id.clone().unwrap();
                 match follow(db, repo, project, &run_id, io)? {
                     End::Closing => return Ok(render_report(&rec)),
+                    End::Unconfirmed { deadline_passed, .. } => {
+                        let mut interim = render_report(&rec);
+                        let msg = if deadline_passed {
+                            "La VM responde, pero el agente de conflictos superó su límite de tiempo sin dejar recibo final; pide el resultado para comprobarlo."
+                        } else {
+                            "La VM responde, pero no pudo confirmar el cierre del agente de conflictos; pide el resultado para comprobarlo."
+                        };
+                        interim.diagnostics.push(msg.into());
+                        return Ok(interim);
+                    }
                     End::Silent(_) => {
                         let mut interim = render_report(&rec);
                         interim.diagnostics.push(
@@ -1285,6 +1295,16 @@ fn drive_delivery(
                 let run_id = rec.state.active_run_id.clone().unwrap();
                 match follow(db, repo, project, &run_id, io)? {
                     End::Closing => return Ok(render_report(&rec)),
+                    End::Unconfirmed { deadline_passed, .. } => {
+                        let mut interim = render_report(&rec);
+                        let msg = if deadline_passed {
+                            "La VM responde, pero la compilación superó su límite de tiempo sin dejar recibo final; pide el resultado para comprobarlo."
+                        } else {
+                            "La VM responde, pero no pudo confirmar el cierre de la compilación; pide el resultado para comprobarlo."
+                        };
+                        interim.diagnostics.push(msg.into());
+                        return Ok(interim);
+                    }
                     End::Silent(_) => {
                         let mut interim = render_report(&rec);
                         interim.diagnostics.push(
@@ -1498,6 +1518,16 @@ fn drive_delivery(
                 let run_id = rec.state.active_run_id.clone().unwrap();
                 match follow(db, repo, project, &run_id, io)? {
                     End::Closing => return Ok(render_report(&rec)),
+                    End::Unconfirmed { deadline_passed, .. } => {
+                        let mut interim = render_report(&rec);
+                        let msg = if deadline_passed {
+                            "La VM responde, pero el agente de reparación superó su límite de tiempo sin dejar recibo final; pide el resultado para comprobarlo."
+                        } else {
+                            "La VM responde, pero no pudo confirmar el cierre de la reparación; pide el resultado para comprobarlo."
+                        };
+                        interim.diagnostics.push(msg.into());
+                        return Ok(interim);
+                    }
                     End::Silent(_) => {
                         let mut interim = render_report(&rec);
                         interim.diagnostics.push(

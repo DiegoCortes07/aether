@@ -3188,3 +3188,42 @@ fn cloud_auth_cancel_stops_active_login_via_chat_intercept_and_tool() {
     assert!(cancelled.contains("Cancelé el inicio de sesión de Codex en «nube»"), "{cancelled}");
     idle(&h);
 }
+
+#[test]
+fn permit_elapsed_and_expired_uncertain_runs_never_claim_vm_stopped_responding() {
+    let (h, cloud, _) = rig();
+    cloud.states.set(vec![(0, "permit_elapsed")]);
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Prueba de acceso"}));
+    h.aether.say("sí").unwrap();
+    let told = notice(&h, "límite de 4 h");
+    idle(&h);
+    assert!(told.contains("VM sigue activa"), "{told}");
+    assert!(!told.contains("dejó de responder"), "{told}");
+
+    // Older node reporting `uncertain` past the 4h deadline on a reachable VM must not blame VM outage,
+    // and `status` must not re-spawn background alerts for an already-expired uncertain run.
+    let (cloud2, mut db2) = lab(VM);
+    let data2 = home(&db2);
+    let repo2 = Checkout::new(&SystemRunner, &cloud2.pc);
+    let plan = cloud2.with(|io| {
+        prepare(&mut db2, &repo2, &cloud2.project, &Work::agent(Some("claude"), "Encargo previo").unwrap(), None, io)
+    }).unwrap();
+    let r = cloud2.with(|io| launch(&mut db2, &repo2, &plan, io)).unwrap();
+    let now_past = r.plan.run.permit.deadline_ms + super::super::LATE_MS + 60_000;
+    cloud2.now.set(now_past);
+    cloud2.states.set(vec![(0, "uncertain")]);
+    let report = cloud2.with(|io| attend(&mut db2, &repo2, &cloud2.project, r.id(), Some("main"), io, None))
+        .unwrap()
+        .expect("unconfirmed report");
+    assert!(!report.ok);
+    assert!(report.text.contains("sigue respondiendo") && report.text.contains("límite de tiempo"), "{}", report.text);
+    assert!(!report.text.contains("dejó de responder"), "{}", report.text);
+    assert!(state(&db2, &db2.lookup(&cloud2.project, r.id()).unwrap(), None, now_past).contains("plazo vencido sin recibo final"));
+    drop(db2);
+    let cloud2 = Arc::new(cloud2);
+    let h2 = open_aether(&cloud2, &data2);
+    let status = answered(&h2, &cloud2, json!({"action":"status"}));
+    assert!(status.contains("plazo vencido sin recibo final"), "{status}");
+    assert!(!status.contains("Sigo pendiente de"), "expired uncertain run must not re-spawn background alerts: {status}");
+    assert!(h2.aether.background.running().is_empty());
+}

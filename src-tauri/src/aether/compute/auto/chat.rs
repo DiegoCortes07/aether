@@ -490,12 +490,21 @@ fn attend(
                 Some(Outcome::Cancelled) => State::Cancelled,
                 Some(Outcome::Incomplete) | None => State::Unknown,
             },
-            End::Lost(_) | End::Silent(_) | End::Closing => State::Unknown,
+            End::Lost(_) | End::Unconfirmed { .. } | End::Silent(_) | End::Closing => State::Unknown,
         };
         match &end {
             End::Done(r) if state == State::Failed => {
                 let code = r.receipt.as_ref().and_then(|v| v["exit_code"].as_i64()).and_then(|code| i32::try_from(code).ok());
                 failed = Some((trace, code, deliver::failure(r, false)));
+            }
+            End::Unconfirmed { deadline_passed, .. } => {
+                let note = if *deadline_passed {
+                    "La VM responde, pero el encargo superó su límite de tiempo sin dejar recibo final."
+                } else {
+                    "La VM responde, pero no pudo confirmar cómo terminó el encargo."
+                };
+                trace.left(None, note, "");
+                trace.finish(state, &session);
             }
             End::Silent(_) => {
                 trace.left(None, "La máquina dejó de responder y no sé cómo terminó.", "");
@@ -509,6 +518,20 @@ fn attend(
         End::Done(r) => (r, false),
         End::Lost(r) => (r, true),
         End::Closing => return Ok(None),
+        End::Unconfirmed { record: r, deadline_passed } => {
+            let detail = if deadline_passed {
+                format!(
+                    "«{}» sigue respondiendo, pero {} superó su límite de tiempo y su proceso o terminal se cerró sin recibo final. Queda registrado: pide el resultado si quieres comprobar qué quedó o abre una nueva tarea.",
+                    r.plan.run.destination, what(&r)
+                )
+            } else {
+                format!(
+                    "«{}» sigue respondiendo, pero no pudo confirmar cómo terminó {} (el proceso o terminal no dejó recibo final). Queda registrado: pide el resultado para volver a comprobarlo.",
+                    r.plan.run.destination, what(&r)
+                )
+            };
+            return Ok(Some(Report::new(false, detail)));
+        }
         End::Silent(r) => return Ok(Some(Report::new(false, format!(
             "«{}» dejó de responder y no sé cómo terminó {}. Queda registrado: cuando la máquina esté encendida, pide el resultado y sigo desde ahí.",
             r.plan.run.destination, what(&r))))),
@@ -696,7 +719,13 @@ fn overview(
 
 fn state(db: &Store, r: &Record, step: Option<&str>, now: u64) -> String {
     if r.phase != Phase::Ended {
-        let step = step.filter(|step| !step.is_empty()).map_or_else(|| doing(r), str::to_owned);
+        let step = step.filter(|step| !step.is_empty()).map_or_else(|| {
+            if r.phase == Phase::Uncertain && now >= r.plan.run.permit.deadline_ms {
+                "plazo vencido sin recibo final".into()
+            } else {
+                doing(r)
+            }
+        }, str::to_owned);
         return format!("{step} · desde hace {}", elapsed(now.saturating_sub(r.created_ms)));
     }
     match r.outcome {
@@ -706,6 +735,7 @@ fn state(db: &Store, r: &Record, step: Option<&str>, now: u64) -> String {
             None => "terminó bien".into(),
         },
         Some(Outcome::Cancelled) => "se canceló".into(),
+        Some(Outcome::Failed) if continuity::permit_timeout(r) => "se detuvo al cumplirse el límite de 4 h".into(),
         Some(Outcome::Failed) => "no terminó bien; pide su resultado para ver el motivo".into(),
         Some(Outcome::Refused) => "la máquina no lo admitió".into(),
         _ => deliver::branch(db, r).map_or_else(|| "se cortó".into(), |branch| format!("se cortó; lo que dejó está en la rama {branch}")),
@@ -1288,6 +1318,11 @@ impl Aether {
                 if authorized_origin(&db, root, r.id()).is_err() { continue; }
                 if r.phase == Phase::Ended && deliver::settled(&db, &r) {
                     if !visits::pending(&db, &r, &io) { continue; }
+                }
+                if r.phase == Phase::Uncertain
+                    && now_ms() >= r.plan.run.permit.deadline_ms.saturating_add(super::LATE_MS)
+                {
+                    continue;
                 }
                 if self.cloud_resume(&db, &r, root, None, self.origin().taking_up()).is_ok() { text.push_str(&format!("\nSigo pendiente de {:.8} y te aviso cuando tenga su resultado.", r.id())); }
             }

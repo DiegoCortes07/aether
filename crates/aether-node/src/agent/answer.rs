@@ -17,7 +17,7 @@ pub(super) fn read(node: &AgentNode, run: &str, attempt: u32, epoch: u64, spec_s
     let (status, spec) = { let _guard = node.guard()?; node.checked(run, Some(spec_sha), false)? };
     if !matches!(status.state.as_str(), "ended" | "waiting" | "suspended") { return Err("agent has not stopped".into()); }
     let dir = node.run_dir(run, attempt);
-    let is_failed = status.reason.as_deref() == Some("agent_failed");
+    let is_failed = matches!(status.reason.as_deref(), Some("agent_failed" | "permit_elapsed"));
     let log_path = dir.join("agent.log");
     let err_path = dir.join(super::ERRORS);
     let stderr_raw = if is_failed { read_stderr(&err_path) } else { None };

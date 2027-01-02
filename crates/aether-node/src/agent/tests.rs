@@ -675,3 +675,65 @@ fn hello_advertises_auth_and_diagnostics_capabilities_and_strict_auth_requests()
     assert!(auth_unit.iter().any(|a| a == "/usr/bin/bwrap"));
     assert_eq!(auth_unit.last().map(String::as_str), Some(sid));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn expired_inactive_running_or_attended_run_reconciles_to_permit_elapsed_without_reboot_false_positive() {
+    let seed = |name: &str, expired: bool, attended: bool| -> (Fixture, String) {
+        let mut f = Fixture::new(name);
+        f.0.policy.terminal = true;
+        let (_, start) = f.prepare();
+        let Request::Start { spec, .. } = start else { panic!("expected start") };
+        let mut spec = AgentSpec::parse(spec.as_bytes()).unwrap();
+        let now = now_ms();
+        if expired { spec.run.permit.deadline_ms = now - 1; }
+        let wire = serde_json::to_string(&spec).unwrap();
+        let digest = sha256(wire.as_bytes());
+        let approval = spec.approval(wire.as_bytes(), now - 1000).unwrap();
+        let origin = serde_json::from_value(json!({
+            "wall_ms": now - 2000, "boot_ms": crate::budget::boot_ms().unwrap()
+        })).unwrap();
+        let boot = (f.0.read_boot)().unwrap();
+        let budget = Budget::issue(Some(origin), &spec.run, 1, &digest, &boot).unwrap();
+        let mut status = f.0.publish_with_budget(&spec, 1, &wire, &approval, &budget).unwrap();
+        let dir = f.0.run_dir(RUN, 1);
+        status.state = "running".into();
+        write_status(&dir, &status).unwrap();
+        if attended {
+            status.state = "attended".into();
+            status.visit = 1;
+            write_status(&dir, &status).unwrap();
+        }
+        f.0.unit_state = |_| Ok(crate::UnitState::Inactive);
+        (f, digest)
+    };
+
+    // 1. Inactive running worker after 4h expiry reconciles to ended/permit_elapsed.
+    let (f, digest) = seed("reconcile-running", true, false);
+    let reply = f.request("agent_status", &digest);
+    assert_eq!(reply["result"]["state"], "ended");
+    assert_eq!(reply["result"]["reason"], "permit_elapsed");
+    assert_eq!(reply["result"]["exit_code"], Value::Null);
+
+    // 2. Inactive attended terminal after 4h expiry reconciles on agent_visit and agent_status.
+    let (f, digest) = seed("reconcile-attended", true, true);
+    assert_eq!(f.request("agent_visit", &digest)["result"], json!({"visit":1,"state":"unavailable"}));
+    let reply = f.request("agent_status", &digest);
+    assert_eq!(reply["result"]["state"], "ended");
+    assert_eq!(reply["result"]["reason"], "permit_elapsed");
+    assert_eq!(reply["result"]["exit_code"], Value::Null);
+
+    // 3. Inactive unit BEFORE expiry stays uncertain (crash is not permit_elapsed).
+    let (f, digest) = seed("crash-before-expiry", false, true);
+    assert_eq!(f.request("agent_visit", &digest)["result"], json!({"visit":1,"state":"unavailable"}));
+    let reply = f.request("agent_status", &digest);
+    assert_eq!(reply["result"]["state"], "uncertain");
+    assert_eq!(reply["result"]["reason"], "worker_status_unavailable");
+
+    // 4. Rebooted VM (different boot identity) fails closed to uncertain even after deadline.
+    let (mut f, digest) = seed("reboot-fail-closed", true, false);
+    f.0.read_boot = || Ok("e".repeat(32));
+    let reply = f.request("agent_status", &digest);
+    assert_eq!(reply["result"]["state"], "uncertain");
+    assert_eq!(reply["result"]["reason"], "worker_status_unavailable");
+}

@@ -331,6 +331,7 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
         ("ended",Some("cancelled"),None) if r.stop_requested => Some(Outcome::Cancelled),
         ("ended",Some("completed"),Some(0)) => Some(Outcome::Passed),
         ("ended",Some("agent_failed"),None | Some(1..=255)) => Some(Outcome::Failed),
+        ("ended",Some("permit_elapsed"),None) => Some(Outcome::Failed),
         _ => return db.observe(r,Observation::Unknown,now),
     };
     let receipt = json!({"state":state,"reason":reason,"exit_code":code,"spec_sha":digest,"attempt":1});
@@ -340,10 +341,18 @@ fn update(db:&mut Store, r:&Record, reply:&Value, digest:&str, start:bool, now:u
     }
 }
 
+pub(super) fn permit_timeout(r: &Record) -> bool {
+    r.outcome == Some(Outcome::Failed)
+        && r.receipt.as_ref().is_some_and(|v| v["reason"] == "permit_elapsed"
+            && v.get("exit_code") == Some(&Value::Null))
+}
+
 pub(super) fn state(r:&Record, now:u64) -> String {
     match (r.phase, r.outcome) {
         (Phase::Ended, Some(Outcome::Passed)) if !super::loss::closed_by_user(r) =>
             format!("{} terminó · no demuestra pruebas ni integración", r.agent_name()),
+        (Phase::Ended, Some(Outcome::Failed)) if permit_timeout(r) =>
+            format!("{} se detuvo al cumplirse el límite de 4 h · no se reintentará", r.agent_name()),
         (Phase::Ended, Some(Outcome::Failed)) =>
             format!("{} falló · revisa el equipo; no se reintentará", r.agent_name()),
         _ => fixed_state(r, now).into(),

@@ -45,7 +45,7 @@ const STEPS: u32 = 10;
 const LOST_MS: u64 = 3 * MINUTE;
 /// How long it may not answer at all, and how late a job may be, before nobody waits for it any longer.
 const SILENT_MS: u64 = 30 * MINUTE;
-const LATE_MS: u64 = 15 * MINUTE;
+pub(super) const LATE_MS: u64 = 15 * MINUTE;
 
 /// What the steps of a job need from outside.
 pub(super) struct Io<'a> {
@@ -857,7 +857,10 @@ pub(super) enum End {
     Done(Record),
     /// The machine did not know the job any longer, and it was closed there so that it can never run.
     Lost(Record),
-    /// It is still open: its machine does not answer, or cannot tell what became of it.
+    /// The machine IS reachable and replied, but could not confirm a final receipt
+    /// (e.g. a worker/terminal closed on the 4h permit limit on an older node).
+    Unconfirmed { record: Record, deadline_passed: bool },
+    /// It is still open: its machine does not answer at all (transport silence).
     Silent(Record),
     /// Aether is closing. Whoever asks for the result continues from here.
     Closing,
@@ -912,6 +915,7 @@ fn follow_observed(
     let mut live: Option<live::Feed<'_>> = None;
     let (mut quiet, mut lost) = (None, None);
     let (mut asked, mut failures, mut closed) = (false, 0, false);
+    let mut last_replied = false;
     loop {
         let r = db.lookup(project, id)?;
         if r.phase == Phase::Ended {
@@ -935,7 +939,16 @@ fn follow_observed(
             });
         }
         let late = asked && now >= r.plan.run.permit.deadline_ms.saturating_add(LATE_MS);
-        if late || since(quiet) >= SILENT_MS || since(lost) >= 3 * LOST_MS { return Ok(End::Silent(r)); }
+        if late || since(quiet) >= SILENT_MS || since(lost) >= 3 * LOST_MS {
+            return Ok(if last_replied {
+                End::Unconfirmed {
+                    deadline_passed: now >= r.plan.run.permit.deadline_ms,
+                    record: r,
+                }
+            } else {
+                End::Silent(r)
+            });
+        }
         asked = true;
         (io.say)(&doing(&r));
         // A machine that restarted, or that never got the order, does not know the job. Stopping it there is what
@@ -949,14 +962,17 @@ fn follow_observed(
         };
         closed |= close;
         let missing = Cell::new(false);
+        let replied = Cell::new(false);
         let request = |dir: &Path, machine: &Machine, message: &Value| {
             let answer = (io.request)(dir, machine, message);
+            replied.set(answer.is_ok());
             missing.set(answer.as_ref().is_ok_and(|reply| absent(&r, message, reply)));
             answer
         };
         match step(db, repo, &r, action, io.now, &request) {
             Ok(next) => {
                 failures = 0;
+                last_replied = replied.get();
                 let known = matches!(next.phase, Phase::Active | Phase::Ended);
                 quiet = if known { None } else { quiet.or(Some(now)) };
                 lost = if !known && missing.get() { lost.or(Some(now)) } else { None };

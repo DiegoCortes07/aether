@@ -191,6 +191,7 @@ struct AgentNode {
     policy: AgentPolicy,
     root: PathBuf,
     read_boot: fn() -> Result<String, String>,
+    unit_state: fn(&StatusRecord) -> Result<super::UnitState, String>,
 }
 
 impl AgentNode {
@@ -201,12 +202,17 @@ impl AgentNode {
         ensure_private_dir(&root.join("runs"))?;
         ensure_private_dir(&root.join("cancelled"))?;
         ensure_private_dir(&root.join("auth"))?;
-        Ok(Self { policy, root, read_boot: super::kernel_boot_identity })
+        Ok(Self { policy, root, read_boot: super::kernel_boot_identity, unit_state: terminal::unit_state })
     }
 
     #[cfg(test)]
     fn fixture(policy: AgentPolicy, root: PathBuf) -> Self {
-        Self { policy, root, read_boot: || Ok("d".repeat(32)) }
+        Self {
+            policy,
+            root,
+            read_boot: || Ok("d".repeat(32)),
+            unit_state: |_| Ok(super::UnitState::Active),
+        }
     }
 
     #[cfg(test)]
@@ -340,9 +346,16 @@ impl AgentNode {
             Request::Visit { run, attempt, epoch, spec_sha, .. } => {
                 if !valid_identity(&run, attempt, epoch, &spec_sha) { return failure(rid, "denied", "invalid_identity"); }
                 match self.checked(&run, Some(&spec_sha), false) {
-                    Ok((status, _)) => {
+                    Ok((mut status, _)) => {
+                        let inactive = matches!(status.state.as_str(), "attended" | "running" | "accepted")
+                            && matches!((self.unit_state)(&status), Ok(super::UnitState::Inactive));
+                        if inactive {
+                            if let Some(reconciled) = self.reconcile_expired(&run, &spec_sha) {
+                                status = reconciled;
+                            }
+                        }
                         let state = match (status.state.as_str(), status.reason.as_deref()) {
-                            ("attended" | "running" | "accepted", _) => "running",
+                            ("attended" | "running" | "accepted", _) if !inactive => "running",
                             ("ended", Some("completed")) => "completed",
                             _ => "unavailable",
                         };
@@ -536,6 +549,37 @@ impl AgentNode {
         status_response(rid, status)
     }
 
+    /// When the worker or terminal unit is confirmed inactive and the sealed
+    /// execution budget proves the permit has elapsed (same boot, valid clock),
+    /// record `ended/permit_elapsed` instead of reporting transient `uncertain`.
+    /// Fails closed (returns `None`) if the clock or boot identity is doubtful,
+    /// the budget is missing/still live, or the unit is not confirmed inactive.
+    fn reconcile_expired(&self, run: &str, digest: &str) -> Option<StatusRecord> {
+        let _guard = self.guard().ok()?;
+        let (mut latest, spec) = self.checked(run, Some(digest), false).ok()?;
+        if matches!(latest.state.as_str(), "ended" | "waiting" | "suspended") {
+            return Some(latest);
+        }
+        if !matches!(latest.state.as_str(), "accepted" | "running" | "attended") {
+            return None;
+        }
+        if !matches!((self.unit_state)(&latest), Ok(super::UnitState::Inactive)) {
+            return None;
+        }
+        let dir = self.run_dir(run, 1);
+        let boot = (self.read_boot)().ok()?;
+        let budget = Budget::load(&dir, &spec.run, 1, digest, &boot).ok()?;
+        if !matches!(budget.live(), Ok(false)) {
+            return None;
+        }
+        latest.state = "ended".into();
+        latest.reason = Some("permit_elapsed".into());
+        latest.exit_code = None;
+        latest.quota_until_ms = None;
+        write_status(&dir, &latest).ok()?;
+        Some(latest)
+    }
+
     fn status(&self, rid: u64, run: &str, attempt: u32, epoch: u64, digest: &str) -> Value {
         if !valid_identity(run, attempt, epoch, digest) {
             return failure(rid, "denied", "invalid_identity");
@@ -557,7 +601,7 @@ impl AgentNode {
         };
         drop(guard);
         if matches!(record.state.as_str(), "accepted" | "running" | "attended" | "stopping") {
-            match terminal::unit_state(&record) {
+            match (self.unit_state)(&record) {
                 Ok(super::UnitState::Active) => {}
                 Ok(super::UnitState::Inactive) if record.state == "stopping" => {
                     let Ok(_guard) = self.guard() else { return failure(rid, "error", "state_busy"); };
@@ -573,7 +617,14 @@ impl AgentNode {
                     }
                     return status_response(rid, latest);
                 }
-                Ok(super::UnitState::Inactive) | Err(_) => {
+                Ok(super::UnitState::Inactive) => {
+                    if let Some(reconciled) = self.reconcile_expired(run, digest) {
+                        return status_response(rid, reconciled);
+                    }
+                    record.state = "uncertain".into();
+                    record.reason = Some("worker_status_unavailable".into());
+                }
+                Err(_) => {
                     record.state = "uncertain".into();
                     record.reason = Some("worker_status_unavailable".into());
                 }
@@ -876,15 +927,27 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     });
     drop(guard);
     let outcome = if delivered {
-        launch::supervise(
+        launch::supervise_checked(
             || budget.effective_ms().is_ok(),
             || child.try_wait().map_err(|_| ()),
             || thread::sleep(Duration::from_millis(200)),
         )
-    } else { Err(()) };
+    } else if matches!(budget.live(), Ok(false)) {
+        launch::Supervision::Expired
+    } else {
+        launch::Supervision::Failed
+    };
     let exit = match outcome {
-        Ok(exit) => exit,
-        Err(()) => {
+        launch::Supervision::Exited(exit) => exit,
+        launch::Supervision::Expired => {
+            let _ = child.kill();
+            let _ = child.try_wait();
+            if matches!(budget.live(), Ok(false)) {
+                return launch::expire_after_spawn(&node, run, attempt, epoch, &status.spec_sha);
+            }
+            return launch::post_spawn_uncertain(&node, run, attempt, epoch, &status.spec_sha);
+        }
+        launch::Supervision::Failed => {
             // Do not block waiting for the agent. Exiting the wrapper lets
             // KillMode=control-group cover descendants. No receipt is claimed.
             let _ = child.kill();

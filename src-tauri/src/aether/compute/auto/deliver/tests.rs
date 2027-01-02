@@ -457,3 +457,17 @@ fn a_job_the_machine_lost_is_told_apart_from_a_cancelled_one() {
     for text in [&lost.text, &stopped.text] { assert!(!text.contains("No pude leer el motivo"), "{text}"); }
     assert!(settled(&db, &r));
 }
+
+#[test]
+fn agent_permit_elapsed_reports_4h_limit_without_auth_or_missing_reason_warning() {
+    let (cloud, mut db) = lab(AGENT);
+    cloud.then(0, "permit_elapsed");
+    let r = cloud.run(&mut db, &Work::agent(None, "Mira").unwrap());
+    assert_eq!(r.outcome, Some(Outcome::Failed));
+    let report = tell(&cloud, &db, &r, false);
+    assert!(!report.ok);
+    assert!(report.text.contains("límite de 4 h") && report.text.contains("VM sigue activa"), "{}", report.text);
+    assert!(!report.text.contains("dejó de responder"), "{}", report.text);
+    assert!(!report.text.contains("No pude leer el motivo"), "{}", report.text);
+    assert!(!report.text.contains("autenticación"), "{}", report.text);
+}

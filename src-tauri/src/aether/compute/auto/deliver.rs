@@ -97,7 +97,7 @@ fn agent(db: &Store, repo: &Checkout<'_>, r: &Record, branch: Option<&str>, lost
         // Bounded provider/CLI auth diagnostics are actionable evidence, never authority to loop on
         // broken credentials. Keep all 5 providers' auth failures out of automatic continuation.
         let auth_failed = !lost && !r.stop_requested && !loss::closed_by_user(r)
-            && r.outcome == Some(Outcome::Failed) && !node::permit_timeout(r) && !node::idle_timeout(r)
+            && r.outcome == Some(Outcome::Failed) && !is_permit_timeout(r) && !node::idle_timeout(r)
             && last.as_ref().is_ok_and(|ans| {
                 let primary = if ans.error { ans.whole.as_str() } else { "" };
                 ans.error_kind.as_deref() == Some("auth")
@@ -317,6 +317,10 @@ fn took(r: &Record) -> String {
     elapsed(worked.unwrap_or_else(|| r.changed_ms.saturating_sub(r.created_ms)))
 }
 
+fn is_permit_timeout(r: &Record) -> bool {
+    node::permit_timeout(r) || continuity::permit_timeout(r)
+}
+
 pub(super) fn failure(r: &Record, lost: bool) -> String {
     let reason = r.receipt.as_ref().and_then(|v| v["reason"].as_str());
     match r.outcome {
@@ -325,6 +329,7 @@ pub(super) fn failure(r: &Record, lost: bool) -> String {
         _ if loss::closed_by_user(r) => "se cerró su seguimiento en este PC".into(),
         Some(Outcome::Cancelled) => "se canceló".into(),
         Some(Outcome::Refused) => refusal(reason.unwrap_or_default()),
+        Some(Outcome::Failed) if continuity::permit_timeout(r) => "se cumplió el límite de 4 h del encargo (la VM sigue activa)".into(),
         Some(Outcome::Failed) if node::permit_timeout(r) => "se acabó su plazo".into(),
         Some(Outcome::Failed) if node::idle_timeout(r) => "pasó 15 minutos sin avanzar y se detuvo".into(),
         Some(Outcome::Failed) => format!("falló tras {}", took(r)),
@@ -417,7 +422,7 @@ fn steps(r: &Record, io: &Io<'_>) -> String {
 /// Says that the reason of a failure is missing, unless the sentence before already tells it (`failure`). A model that is
 /// not told so makes one up, or promises to come back with it.
 fn unread(r: &Record, lost: bool, why: &str) -> String {
-    let told = lost || r.stop_requested || r.outcome != Some(Outcome::Failed) || node::permit_timeout(r) || node::idle_timeout(r);
+    let told = lost || r.stop_requested || r.outcome != Some(Outcome::Failed) || is_permit_timeout(r) || node::idle_timeout(r);
     if told { return String::new(); }
     let code = match r.receipt.as_ref().and_then(|v| v["exit_code"].as_i64()) {
         Some(code) => format!("Código de salida: {code}"),

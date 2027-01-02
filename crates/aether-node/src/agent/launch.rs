@@ -100,19 +100,39 @@ fn enlarge(pipe: &impl std::os::unix::io::AsRawFd, bytes: usize) -> Result<(), (
 #[cfg(not(target_os = "linux"))]
 fn enlarge(_: &impl std::os::unix::io::AsRawFd, _: usize) -> Result<(), ()> { Err(()) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Supervision<T> {
+    Exited(T),
+    Expired,
+    Failed,
+}
+
 /// Deadline-first polling keeps the process wait interruptible by the sealed
 /// clock. The poll closure must be nonblocking; tests inject all three steps.
-pub(super) fn supervise<T>(
+pub(super) fn supervise_checked<T>(
     mut in_time: impl FnMut() -> bool,
     mut poll: impl FnMut() -> Result<Option<T>, ()>,
     mut pause: impl FnMut(),
-) -> Result<T, ()> {
+) -> Supervision<T> {
     loop {
-        if !in_time() { return Err(()); }
-        if let Some(value) = poll()? {
-            return if in_time() { Ok(value) } else { Err(()) };
+        if !in_time() { return Supervision::Expired; }
+        match poll() {
+            Ok(Some(value)) => return if in_time() { Supervision::Exited(value) } else { Supervision::Expired },
+            Ok(None) => pause(),
+            Err(()) => return Supervision::Failed,
         }
-        pause();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn supervise<T>(
+    in_time: impl FnMut() -> bool,
+    poll: impl FnMut() -> Result<Option<T>, ()>,
+    pause: impl FnMut(),
+) -> Result<T, ()> {
+    match supervise_checked(in_time, poll, pause) {
+        Supervision::Exited(value) => Ok(value),
+        Supervision::Expired | Supervision::Failed => Err(()),
     }
 }
 
@@ -204,6 +224,34 @@ fn write_pre_spawn_note(dir: &std::path::Path, note: &str) {
     };
     let _ = file.write_all(bytes);
     let _ = file.flush();
+}
+
+/// The sealed execution permit elapsed while the child was running and the
+/// wrapper stopped it. Record `permit_elapsed` only if the attempt is still
+/// `running` (never overwrite `stopping`, `attended`, `waiting`, or `ended`).
+pub(super) fn expire_after_spawn(
+    node: &AgentNode,
+    run: &str,
+    attempt: u32,
+    epoch: u64,
+    digest: &str,
+) -> Result<i32, String> {
+    if !super::valid_identity(run, attempt, epoch, digest) {
+        return Err("invalid agent attempt identity".into());
+    }
+    let _guard = node.guard().map_err(|_| "agent state busy after launch")?;
+    let (mut status, _) = node.checked(run, Some(digest), false)
+        .map_err(|_| "agent identity changed after launch")?;
+    if status.state == "running" {
+        let dir = node.run_dir(run, attempt);
+        status.state = "ended".into();
+        status.reason = Some("permit_elapsed".into());
+        status.exit_code = None;
+        status.quota_until_ms = None;
+        write_status(&dir, &status)
+            .map_err(|_| "agent expiry state unavailable")?;
+    }
+    Err("agent permit expired".into())
 }
 
 /// A child exists or may have exited, but no authoritative completion was

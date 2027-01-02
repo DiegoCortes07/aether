@@ -91,6 +91,7 @@ impl History {
                 ("ended",Some("quota_stopped_by_user")) => "espera por cuota cerrada por el usuario",
                 ("ended",Some("cancelled")) => "cancelación registrada",
                 ("ended",Some("agent_failed")) => "fallo del proceso registrado",
+                ("ended",Some("permit_elapsed")) => "límite de tiempo del encargo agotado (4 h)",
                 ("ended",Some("completed")) => "salida 0 registrada · falta comprobar el resultado",
                 _ => "no se sabe",
             };

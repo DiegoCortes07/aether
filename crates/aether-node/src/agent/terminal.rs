@@ -246,6 +246,8 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
     let dir = node.run_dir(run, 1);
     let (status, spec) = node.checked_terminal(run, digest)?;
     if !eligible(&status) || status.visit + 1 != visit { return Err("visit changed".into()); }
+    let budget = Budget::load(&dir, &spec.run, 1, digest, &(node.read_boot)()?)?;
+    if !budget.live()? { return Err("attempt permit expired".into()); }
     let program = node.policy.program(&spec.profile).ok_or("agent unavailable")?;
     let id = programs::session(&spec.profile, &dir.join("agent.log"))?;
     if installed_version(&spec.profile, &program).is_none() { return Err("agent version changed".into()); }
@@ -264,10 +266,27 @@ pub(super) fn worker(run: &str, digest: &str, number: &str) -> Result<i32, Strin
         if latest.state != "attended" || latest.visit != visit { return Err("visit stopped".into()); }
         programs::prepare_home(Path::new(&home()), &spec.profile, &program, true)?;
         let command = programs::interactive(&spec, &program, &node.root, &dir.join("checkout"), &id)?;
-        pty::serve_guarded(command, &socket(run, visit), fence)
+        // Leave a 1-second margin before systemd RuntimeMaxSec so the worker records `permit_elapsed` cleanly.
+        pty::serve_guarded_until(command, &socket(run, visit), fence, || budget.remaining_secs().is_ok())
     })();
-    finish(&node, run, digest, visit, result.as_ref().ok().copied())?;
-    result
+    match result {
+        Ok(pty::TerminalExit::Exited(code)) => {
+            finish(&node, run, digest, visit, Some(code))?;
+            Ok(code)
+        }
+        Ok(pty::TerminalExit::Expired) => {
+            if matches!(budget.remaining_secs(), Err(ref reason) if crate::budget::denial(reason) == "permit_expired") {
+                finish_expired(&node, run, digest, visit)?;
+            } else {
+                finish(&node, run, digest, visit, None)?;
+            }
+            Err("attempt permit expired".into())
+        }
+        Err(why) => {
+            finish(&node, run, digest, visit, None)?;
+            Err(why)
+        }
+    }
 }
 
 pub(super) fn finish(node: &AgentNode, run: &str, digest: &str, visit: u64, code: Option<i32>) -> Result<(), String> {
@@ -277,6 +296,19 @@ pub(super) fn finish(node: &AgentNode, run: &str, digest: &str, visit: u64, code
         status.state = "ended".into();
         status.reason = Some(if code == Some(0) { "completed" } else { "agent_failed" }.into());
         status.exit_code = code.filter(|c| (0..=255).contains(c));
+        write_status(&node.run_dir(run, 1), &status)?;
+    }
+    Ok(())
+}
+
+pub(super) fn finish_expired(node: &AgentNode, run: &str, digest: &str, visit: u64) -> Result<(), String> {
+    let _guard = node.guard()?;
+    let (mut status, _) = node.checked(run, Some(digest), false)?;
+    if status.state == "attended" && status.visit == visit {
+        status.state = "ended".into();
+        status.reason = Some("permit_elapsed".into());
+        status.exit_code = None;
+        status.quota_until_ms = None;
         write_status(&node.run_dir(run, 1), &status)?;
     }
     Ok(())

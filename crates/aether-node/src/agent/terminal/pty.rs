@@ -211,12 +211,28 @@ impl Viewer {
     }
 }
 
-fn supervise(child: &mut Child, master: RawFd, listener: RawFd) -> io::Result<i32> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerminalExit {
+    Exited(i32),
+    Expired,
+}
+
+fn supervise(
+    child: &mut Child,
+    master: RawFd,
+    listener: RawFd,
+    mut in_time: impl FnMut() -> bool,
+) -> io::Result<TerminalExit> {
     let mut history = VecDeque::with_capacity(HISTORY);
     let mut viewer: Option<Viewer> = None;
     let mut ended = None;
     let mut eof = false;
     loop {
+        if !in_time() {
+            let _ = child.kill();
+            let _ = child.try_wait();
+            return Ok(TerminalExit::Expired);
+        }
         let mut tty = watch(if eof { -1 } else { master }, libc::POLLIN);
         let mut peer = watch(-1, 0);
         if let Some(v) = &viewer {
@@ -255,7 +271,10 @@ fn supervise(child: &mut Child, master: RawFd, listener: RawFd) -> io::Result<i3
         if let Some(status) = child.try_wait()? {
             let elapsed = ended.get_or_insert_with(Instant::now).elapsed();
             if (eof && viewer.as_ref().map_or(true, |v| v.unsent == 0)) || elapsed >= Duration::from_secs(1) {
-                return status.code().ok_or_else(|| io::ErrorKind::Interrupted.into());
+                return status
+                    .code()
+                    .map(TerminalExit::Exited)
+                    .ok_or_else(|| io::ErrorKind::Interrupted.into());
             }
         }
     }
@@ -268,11 +287,19 @@ impl Drop for Bound<'_> {
 
 #[cfg(test)]
 fn serve(command: Command, socket: &Path) -> Result<i32, String> {
-    serve_guarded(command, socket, ())
+    match serve_guarded_until(command, socket, (), || true)? {
+        TerminalExit::Exited(code) => Ok(code),
+        TerminalExit::Expired => Err("terminal_expired".into()),
+    }
 }
 
 /// Keep the cancellation fence through spawn only, never through terminal I/O.
-pub(super) fn serve_guarded(command: Command, socket: &Path, fence: impl Sized) -> Result<i32, String> {
+pub(super) fn serve_guarded_until(
+    command: Command,
+    socket: &Path,
+    fence: impl Sized,
+    in_time: impl FnMut() -> bool,
+) -> Result<TerminalExit, String> {
     let listener = endpoint(socket, true).map_err(|_| "terminal_bind_failed")?;
     let _bound = Bound(socket);
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(|_| "terminal_permissions")?;
@@ -280,7 +307,7 @@ pub(super) fn serve_guarded(command: Command, socket: &Path, fence: impl Sized) 
     let (master, slave) = open().map_err(|_| "terminal_open_failed")?;
     let mut child = spawn(command, slave).map_err(|_| "terminal_spawn_failed")?;
     drop(fence);
-    supervise(&mut child, master.as_raw_fd(), listener.as_raw_fd()).map_err(|_| {
+    supervise(&mut child, master.as_raw_fd(), listener.as_raw_fd(), in_time).map_err(|_| {
         let _ = child.kill();
         let _ = child.try_wait();
         "terminal_aborted".to_owned()

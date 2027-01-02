@@ -359,3 +359,25 @@ fn pre_spawn_failure_with_note_persists_redacted_error_for_agent_answer() {
     assert!(!text.contains(secret), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
 }
+
+#[test]
+fn supervise_checked_distinguishes_permit_expiry_from_poll_failure_and_expire_after_spawn_records_receipt() {
+    assert_eq!(supervise_checked::<i32>(|| false, || Ok(Some(0)), || {}), Supervision::Expired);
+    assert_eq!(supervise_checked::<i32>(|| true, || Err(()), || {}), Supervision::Failed);
+    assert_eq!(supervise_checked(|| true, || Ok(Some(0)), || {}), Supervision::Exited(0));
+    let mut checks = 0;
+    assert_eq!(
+        supervise_checked(|| { checks += 1; checks == 1 }, || Ok(Some(0)), || {}),
+        Supervision::Expired
+    );
+
+    let running = Fixture::new("running");
+    assert!(expire_after_spawn(&running.node, RUN, 1, 1, &running.digest).is_err());
+    let (saved, _) = running.node.checked(RUN, Some(&running.digest), false).unwrap();
+    assert_eq!((saved.state.as_str(), saved.reason.as_deref(), saved.exit_code), ("ended", Some("permit_elapsed"), None));
+
+    let stopping = Fixture::new("stopping");
+    assert!(expire_after_spawn(&stopping.node, RUN, 1, 1, &stopping.digest).is_err());
+    let (saved, _) = stopping.node.checked(RUN, Some(&stopping.digest), false).unwrap();
+    assert_eq!(saved.state, "stopping");
+}

@@ -498,3 +498,35 @@ fn declaring_an_expired_codex_attempt_lost_preserves_the_single_writer_and_hides
     assert!(!local.contains("actualizar"));
     assert!(command(&mut db, &repo, &p, &format!("{activity} actualizar"), ||at, &none, ||Ok(())).is_err());
 }
+
+#[test]
+fn permit_elapsed_receipt_and_activity_close_agent_without_exit_code() {
+    let (temp, mut db, p) = remote::tests::fixture(Role::Agent);
+    let repo = Checkout::new(&Local, &temp.0);
+    command(&mut db, &repo, &p, "lab codex -- Revisar pruebas", || 10, &none, || Ok(())).unwrap();
+    let draft = db.list(Some(&p)).unwrap().remove(0);
+    let start = format!("confirmar {} {} builder work sin-pago", draft.id(), draft.challenge());
+    command(&mut db, &repo, &p, &start, || 11, &|_, _, r| Ok(reply(r, "accepted", None, None)), || Ok(())).unwrap();
+
+    // A malformed permit_elapsed carrying an exit code is rejected as Uncertain.
+    let status = format!("actualizar {}", draft.id());
+    command(&mut db, &repo, &p, &status, || 12, &|_, _, r| Ok(reply(r, "ended", Some("permit_elapsed"), Some(1))), || Ok(())).unwrap();
+    assert_eq!(db.lookup(&p, draft.id()).unwrap().phase, Phase::Uncertain);
+
+    // A valid permit_elapsed (exit_code: null) closes the run as Failed and marks permit_timeout.
+    let view = command(&mut db, &repo, &p, &status, || 13, &|_, _, r| Ok(reply(r, "ended", Some("permit_elapsed"), None)), || Ok(())).unwrap();
+    assert!(view.contains("límite de 4 h"), "{view}");
+    let saved = db.lookup(&p, draft.id()).unwrap();
+    assert_eq!((saved.phase, saved.outcome), (Phase::Ended, Some(Outcome::Failed)));
+    assert!(permit_timeout(&saved));
+
+    let events = [
+        event(1, "accepted", None, None),
+        event(2, "running", None, None),
+        event(3, "ended", Some("permit_elapsed"), None),
+    ];
+    let log = command(&mut db, &repo, &p, &format!("actividad {} actualizar", draft.id()), || 14, &|_, _, q| {
+        Ok(activity_page(q, &events, true))
+    }, || Ok(())).unwrap();
+    assert!(log.contains("límite de tiempo del encargo agotado (4 h)"), "{log}");
+}

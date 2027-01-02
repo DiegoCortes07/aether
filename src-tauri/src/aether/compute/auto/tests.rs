@@ -181,7 +181,7 @@ impl Cloud {
         let r = self.with(|io| launch(db, &repo, &plan, io)).unwrap();
         match self.with(|io| follow(db, &repo, &self.project, r.id(), io)).unwrap() {
             End::Done(r) | End::Lost(r) => r,
-            End::Silent(_) | End::Closing => panic!("the job is still open"),
+            End::Unconfirmed { .. } | End::Silent(_) | End::Closing => panic!("the job is still open"),
         }
     }
 
@@ -245,6 +245,7 @@ impl Cloud {
                 "completed" => agent("ended", json!("completed"), json!(0)),
                 "failed" => agent("ended", json!("agent_failed"), json!(1)),
                 "failed_153" => agent("ended", json!("agent_failed"), json!(153)),
+                "permit_elapsed" => agent("ended", json!("permit_elapsed"), Value::Null),
                 "quota" => agent("waiting", json!("quota"), json!(1)),
                 "lost" => agent("not_found", Value::Null, Value::Null),
                 "mismatch" => Err(("conflict", "attempt_identity_mismatch")),
@@ -1219,4 +1220,39 @@ fn queued_build_survives_long_queue_wait_without_timeout_and_reports_position() 
     let End::Done(done) = end else { panic!("queued build should finish cleanly without timing out") };
     assert_eq!(done.outcome, Some(Outcome::Passed));
     assert!(cloud.said.borrow().iter().any(|s| s == "en cola (posición 1, 2/2 en curso)"));
+}
+
+#[test]
+fn responding_vm_with_uncertain_status_returns_unconfirmed_not_silent() {
+    let (cloud, mut db) = lab(VM);
+    let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    // The VM stays reachable and replies `uncertain` (e.g., older node after terminal/worker stopped).
+    cloud.then(0, "uncertain");
+    let end = watch(&cloud, &mut db, &r);
+    let End::Unconfirmed { record, deadline_passed } = end else {
+        panic!("a reachable VM replying uncertain must return End::Unconfirmed, not End::Silent");
+    };
+    assert_eq!(record.phase, Phase::Uncertain);
+    assert!(!deadline_passed);
+
+    // Jump past the 4h permit deadline while the VM still replies `uncertain`.
+    cloud.now.set(record.plan.run.permit.deadline_ms + LATE_MS + 1_000);
+    let end = watch(&cloud, &mut db, &record);
+    let End::Unconfirmed { deadline_passed, .. } = end else {
+        panic!("past-deadline uncertain on a reachable VM must return End::Unconfirmed");
+    };
+    assert!(deadline_passed);
+}
+
+#[test]
+fn agent_permit_elapsed_closes_as_failed_without_false_silence() {
+    let (cloud, mut db) = lab(VM);
+    let plan = ask(&cloud, &mut db, &Work::agent(None, "Revisa").unwrap(), None).unwrap();
+    let r = start(&cloud, &mut db, &plan).unwrap();
+    cloud.then(0, "running");
+    cloud.then(10, "permit_elapsed");
+    let End::Done(done) = watch(&cloud, &mut db, &r) else { panic!("permit_elapsed closes the run") };
+    assert_eq!((done.phase, done.outcome), (Phase::Ended, Some(Outcome::Failed)));
+    assert!(continuity::permit_timeout(&done));
 }

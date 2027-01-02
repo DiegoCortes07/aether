@@ -20,6 +20,7 @@ pub fn valid_state(state: &str, reason: Option<&str>, code: Option<i32>) -> bool
         | ("suspended", Some("quota_checkpoint"), Some(1..=255))
         | ("ended", Some("completed"), Some(0))
         | ("ended", Some("agent_failed"), None | Some(1..=255))
+        | ("ended", Some("permit_elapsed"), None)
         | ("ended", Some("cancelled"), None)
         | ("ended", Some("quota_stopped_by_user"), Some(1..=255)))
 }
@@ -28,11 +29,11 @@ fn follows(previous: &Event, current: &Event, complete: bool) -> bool {
     if previous.at_ms > current.at_ms { return false; }
     match (previous.state.as_str(), current.state.as_str(), current.reason.as_deref()) {
         ("accepted", "running", _) | ("accepted", "ended", Some("cancelled")) => true,
-        ("accepted", "ended", Some("agent_failed")) if current.exit_code.is_none() => true,
+        ("accepted", "ended", Some("agent_failed" | "permit_elapsed")) if current.exit_code.is_none() => true,
         ("running", "waiting" | "stopping" | "attended", _) => true,
         ("ended", "attended", _) => previous.reason.as_deref() == Some("completed"),
-        ("attended", "stopping", _) | ("attended", "ended", Some("completed" | "agent_failed")) => true,
-        ("running", "ended", Some("agent_failed" | "completed")) => true,
+        ("attended", "stopping", _) | ("attended", "ended", Some("completed" | "agent_failed" | "permit_elapsed")) => true,
+        ("running", "ended", Some("agent_failed" | "completed" | "permit_elapsed")) => true,
         ("waiting", "ended", Some("quota_stopped_by_user"))
         | ("waiting", "suspended", Some("quota_checkpoint")) => previous.exit_code == current.exit_code,
         ("stopping", "ended", Some("cancelled")) => true,
@@ -139,8 +140,33 @@ fn attended_visits_require_a_running_or_successful_predecessor() {
     let done = event(4, "ended", Some("completed"), Some(0));
     assert!(valid_history(&[accepted.clone(),running.clone(),visit.clone(),done,
         event(5,"attended",None,None),event(6,"stopping",None,None),event(7,"ended",Some("cancelled"),None)], true));
-    for reason in ["cancelled", "agent_failed"] {
+    for reason in ["cancelled", "agent_failed", "permit_elapsed"] {
         assert!(!valid_history(&[accepted.clone(),running.clone(),event(3,"ended",Some(reason),None),
             event(4,"attended",None,None)], false));
     }
+}
+
+#[test]
+fn permit_elapsed_closes_active_and_attended_runs_without_exit_code_or_reopen() {
+    let event = |seq, state: &str, reason: Option<&str>, exit_code| Event {
+        seq, at_ms: seq * 100, state: state.into(), reason: reason.map(String::from), exit_code,
+    };
+    let accepted = event(1, "accepted", None, None);
+    let running = event(2, "running", None, None);
+    let attended = event(3, "attended", None, None);
+    assert!(valid_history(&[accepted.clone(), event(2, "ended", Some("permit_elapsed"), None)], true));
+    assert!(valid_history(&[accepted.clone(), running.clone(), event(3, "ended", Some("permit_elapsed"), None)], true));
+    assert!(valid_history(&[accepted.clone(), running.clone(), attended.clone(), event(4, "ended", Some("permit_elapsed"), None)], true));
+    // Reopening a completed run into a terminal visit and timing out on the 4h permit is valid.
+    let completed = event(3, "ended", Some("completed"), Some(0));
+    assert!(valid_history(&[
+        accepted.clone(), running.clone(), completed,
+        event(4, "attended", None, None), event(5, "ended", Some("permit_elapsed"), None),
+    ], true));
+    // permit_elapsed must never carry an exit_code and never reopen or resume.
+    assert!(!valid_state("ended", Some("permit_elapsed"), Some(0)));
+    assert!(!valid_state("ended", Some("permit_elapsed"), Some(1)));
+    assert!(!valid_history(&[
+        accepted, running, event(3, "ended", Some("permit_elapsed"), None), event(4, "running", None, None),
+    ], false));
 }
