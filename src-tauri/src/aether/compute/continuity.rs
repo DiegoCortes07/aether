@@ -571,3 +571,70 @@ pub(super) fn query(
         _ => Err("no pude confirmar la respuesta del equipo. Conservé el estado local; no se reintentó.".into()),
     }
 }
+
+#[cfg(test)]
+mod answer_diagnostics_tests {
+    use super::*;
+    use crate::aether::workspace::Runner;
+    use std::path::Path;
+
+    struct StubRunner;
+    impl Runner for StubRunner {
+        fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+            panic!("no shell")
+        }
+        fn run_readonly_git(&self, args: &[String], _: &Path) -> Result<(i32, String), String> {
+            match args.get(3).map(String::as_str) {
+                Some("status") => Ok((0, String::new())),
+                Some("rev-parse") => Ok((0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())),
+                _ => panic!("unexpected git query: {args:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn query_answer_preserves_additive_diagnostic_fields() {
+        let (temp, mut db, project) = super::super::remote::tests::fixture(Role::Agent);
+        let repo = Checkout::new(&StubRunner, &temp.0);
+        let task = Task {
+            machine: "lab",
+            profile: aether_run::agent::PROFILE_CODEX,
+            commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            summary: "Diagnostico",
+            handoff: None,
+            repair: false,
+            model: None,
+            effort: None,
+            mode: None,
+        };
+        let draft = propose(&mut db, &repo, &project, &task, 10).unwrap();
+        let key = draft.challenge().to_owned();
+        let started = execute(&mut db, &repo, &draft, Action::Start(&key), &|| 11, &|_, _, req| {
+            Ok(json!({"ok":true,"rid":req["rid"],"result":{
+                "run":req["run"],"attempt":1,"epoch":1,"spec_sha":req["spec_sha"],
+                "state":"accepted","reason":null,"exit_code":null,"quota_until_ms":null
+            }}))
+        }).unwrap();
+        let failed = execute(&mut db, &repo, &started, Action::Status, &|| 12, &|_, _, req| {
+            Ok(json!({"ok":true,"rid":req["rid"],"result":{
+                "run":req["run"],"attempt":1,"epoch":1,"spec_sha":req["spec_sha"],
+                "state":"ended","reason":"agent_failed","exit_code":1,"quota_until_ms":null
+            }}))
+        }).unwrap();
+
+        let ans = query(&db, &failed, Query::Answer, &|| 13, &|_, _, req| {
+            assert_eq!(req["op"], "agent_answer");
+            Ok(json!({"ok":true,"rid":req["rid"],"result":{
+                "run":req["run"],"attempt":1,"epoch":1,"spec_sha":req["spec_sha"],
+                "text":"authentication failed or timed out","failed":true,"cut":false,
+                "stderr":"Error: invalid_grant\nkeyring unavailable","stderr_cut":true,
+                "signal":"SIGXFSZ","error_kind":"auth"
+            }}))
+        }).unwrap();
+        assert_eq!(ans["text"], "authentication failed or timed out");
+        assert_eq!(ans["stderr"], "Error: invalid_grant\nkeyring unavailable");
+        assert_eq!(ans["stderr_cut"], true);
+        assert_eq!(ans["signal"], "SIGXFSZ");
+        assert_eq!(ans["error_kind"], "auth");
+    }
+}

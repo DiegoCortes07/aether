@@ -35,6 +35,70 @@ as() {
     XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" "$@"
 }
 
+# Runs a command with the same headless environment an isolated mission uses (no D-Bus or XDG_RUNTIME_DIR),
+# so file-backed CLIs such as Antigravity store and read credentials identically to aether-node missions.
+as_headless() {
+  local user=$1 folder=$2 home; shift 2
+  home=$(home_of "$user")
+  setpriv --reuid "$(id -u "$user")" --regid "$(id -g "$user")" --init-groups env -i -C "$folder" HOME="$home" USER="$user" \
+    LOGNAME="$user" SHELL=/bin/bash TERM="${TERM:-dumb}" LANG=C.UTF-8 PATH="$home/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+
+prepare_agy_home() {
+  local user=$1 home; home=$(home_of "$user")
+  as "$user" "$home" bash -c '
+    set -e
+    for dir in .gemini .cache; do
+      if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then exit 1; fi
+      mkdir -p -m 700 "$dir"
+      chmod 700 "$dir"
+    done
+  '
+}
+
+gentle_shell_model() {
+  local user=$1 file configured=''
+  file=$(policy_of agent "$user")
+  if [ -f "$file" ]; then
+    configured=$(as "$user" / /usr/bin/node -e '
+      try {
+        const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+        process.stdout.write(String(p?.agents?.["gentle-shell"]?.model ?? ""));
+      } catch {}
+    ' "$file" 2>/dev/null || true)
+  fi
+  if [ -n "$configured" ]; then printf '%s' "$configured"; else printf '%s' "${MODELS[gentle-shell]:-}"; fi
+}
+
+pi_provider_present() {
+  local user=$1 provider=$2 home; home=$(home_of "$user")
+  as "$user" "$home" /usr/bin/node -e '
+    const fs = require("fs");
+    const provider = process.argv[1];
+    for (const rel of [".gentle-shell/agent/auth.json", ".pi/agent/auth.json"]) {
+      try {
+        const obj = JSON.parse(fs.readFileSync(rel, "utf8"));
+        if (obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, provider)) process.exit(0);
+      } catch {}
+    }
+    process.exit(1);
+  ' "$provider"
+}
+
+opencode_provider_listed() {
+  local user=$1 bin=$2 provider=$3 out
+  [ -n "$provider" ] || return 1
+  out=$(as_headless "$user" / "$bin" auth list 2>/dev/null </dev/null) || return 1
+  printf '%s' "$out" | PROVIDER="$provider" /usr/bin/node -e '
+    const fs = require("fs");
+    const target = (process.env.PROVIDER || "").toLowerCase();
+    const text = fs.readFileSync(0, "utf8");
+    const clean = text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").toLowerCase();
+    const tokens = clean.split(/[^a-z0-9._-]+/).filter(Boolean);
+    process.exit(target && tokens.includes(target) ? 0 : 1);
+  '
+}
+
 ask() {
   local answer=''
   [ -t 0 ] || return 1
@@ -167,12 +231,40 @@ policy_of() { if [ "$1" = build ]; then echo "$(home_of "$2")/.config/aether-nod
 program() { as "$1" / bash -lc "command -v $2" 2>/dev/null </dev/null | grep '^/' | tail -1 || true; }
 
 signed_in() {
-  case $2 in
-    codex) as "$1" / "$3" login status ;;
-    claude) as "$1" / "$3" auth status ;;
-    agy) as "$1" / "$3" login --status ;;
-    # It works with the session of Claude in the same account.
-    gentle-shell) as "$1" / bash -lc 'claude auth status' ;;
+  local user=$1 agent=$2 bin=$3 model provider agy_bin
+  case $agent in
+    codex) as "$user" / "$bin" login status ;;
+    claude) as "$user" / "$bin" auth status ;;
+    agy)
+      prepare_agy_home "$user" || return 1
+      as_headless "$user" / "$bin" login --status
+      ;;
+    gentle-shell)
+      model=$(gentle_shell_model "$user")
+      case $model in
+        antigravity/*|antigravity-bridge/*)
+          agy_bin=$(program "$user" agy)
+          [ -n "$agy_bin" ] || return 1
+          prepare_agy_home "$user" || return 1
+          as_headless "$user" / "$agy_bin" login --status
+          ;;
+        claude-bridge/*|'')
+          as "$user" / bash -lc 'claude auth status'
+          ;;
+        */*)
+          provider=${model%%/*}
+          pi_provider_present "$user" "$provider"
+          ;;
+        *)
+          as "$user" / bash -lc 'claude auth status'
+          ;;
+      esac
+      ;;
+    opencode)
+      provider=${4:-}
+      [ -n "$provider" ] || return 1
+      opencode_provider_listed "$user" "$bin" "$provider"
+      ;;
   esac >/dev/null 2>&1 </dev/null
 }
 
@@ -181,17 +273,51 @@ install_agent() {
   case $2 in
     codex) as "$user" "$home" npm install --silent --global --prefix "$home/.local" @openai/codex ;;
     claude) as "$user" "$home" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' ;;
-    agy) as "$user" "$home" bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash' ;;
+    agy)
+      prepare_agy_home "$user" || true
+      as "$user" "$home" bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+      ;;
     gentle-shell) as "$user" "$home" npm install --silent --global --prefix "$home/.local" @earendil-works/pi-coding-agent gentle-pi ;;
   esac >/dev/null
 }
 
 sign_in() {
-  case $2 in
-    codex) as "$1" / "$3" login --device-auth ;;
-    claude) as "$1" / "$3" auth login ;;
-    agy) as "$1" / "$3" login --no-browser ;;
-    gentle-shell) as "$1" / bash -lc 'claude auth login' ;;
+  local user=$1 agent=$2 bin=$3 model provider agy_bin pi_bin
+  case $agent in
+    codex) as "$user" / "$bin" login --device-auth ;;
+    claude) as "$user" / "$bin" auth login ;;
+    agy)
+      prepare_agy_home "$user" || return 1
+      as_headless "$user" / "$bin" login --no-browser
+      ;;
+    gentle-shell)
+      model=$(gentle_shell_model "$user")
+      case $model in
+        antigravity/*|antigravity-bridge/*)
+          agy_bin=$(program "$user" agy)
+          [ -n "$agy_bin" ] || { note 'Antigravity no está instalado en esta cuenta.'; return 1; }
+          prepare_agy_home "$user" || return 1
+          as_headless "$user" / "$agy_bin" login --no-browser
+          ;;
+        claude-bridge/*|'')
+          as "$user" / bash -lc 'claude auth login'
+          ;;
+        */*)
+          provider=${model%%/*}
+          pi_bin=$(program "$user" pi)
+          [ -n "$pi_bin" ] || { note "No se encontró el comando pi para iniciar sesión en $provider."; return 1; }
+          as_headless "$user" / "$pi_bin" auth login "$provider" --no-browser
+          ;;
+        *)
+          as "$user" / bash -lc 'claude auth login'
+          ;;
+      esac
+      ;;
+    opencode)
+      provider=${4:-}
+      [ -n "$provider" ] || return 1
+      as_headless "$user" / "$bin" auth login "$provider"
+      ;;
   esac
 }
 
@@ -262,7 +388,7 @@ choose_agent_accounts() {
 
 # Installs what the person wants and is in no account yet, and signs in where a session is missing.
 agents() {
-  local agent user path name claude_user='' model=''
+  local agent user path name claude_user='' model='' provider=''
   say 'Agentes'
   for agent in codex claude agy gentle-shell; do
     path=''; name=$(name_of "$agent")
@@ -292,15 +418,23 @@ agents() {
   for user in "${AGENT_USERS[@]}"; do
     path=$(program "$user" opencode)
     [ -n "$path" ] || continue
-    ask "¿OpenCode ya está iniciado con la cuenta deseada en $user?" || continue
+    ask "¿Quieres comprobar o usar OpenCode en la cuenta $user?" || continue
     model=''
     [ -t 0 ] || continue
     read -r -p '  Modelo explícito de OpenCode (proveedor/modelo; vacío para omitir): ' model
     [[ "$model" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { note 'Sin modelo provider/model: OpenCode no se añade.'; continue; }
-    OPENCODE_MODEL=$model
-    OPENCODE_USER=$user
-    note "OpenCode: listo en la cuenta $user con el modelo indicado"
-    break
+    provider=${model%%/*}
+    if ! signed_in "$user" opencode "$path" "$provider" && ask "OpenCode no muestra sesión para $provider en la cuenta $user. ¿Iniciarla ahora?"; then
+      sign_in "$user" opencode "$path" "$provider" || true
+    fi
+    if signed_in "$user" opencode "$path" "$provider"; then
+      OPENCODE_MODEL=$model
+      OPENCODE_USER=$user
+      note "OpenCode: listo en la cuenta $user con el modelo indicado"
+      break
+    else
+      note "OpenCode: instalado, pero sin sesión verificada para $provider en la cuenta $user"
+    fi
   done
 }
 

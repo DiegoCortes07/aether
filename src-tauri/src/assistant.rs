@@ -193,10 +193,14 @@ impl Request {
 const REDACTED: &str = "[redacted]";
 /// Known credential formats: a token that starts with the prefix and is at least that long. Also what the publish scan
 /// looks for in outgoing commits (aether::push_safety::inspect_outgoing).
-pub(crate) const SECRET_PREFIXES: [(&str, usize); 14] = [
-    ("sk-", 16), ("sk_", 16), ("pk_live", 12), ("AIza", 20), ("ghp_", 16), ("gho_", 16), ("ghs_", 16), ("ghu_", 16),
+pub(crate) const SECRET_PREFIXES: [(&str, usize); 16] = [
+    ("sk-", 16), ("sk_", 16), ("pk_live", 12), ("AIza", 20), ("ya29.", 20), ("oc_sk_", 16),
+    ("ghp_", 16), ("gho_", 16), ("ghs_", 16), ("ghu_", 16),
     ("github_pat_", 16), ("xox", 12), ("AKIA", 16), ("ASIA", 16), ("glpat-", 16), ("eyJ", 20),
 ];
+/// Additional credential prefixes containing `/` (which cannot appear unencoded inside URL userinfo syntax),
+/// still matched by `has_secret_prefix` across `redact`, `clean`, and `run_text`.
+const EXTRA_SECRET_PREFIXES: [(&str, usize); 1] = [("1//", 20)];
 const SENSITIVE_KEYS: [&str; 10] = [
     "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "authorization", "credential", "private_key",
 ];
@@ -227,19 +231,43 @@ fn sensitive_key(key: &str) -> bool {
 }
 
 fn has_secret_prefix(token: &str) -> bool {
-    token.len() >= 12 && SECRET_PREFIXES.iter().any(|(p, min)| token.len() >= *min && token.starts_with(p))
+    token.len() >= 12
+        && SECRET_PREFIXES
+            .iter()
+            .chain(EXTRA_SECRET_PREFIXES.iter())
+            .any(|(p, min)| token.len() >= *min && token.starts_with(p))
 }
 
 fn looks_secret(token: &str) -> bool {
     if has_secret_prefix(token) { return true; }
     if token.len() < 32 { return false; }
-    let (mut has_digit, mut has_upper, mut has_lower, mut has_slash) = (false, false, false, false);
+    let (mut has_digit, mut has_upper, mut has_lower, mut has_slash, mut has_dot) = (false, false, false, false, false);
     for &b in token.as_bytes() {
         if b.is_ascii_digit() { has_digit = true; }
         else if b.is_ascii_uppercase() { has_upper = true; }
         else if b.is_ascii_lowercase() { has_lower = true; }
         else if b == b'/' { has_slash = true; }
+        else if b == b'.' { has_dot = true; }
         else if !matches!(b, b'_' | b'-' | b'+' | b'=') { return false; }
+    }
+    if has_dot {
+        // Dot-containing opaque tokens (e.g. OAuth access tokens without a known prefix):
+        // require mixed case + digits, no slashes/leading dot, a high-entropy segment >=16 chars,
+        // and reject ordinary code/asset file names with known extensions.
+        if has_slash || token.starts_with('.') || token.contains("://") || !(has_upper && has_lower && has_digit) {
+            return false;
+        }
+        const FILE_EXTS: &[&str] = &[
+            "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "md", "toml", "yaml", "yml",
+            "sh", "ps1", "exe", "dll", "so", "lock", "txt", "log", "png", "jpg", "jpeg", "svg",
+            "html", "css", "rmeta", "rlib", "pdb", "db", "sqlite",
+        ];
+        if let Some((_, ext)) = token.rsplit_once('.') {
+            if FILE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+                return false;
+            }
+        }
+        return token.split('.').any(|seg| seg.len() >= 16);
     }
     // Hash-like tokens, and AWS-style secrets (mixed case, digits, may contain '/' and '+').
     (!has_slash && has_digit && (has_upper || has_lower))
@@ -295,7 +323,33 @@ fn masks_with(value: &str, keep: impl FnOnce() -> bool) -> bool {
     has_secret_prefix(value) || (looks_secret(value) && !keep())
 }
 
-fn redact_token_into(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &dyn Fn(&str) -> bool, out: &mut String) {
+/// True when `after` already carries a redacted placeholder (optionally preceded by punctuation/quotes
+/// and an auth scheme such as `Bearer`), preventing repeated redaction passes from producing `[[redacted]]`.
+fn upcoming_is_redacted(after: &str) -> bool {
+    let mut rest = after.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ':' | '=' | '!')
+    });
+    for scheme in SCHEMES {
+        if rest
+            .as_bytes()
+            .get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme.as_bytes()))
+        {
+            let tail = &rest[scheme.len()..];
+            if tail.is_empty()
+                || tail.starts_with(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            {
+                rest = tail.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'')
+                });
+                break;
+            }
+        }
+    }
+    rest.starts_with(REDACTED) || rest.starts_with("[redacted private key]")
+}
+
+fn redact_token_into(tok: &str, sep_follows: bool, after_is_redacted: bool, mask_next: &mut bool, keep: &dyn Fn(&str) -> bool, out: &mut String) {
     // `=`, `:`, `==`, `!=`: the operator between a name and its value, never masked itself.
     let only_sep = tok.bytes().all(|b| matches!(b, b':' | b'=' | b'!')) && tok.bytes().any(|b| b != b'!');
     if *mask_next {
@@ -307,7 +361,7 @@ fn redact_token_into(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &
     if only_sep { out.push_str(tok); return; }
     if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic")
         || tok.eq_ignore_ascii_case("-u") || tok.eq_ignore_ascii_case("--user") {
-        *mask_next = true;
+        if !after_is_redacted { *mask_next = true; }
         out.push_str(tok);
         return;
     }
@@ -320,7 +374,11 @@ fn redact_token_into(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &
         if let Some(i) = sep.filter(|i| *i > 0 && !comparison(*i)) {
             let (key, value) = (&tok[..i], &tok[i + 1..]);
             if sensitive_key(key) {
-                if value.is_empty() { *mask_next = true; out.push_str(tok); return; }
+                if value.is_empty() {
+                    if !after_is_redacted { *mask_next = true; }
+                    out.push_str(tok);
+                    return;
+                }
                 out.push_str(&tok[..=i]);
                 out.push_str(REDACTED);
                 return;
@@ -335,7 +393,7 @@ fn redact_token_into(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &
     }
     // A sensitive word counts as a key when a separator follows it (`"password": x`, `KEY = x`) or it is a flag (`--password x`).
     if (sep_follows || tok.starts_with('-')) && sensitive_key(tok) {
-        *mask_next = true;
+        if !after_is_redacted { *mask_next = true; }
         out.push_str(tok);
         return;
     }
@@ -359,12 +417,98 @@ pub(crate) fn field_key_is_sensitive(key: &str) -> bool {
     !redact(&format!("{key}: {PROBE}")).contains(PROBE)
 }
 
+fn is_secret_url_param(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "code" | "access_token" | "refresh_token" | "id_token" | "client_secret"
+            | "token" | "api_key" | "apikey" | "secret" | "password"
+    )
+}
+
+/// Masks sensitive query (`?code=...`, `&access_token=...`) and fragment (`#access_token=...`, `#code=...`)
+/// parameter values inside URLs/paths without hiding non-secret query parameters like `state` or `scope`.
+fn mask_url_secrets(text: &str) -> Cow<'_, str> {
+    if !text.contains('?') && !text.contains('#') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b < 128 && is_ascii_delim(b) {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b >= 128 {
+            let c = text[i..].chars().next().unwrap();
+            if is_delim(c) {
+                out.push(c);
+                i += c.len_utf8();
+                continue;
+            }
+        }
+        let start = i;
+        while i < len {
+            let b = bytes[i];
+            if b < 128 {
+                if is_ascii_delim(b) { break; }
+                i += 1;
+            } else {
+                let c = text[i..].chars().next().unwrap();
+                if is_delim(c) { break; }
+                i += c.len_utf8();
+            }
+        }
+        let tok = &text[start..i];
+        let Some(split_at) = tok.find(['?', '#']) else {
+            out.push_str(tok);
+            continue;
+        };
+        let (prefix, suffix) = tok.split_at(split_at);
+        let url_like = prefix.contains("://")
+            || prefix.starts_with('/')
+            || prefix.to_ascii_lowercase().starts_with("localhost")
+            || prefix.contains('.')
+            || (prefix.is_empty() && suffix.starts_with('#'));
+        if !url_like || !suffix.contains('=') {
+            out.push_str(tok);
+            continue;
+        }
+        out.push_str(prefix);
+        let mut rest = suffix;
+        while !rest.is_empty() {
+            let sep = rest.chars().next().unwrap();
+            out.push(sep);
+            rest = &rest[sep.len_utf8()..];
+            let seg_end = rest.find(['&', '?', '#']).unwrap_or(rest.len());
+            let seg = &rest[..seg_end];
+            rest = &rest[seg_end..];
+            if let Some((name, value)) = seg.split_once('=') {
+                if !value.is_empty() && is_secret_url_param(name) {
+                    out.push_str(name);
+                    out.push('=');
+                    out.push_str(REDACTED);
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push_str(seg);
+        }
+    }
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(text) }
+}
+
 /// `redact`, except that a token `keep` accepts passes when only its shape (a long hash-like run) would mask it: the user's
 /// own words may name a session by id. `keep` receives the whole token, exactly as typed. It never lifts a known credential
 /// format (`SECRET_PREFIXES`), a sensitive `key=value` or a masked header.
 pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String {
     let stripped = strip_pem(input);
-    let text = mask_userinfo(&stripped);
+    let no_userinfo = mask_userinfo(&stripped);
+    let text = mask_url_secrets(&no_userinfo);
     let mut out = String::with_capacity(text.len());
     let mut mask_next = false;
     each_token(&text, &mut out, |tok, after, out| {
@@ -373,7 +517,7 @@ pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String
         // compared in code (`password == "hunter2"`) still masks.
         let compares = rest.starts_with("==") || rest.starts_with("!=");
         let sets = !rest.is_empty() && (rest.starts_with(':') || rest.starts_with('=') || compares) && !(compares && compares_a_key(tok));
-        redact_token_into(tok, sets, &mut mask_next, keep, out);
+        redact_token_into(tok, sets, upcoming_is_redacted(after), &mut mask_next, keep, out);
     });
     out
 }
@@ -2450,6 +2594,97 @@ mod session_index_tests {
         assert_eq!(third.newest_event_ts, Some(3_000));
         assert_eq!(assistant.session_source_hint("opencode:ses_3").as_deref(), Some("opencode"));
         assert_eq!(assistant.session_source_hint("ses_3").as_deref(), Some("opencode"));
+    }
+}
+
+#[cfg(test)]
+mod auth_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn masks_google_opencode_and_dot_tokens_while_preserving_paths() {
+        let google_access = concat!("ya29.", "a0AfH6SMC9x8y7z6w5v4u3t2s1r0q");
+        let google_refresh = concat!("1//", "0gAbCdEfGhIjKlMnOpQrStUvWxYz012345");
+        let opencode_key = concat!("oc_sk_", "AbCdEfGhIjKlMnOpQrStUvWx");
+        let dotted_opaque = concat!("v1.AbCdEfGhIjKlMnOpQrStUvWx1234567890", ".sig99");
+        for (sample, needle) in [
+            (format!("token {google_access} expired"), "AfH6SMC9x8y7"),
+            (format!("refresh {google_refresh} failed"), "0gAbCdEfGhIj"),
+            (format!("key {opencode_key} denied"), "AbCdEfGhIjKl"),
+            (format!("opaque {dotted_opaque} rejected"), "AbCdEfGhIjKlMnOp"),
+        ] {
+            let out = redact(&sample);
+            assert!(out.contains(REDACTED), "{sample} -> {out}");
+            assert!(!out.contains(needle), "{needle} leaked in {out}");
+        }
+        for safe in [
+            "src/components/Header/index.tsx",
+            "libagent_radar_lib-a58803c4e4ba59a3.rmeta",
+            "https://example.com/docs/page",
+            "crates/aether-node/src/agent/auth.rs",
+        ] {
+            assert_eq!(redact(safe), safe, "{safe}");
+        }
+    }
+
+    #[test]
+    fn masks_url_query_and_fragment_auth_secrets() {
+        let cases = [
+            (
+                "http://localhost:8085/callback?state=ok&code=4/0AeanS0SecretAuthCode123&scope=openid",
+                "4/0AeanS0SecretAuthCode123",
+                Some("state=ok"),
+            ),
+            (
+                "https://accounts.google.com/cb?code=myAuthCode999&access_token=tokSecret111&refresh_token=refSecret222",
+                "myAuthCode999",
+                None,
+            ),
+            (
+                "https://example.com/auth?id_token=idSecret333&client_secret=cliSecret444",
+                "cliSecret444",
+                None,
+            ),
+            (
+                "https://example.com/cb#access_token=fragTok555&scope=openid",
+                "fragTok555",
+                Some("scope=openid"),
+            ),
+            (
+                "https://example.com/cb#code=fragCode666",
+                "fragCode666",
+                None,
+            ),
+        ];
+        for (input, secret, kept) in cases {
+            let out = redact(input);
+            assert!(out.contains(REDACTED), "{input} -> {out}");
+            assert!(!out.contains("[[redacted]]"), "must not double-bracket: {out}");
+            assert_eq!(redact(&out), out, "redact must be idempotent: {out}");
+            assert!(!out.contains(secret), "{secret} leaked in {out}");
+            if let Some(keep) = kept {
+                assert!(out.contains(keep), "{keep} missing in {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_is_idempotent_across_headers_keys_and_json() {
+        for sample in [
+            "Authorization: Bearer ya29.a0AfH6SMC9x8y7z6w5v4u3t2s1r0q",
+            "password: supersecretvalue123",
+            "{\"access_token\": \"secretToken123456\"}",
+            "Bearer tokenValue999",
+            "curl -u user:secretPass https://api.example.com",
+        ] {
+            let pass1 = redact(sample);
+            let pass2 = redact(&pass1);
+            let pass3 = redact(&pass2);
+            assert!(pass1.contains(REDACTED), "{sample} -> {pass1}");
+            assert!(!pass1.contains("[[redacted]]") && !pass2.contains("[[redacted]]"), "{pass1} -> {pass2}");
+            assert_eq!(pass2, pass1, "pass2 drifted: {pass1} -> {pass2}");
+            assert_eq!(pass3, pass1, "pass3 drifted: {pass1} -> {pass3}");
+        }
     }
 }
 

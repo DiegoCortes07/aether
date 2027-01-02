@@ -31,6 +31,7 @@ fn safe_machine(machine: &super::machines::Machine, op: &str) -> Result<(String,
             "hello" | "probe" | "status" | "cancel" | "recv" | "storage" | "log"
             | "agent_status" | "agent_cancel" | "agent_result" | "agent_recv"
             | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit"
+            | "agent_auth_status" | "agent_auth_poll" | "agent_auth_cancel"
         ),
         _ => false,
     };
@@ -177,6 +178,30 @@ fn validate_response(bytes: &[u8], rid: u64) -> Result<Value, String> {
     }
 }
 
+struct WireBytes {
+    bytes: Vec<u8>,
+    sensitive: bool,
+}
+
+impl WireBytes {
+    fn wipe_vec(bytes: &mut Vec<u8>) {
+        for byte in bytes.iter_mut() {
+            // SAFETY: `byte` points to an initialized element inside the live `Vec<u8>`.
+            unsafe { std::ptr::write_volatile(byte, 0); }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        bytes.clear();
+    }
+}
+
+impl Drop for WireBytes {
+    fn drop(&mut self) {
+        if self.sensitive {
+            Self::wipe_vec(&mut self.bytes);
+        }
+    }
+}
+
 // Preserve the exact request bytes, including any frozen inner spec. The
 // forced command sees one envelope and the same byte bound as the receiver.
 fn gate_message<'a>(
@@ -185,21 +210,51 @@ fn gate_message<'a>(
     body: &'a Value,
     sent_ms: u64,
 ) -> Result<(Vec<u8>, u64, &'a str), String> {
-    let (inner, rid, op) = validate_request(body)?;
+    let (mut inner, rid, op) = validate_request(body)?;
+    let sensitive = op == "agent_auth_input";
     if !super::machines::valid_state_id(registry) || sent_ms == 0 {
+        if sensitive { WireBytes::wipe_vec(&mut inner); }
         return Err("invalid controller identity or clock".into());
     }
-    let request = std::str::from_utf8(&inner).map_err(|_| "invalid request JSON")?;
+    let request = match std::str::from_utf8(&inner) {
+        Ok(text) => text,
+        Err(_) => {
+            if sensitive { WireBytes::wipe_vec(&mut inner); }
+            return Err("invalid request JSON".into());
+        }
+    };
     let mut frame = serde_json::json!({
         "gate":2, "registry":registry, "rid":rid, "request":request, "sent_ms":sent_ms
     });
     match state_id {
         Some(id) if super::machines::valid_state_id(id) => frame["state_id"] = Value::String(id.into()),
         None if op == "hello" => {}
-        _ => return Err("Falta la identidad del estado remoto. Revisa /equipos probar.".into()),
+        _ => {
+            if sensitive {
+                WireBytes::wipe_vec(&mut inner);
+                if let Some(Value::String(mut s)) = frame.as_object_mut().and_then(|o| o.remove("request")) {
+                    // SAFETY: zero bytes are valid UTF-8 and `s` is dropped right after.
+                    unsafe { for b in s.as_bytes_mut() { std::ptr::write_volatile(b, 0); } }
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            return Err("Falta la identidad del estado remoto. Revisa /equipos probar.".into());
+        }
     }
-    let bytes = serde_json::to_vec(&frame).map_err(|_| "invalid gate message")?;
-    if bytes.len() > MAX_MESSAGE { return Err("request exceeds 1 MiB".into()); }
+    let encoded = serde_json::to_vec(&frame);
+    if sensitive {
+        WireBytes::wipe_vec(&mut inner);
+        if let Some(Value::String(mut s)) = frame.as_object_mut().and_then(|o| o.remove("request")) {
+            // SAFETY: zero bytes are valid UTF-8 and `s` is dropped right after.
+            unsafe { for b in s.as_bytes_mut() { std::ptr::write_volatile(b, 0); } }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let mut bytes = encoded.map_err(|_| "invalid gate message")?;
+    if bytes.len() > MAX_MESSAGE {
+        if sensitive { WireBytes::wipe_vec(&mut bytes); }
+        return Err("request exceeds 1 MiB".into());
+    }
     Ok((bytes, rid, op))
 }
 
@@ -259,6 +314,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let sent_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .ok().and_then(|d| u64::try_from(d.as_millis()).ok()).ok_or("invalid controller clock")?;
     let (input, rid, op) = gate_message(&registry, machine.state_id.as_deref(), body, sent_ms)?;
+    let input = WireBytes { bytes: input, sensitive: op == "agent_auth_input" };
     let (key, identity) = safe_machine(machine, op)?;
     let known_hosts=pin_file(root,machine,&key)?;
     let args=ssh_args(machine,&identity,&known_hosts);
@@ -269,7 +325,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let Some(mut stdin)=child.stdin.take() else { stop(&mut child); return Err("remote outcome unknown: SSH input unavailable".into()); };
     let Some(stdout)=child.stdout.take() else { stop(&mut child); return Err("remote outcome unknown: SSH output unavailable".into()); };
     let Some(stderr)=child.stderr.take() else { stop(&mut child); return Err("remote outcome unknown: SSH diagnostics unavailable".into()); };
-    let writer=thread::spawn(move || { let result=stdin.write_all(&input); drop(stdin); result });
+    let writer=thread::spawn(move || { let result=stdin.write_all(&input.bytes); drop(input); drop(stdin); result });
     let out_reader=thread::spawn(move || read_capped(stdout,MAX_MESSAGE));
     let err_reader=thread::spawn(move || read_capped(stderr,MAX_STDERR));
     // Explicit sealing can include a cold checkout and a bounded Git pack.
@@ -277,6 +333,7 @@ pub(super) fn request(root: &Path, machine: &super::machines::Machine, body: &Va
     let deadline = Instant::now() + match op {
         "agent_result" | "agent_snapshot" | "agent_suspend" => Duration::from_secs(540),
         "preflight" | "agent_preflight" => Duration::from_secs(90),
+        "agent_auth_status" => Duration::from_secs(45),
         _ => TIMEOUT,
     };
     let status=loop {
@@ -312,6 +369,7 @@ fn validate_request(body: &Value) -> Result<(Vec<u8>,u64,&str),String> {
         | "agent_preflight" | "agent_start" | "agent_status" | "agent_cancel" | "agent_result"
         | "agent_snapshot" | "agent_snapshot_recv"
         | "agent_recv" | "agent_events" | "agent_suspend" | "agent_checkpoint" | "agent_checkpoint_recv" | "agent_answer" | "agent_steps" | "agent_visit" | "sources" | "usage"
+        | "agent_auth_status" | "agent_auth_start" | "agent_auth_poll" | "agent_auth_input" | "agent_auth_cancel"
     ) {
         return Err("request must be an aether-node v1 operation".into());
     }
@@ -541,5 +599,39 @@ mod tests {
             Some("host_key_rejected: SSH refused the pinned host identity")
         );
         assert_eq!(classify_ssh_stderr("Connection timed out"), None);
+    }
+
+    #[test]
+    fn agent_auth_operations_enforce_state_boundaries_and_wipe_wire_input() {
+        let mut active = pinned_machine("agent", IDENTITY);
+        let mut paused = pinned_machine("agent", IDENTITY);
+        paused.state = "paused".into();
+        let mut pairing = pinned_machine("agent", IDENTITY);
+        pairing.state = "pairing".into();
+        let mut blocked = pinned_machine("agent", IDENTITY);
+        blocked.state = "blocked".into();
+        let registry = "b".repeat(64);
+        let state = "a".repeat(64);
+
+        for op in ["agent_auth_status", "agent_auth_start", "agent_auth_poll", "agent_auth_input", "agent_auth_cancel"] {
+            let body = json!({"v":1,"rid":11,"op":op});
+            assert_eq!(validate_request(&body).unwrap().2, op);
+            assert!(safe_machine(&active, op).is_ok(), "{op} active");
+            assert!(safe_machine(&pairing, op).is_err(), "{op} pairing");
+            assert!(safe_machine(&blocked, op).is_err(), "{op} blocked");
+            assert_eq!(
+                safe_machine(&paused, op).is_ok(),
+                matches!(op, "agent_auth_status" | "agent_auth_poll" | "agent_auth_cancel"),
+                "{op} paused"
+            );
+            assert!(gate_message(&registry, None, &body, 1000).is_err(), "{op} needs state_id");
+            assert!(gate_message(&registry, Some(&state), &body, 1000).is_ok(), "{op} with state_id");
+        }
+
+        let mut buf = b"secret-oauth-code".to_vec();
+        WireBytes::wipe_vec(&mut buf);
+        assert!(buf.is_empty());
+        active.state = "removed".into();
+        assert!(safe_machine(&active, "agent_auth_status").is_err());
     }
 }
