@@ -496,6 +496,8 @@ pub(crate) enum SecretTarget {
     Compat(&'static str),
     /// The OpenCode Go subscription's key: read only to show its quota (`opencode_go_usage`), never to answer.
     OpenCodeGo,
+    /// Verification code, callback URL, or prompt reply for an active guided VM login (`/codigo`).
+    CloudAuth,
 }
 
 impl SecretTarget {
@@ -520,6 +522,7 @@ impl SecretTarget {
             Self::OpenAi => "OpenAI",
             Self::Compat(id) => registry::get(id).map_or(id, |row| row.label),
             Self::OpenCodeGo => "OpenCode Go",
+            Self::CloudAuth => "login en la nube",
         }
     }
 }
@@ -823,6 +826,19 @@ fn types_text(mods: KeyModifiers) -> bool {
     ctrl == alt
 }
 
+/// Overwrites a `String`'s UTF-8 buffer with zeroes using volatile writes and clears it.
+fn zero_string(s: &mut String) {
+    // SAFETY: Writing zero bytes into the initialized buffer keeps valid UTF-8 and we clear immediately.
+    unsafe {
+        let bytes = s.as_mut_vec();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        bytes.clear();
+    }
+}
+
 impl State {
     pub(super) fn set_quote(&mut self, selected: &str) {
         let clean = super::last::sanitize_head(selected, QUOTE_LIMIT);
@@ -871,6 +887,33 @@ impl State {
             }
         }
         self.edited();
+    }
+
+    /// Zeroizes retained draft, chip, undo, and paste buffers after a zero-leak cloud auth submit
+    /// so verification codes or OAuth callback URLs never linger in TUI RAM or history.
+    pub(crate) fn wipe_submitted(&mut self) {
+        if let Some(mut draft) = self.submitted.take() {
+            zero_string(&mut draft.input);
+            for chip in &mut draft.chips {
+                zero_string(&mut chip.text);
+            }
+        }
+        if let Some(mut written) = self.sent_written.take() {
+            zero_string(&mut written);
+        }
+        for (entry, _) in &mut self.undo {
+            zero_string(entry);
+        }
+        self.undo.clear();
+        for chip in &mut self.chips {
+            zero_string(&mut chip.text);
+        }
+        self.chips.clear();
+        for piece in &mut self.pasted {
+            zero_string(piece);
+        }
+        self.pasted.clear();
+        self.sent_images.clear();
     }
 
     /// The loop took a queued message back (rule 19): it is the line now, as it would have been sent (chips expanded),
@@ -2533,6 +2576,16 @@ impl State {
                 Action::SecretStart
             } else {
                 Action::KeyRefused
+            };
+        }
+        if word.is_some_and(|w| w.eq_ignore_ascii_case("codigo") || w.to_lowercase() == "código") {
+            self.wipe_submitted();
+            return if words.next().is_none() {
+                self.secret = Some(Secret::default());
+                self.secret_target = Some(SecretTarget::CloudAuth);
+                Action::SecretStart
+            } else {
+                Action::ShellRefused("Usa /codigo sin argumentos para pegar el código en el campo oculto (no se guardó ni se envió lo que escribiste).")
             };
         }
         // `/keys` alone (terminal-manager S10, S12) is `?` and F1: the help window (rule 10). With anything after it, it

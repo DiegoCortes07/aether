@@ -151,6 +151,12 @@ fn the_machines_are_read_with_or_without_a_project() {
     assert!(!ok("nube").is_write());
     let shown = ok("nube").present("Máquinas\n- lab-agente · Claude · responde").unwrap();
     assert_eq!(shown, ("/nube".into(), "Máquinas\n- lab-agente · Claude · responde".into()));
+    assert_eq!(call("nube auth", None), ("cloud_machine".into(), json!({"action":"auth_status"})));
+    assert_eq!(call("nube auth", Some("C:/radar")), ("cloud_machine".into(), json!({"action":"auth_status"})));
+    assert_eq!(call("nube auth aether-lab", None), ("cloud_machine".into(), json!({"action":"auth_status","machine":"aether-lab"})));
+    assert_eq!(call("nube AUTH lab-1", Some("C:/radar")), ("cloud_machine".into(), json!({"action":"auth_status","machine":"lab-1"})));
+    assert!(!ok("nube auth").is_write());
+    assert!(parse("nube auth a b").is_some_and(|r| r.is_err()));
 }
 
 #[test]

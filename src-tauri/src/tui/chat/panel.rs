@@ -364,6 +364,14 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn choose_cloud_launch(&self, _id: &str, _launch: &Launch, _shown: bool) -> Result<String, String> { Err(NO_DIRECT.into()) }
     /// Starts a read-only VM pre-survey in the background once the user selects "Máquina virtual" in the launch picker.
     fn warm_cloud_launch(&self, _id: &str, _program: Option<&str>) {}
+    /// Whether this conversation has an active guided VM login waiting for user code/callback input.
+    fn cloud_auth_awaiting_input(&self) -> bool { false }
+    /// Whether the active guided VM login accepts an empty submission (Enter-only prompt).
+    fn cloud_auth_allows_empty_secret(&self) -> bool { false }
+    /// Zero-leak chat intercept for active guided VM login sessions.
+    fn cloud_auth_intercept_chat(&self, _text: &str) -> Option<Result<String, String>> { None }
+    /// Sends a masked code/callback URL directly to the active VM login PTY without logging it.
+    fn submit_cloud_auth_code(&self, _raw: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
     /// Starts the launch `id` the user just chose on its screen, which said the risks `accepted`: that choice was the
     /// confirmation. One whole turn; `session` as in `say`.
     fn launch_chosen(&self, _id: &str, _accepted: &[String], _session: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
@@ -533,6 +541,18 @@ impl Engine for aether::Aether {
     }
     fn warm_cloud_launch(&self, id: &str, program: Option<&str>) {
         aether::Aether::warm_cloud_launch(self, id, program);
+    }
+    fn cloud_auth_awaiting_input(&self) -> bool {
+        aether::Aether::cloud_auth_awaiting_input(self)
+    }
+    fn cloud_auth_allows_empty_secret(&self) -> bool {
+        aether::Aether::cloud_auth_allows_empty_secret(self)
+    }
+    fn cloud_auth_intercept_chat(&self, text: &str) -> Option<Result<String, String>> {
+        aether::Aether::cloud_auth_intercept_chat(self, text)
+    }
+    fn submit_cloud_auth_code(&self, raw: &str) -> Result<String, String> {
+        aether::Aether::submit_cloud_auth_code(self, raw)
     }
     fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
     fn launch_chosen(&self, id: &str, accepted: &[String], session: Option<&str>) -> Result<(), String> {
@@ -2603,8 +2623,61 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
     }
 
+    /// Whether this conversation currently has a guided VM login awaiting a code/callback.
+    pub(in crate::tui) fn cloud_auth_awaiting_input(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.cloud_auth_awaiting_input())
+    }
+
+    /// Whether the active guided VM login accepts an empty submission (Enter-only prompt).
+    pub(in crate::tui) fn cloud_auth_allows_empty_secret(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.cloud_auth_allows_empty_secret())
+    }
+
+    /// Zero-leak chat intercept for active guided VM login sessions.
+    /// Returns `true` when `text` was consumed as a code/callback URL or cancel phrase: pushes only
+    /// a neutral `Entry::Notice` (never `Entry::User(raw)`), records nothing in history, and never
+    /// forwards to the LLM.
+    pub(in crate::tui) fn try_intercept_cloud_auth(&mut self, text: &str) -> bool {
+        let Some(engine) = self.engine.as_ref() else { return false };
+        let Some(outcome) = engine.cloud_auth_intercept_chat(text) else { return false };
+        let message = match outcome {
+            Ok(msg) => msg,
+            Err(why) => format!("No se pudo enviar la entrada al login de la VM: {why}"),
+        };
+        self.log.push(Entry::Notice(message));
+        self.rendered.take();
+        self.scroll.set(0);
+        true
+    }
+
+    /// Delivers the masked `/codigo` secret directly to the VM login PTY and wipes it immediately.
+    pub(in crate::tui) fn submit_cloud_auth_secret(&mut self, mut secret: Secret) -> bool {
+        let result = match self.engine.as_ref() {
+            Some(engine) => engine.submit_cloud_auth_code(secret.expose()),
+            None => Err("No hay chat activo para enviar el código a la VM.".into()),
+        };
+        secret.wipe();
+        match result {
+            Ok(msg) => {
+                self.note = None;
+                self.log.push(Entry::Notice(msg));
+                self.rendered.take();
+                self.scroll.set(0);
+                true
+            }
+            Err(why) => {
+                self.tell(format!("No se pudo enviar el código a la VM: {why}"));
+                false
+            }
+        }
+    }
+
     /// The secret entry just opened for `target`: what it asks for and how it ends. Says nothing of a key (none is typed yet).
     pub(in crate::tui) fn key_prompt(&mut self, target: crate::tui::keys::SecretTarget) {
+        if target == crate::tui::keys::SecretTarget::CloudAuth {
+            self.tell("Pega el código de verificación para la VM (oculto; no se guarda ni se envía al modelo). Enter envía · Esc cancela.".into());
+            return;
+        }
         self.tell(format!("Escribe o pega la clave de {}: no se muestra, se valida y se guarda en el almacén del sistema. Enter guarda · Esc cancela.", target.label()));
     }
 
@@ -2624,6 +2697,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// `ok` or `error` after. The note says what happened in the same redraw and success is shown only after the write.
     /// The buffer is wiped before returning.
     pub(in crate::tui) fn set_api_key(&mut self, target: crate::tui::keys::SecretTarget, mut secret: Secret) -> bool {
+        if target == crate::tui::keys::SecretTarget::CloudAuth {
+            return self.submit_cloud_auth_secret(secret);
+        }
         let (note, stored) = self.store_key_for(target, &secret);
         self.note = Some(note);
         secret.wipe();
@@ -2646,6 +2722,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             SecretTarget::OpenAi => (crate::assistant::api::Engine::OpenAi.audit_kind().expect("a keyed engine"), "OpenAI"),
             SecretTarget::Compat(id) => (crate::assistant::api::Engine::Compat(id).audit_kind().expect("a keyed engine"), target.label()),
             SecretTarget::OpenCodeGo => (crate::opencode_go_usage::AUDIT_KIND, target.label()),
+            SecretTarget::CloudAuth => {
+                return ("El código de login de la VM se envía directamente a la máquina, no al almacén local de claves.".into(), false);
+            }
         };
         if target == SecretTarget::DeepSeek && self.keys.is_none() {
             return (NO_KEY_CHAT.to_owned(), false);
@@ -2666,6 +2745,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(key_not_saved),
                 SecretTarget::Compat(id) => api_store(crate::assistant::api::Engine::Compat(id)).set(&validated).map_err(key_not_saved),
                 SecretTarget::OpenCodeGo => opencode_go_store().set(&validated).map_err(key_not_saved),
+                SecretTarget::CloudAuth => Err("El código de login de la VM no se guarda en el almacén local de claves.".into()),
             });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {

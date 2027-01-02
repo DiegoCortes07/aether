@@ -522,7 +522,11 @@ impl Aether {
                         extra = self.launch_catalog(agent).0.unwrap_or_default();
                         &extra
                     };
-                view.cloud_tabs.push(View::cloud_tab(&id, agent, choices, &request));
+                let mut tab = View::cloud_tab(&id, agent, choices, &request);
+                if tab.note.is_none() {
+                    tab.note = self.cloud_auth_profile_warning(agent);
+                }
+                view.cloud_tabs.push(tab);
             }
         }
         view.facts = self.launch_facts(&request, &danger);

@@ -247,6 +247,7 @@ fn words(tool: &str) -> Option<Said> {
         "aether_cloud_machine" => plain(START, "el trabajo en tu máquina"),
         "aether_cloud_delivery" => plain(START, "la entrega en la nube"),
         "aether_cloud_vm" => plain(START, "la preparación de la VM en la nube"),
+        "aether_cloud_auth" => plain(START, "el inicio de sesión en tu máquina"),
         // The web, the desktop, live tests and tools of other servers.
         "web_search" => said(FIND, "en la web", "«{}» en la web", "", Words),
         "web_fetch" => said(READ, "una página web", "{}", "", Words),

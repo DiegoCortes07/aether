@@ -184,12 +184,13 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("branches", list(text("Topic branch"), "Selected branches")),
             ("platform", text("Configured platform id")),
         ]),
-        "cloud_machine" => ("Run agents, builds, tests or verified deliveries on user's cloud VM.", &["action"], vec![
-            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart"], "status(VMs on/off, specs, CPU/RAM/disk use, jobs)|agent|build|deliver(merge+test+build+return)|result|cancel|prepare|terminal|repair(failed build id+agent)|files|restart(VM)")),
-            ("folder", text("Absolute project path (status: omit for all projects, with dates)")),
+        "cloud_machine" => ("Run agents, builds, tests, provider auth checks/guided logins or verified deliveries on user's cloud VM.", &["action"], vec![
+            ("action", one_of(&["status", "agent", "build", "deliver", "result", "cancel", "prepare", "terminal", "repair", "files", "restart", "auth_status", "auth_login", "auth_cancel"], "status(VMs on/off, specs, CPU/RAM/disk use, jobs)|auth_status(verify real VM provider auth)|auth_login(guided VM provider login)|auth_cancel(stop active VM login)|agent|build|deliver(merge+test+build+return)|result|cancel|prepare|terminal|repair(failed build id+agent)|files|restart(VM)")),
+            ("folder", text("Absolute project path (status: omit for all projects, with dates; not needed for auth_*)")),
             ("sinceHoursAgo", whole("status: jobs and deliveries of the last N hours")),
             ("task", text("Agent brief (<=4 KB); no solution")),
-            ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair; user-named agent")),
+            ("agent", one_of(&["claude", "antigravity", "codex", "gentle-shell", "opencode"], "Required for repair/auth_login; optional filter for auth_status; user-named agent")),
+            ("provider", text("auth_login: optional sub-provider id for opencode/gentle-shell")),
             ("level", one_of(&["release", "full", "release-windows"], "build level: release-windows|release|full")),
             ("machine", text("Registered machine name from status")),
             ("id", text("Job/build id (8+ chars for repair/files)")),
@@ -558,7 +559,10 @@ mod tests {
         let cm = declared("cloud_machine").expect("cloud_machine schema");
         assert_eq!(cm.required, &["action"]);
         let actions = cm.properties["action"]["enum"].as_array().unwrap();
-        assert!(actions.iter().any(|a| a == "deliver"), "{actions:?}");
+        for expected in ["deliver", "auth_status", "auth_login", "auth_cancel"] {
+            assert!(actions.iter().any(|a| a == expected), "{expected} missing from {actions:?}");
+        }
+        assert_eq!(cm.properties["provider"]["type"], "string");
         assert_eq!(cm.properties["branches"]["type"], "array");
         assert_eq!(cm.properties["branches"]["items"]["type"], "string");
         assert_eq!(cm.properties["target"]["type"], "string");

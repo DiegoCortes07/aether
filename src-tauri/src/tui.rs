@@ -4288,6 +4288,19 @@ where
                     }
                 }
             },
+            // `/codigo` for active guided VM login: only opens when a session is actively awaiting input.
+            Action::SecretStart if state.secret_target == Some(keys::SecretTarget::CloudAuth) => {
+                if panel.as_ref().is_some_and(Panel::cloud_auth_awaiting_input) {
+                    if let Some(panel) = panel.as_mut() {
+                        panel.key_prompt(keys::SecretTarget::CloudAuth);
+                    }
+                } else {
+                    state.cancel_secret();
+                    if let Some(panel) = panel.as_mut() {
+                        panel.tell("No hay ningún inicio de sesión en la VM esperando un código ahora mismo.".into());
+                    }
+                }
+            }
             // `/key deepseek` (T10b): refused up front when nothing can store the key (no chat, no database), so it is never typed.
             Action::SecretStart if !panel.as_ref().is_some_and(Panel::can_set_key) => {
                 state.cancel_secret();
@@ -4303,14 +4316,23 @@ where
             }
             // The buffer goes straight from the key machine into the panel and is wiped there; it is in no `Action`.
             // Enter on an empty secret entry keeps it open and says what it waits for: nothing is checked or audited.
-            Action::SecretSubmit if state.secret_is_empty() => {
+            Action::SecretSubmit if state.secret_is_empty()
+                && !(state.secret_target == Some(keys::SecretTarget::CloudAuth)
+                    && panel.as_ref().is_some_and(Panel::cloud_auth_allows_empty_secret)) =>
+            {
                 if let Some(panel) = panel.as_mut() {
-                    panel.key_empty();
+                    if state.secret_target == Some(keys::SecretTarget::CloudAuth) {
+                        panel.tell("Pega el código antes de pulsar Enter, o pulsa Esc para cancelar.".into());
+                    } else {
+                        panel.key_empty();
+                    }
                 }
             }
             Action::SecretSubmit => {
                 if let (Some((target, secret)), Some(panel)) = (state.take_secret_with_target(), panel.as_mut()) {
-                    if panel.set_api_key(target, secret) {
+                    if target == keys::SecretTarget::CloudAuth {
+                        panel.submit_cloud_auth_secret(secret);
+                    } else if panel.set_api_key(target, secret) {
                         match target {
                             keys::SecretTarget::DeepSeek => key_saved(),
                             // The quota panel reads the new key at once instead of at the next poll.
@@ -4399,33 +4421,38 @@ where
         }
         if let Action::Submit(text) | Action::SubmitQuoted(text) = &action {
             // The paths of the message's image chips, in the order of its `[Imagen #N]` markers (keys rule 14).
-            let (images, written) = (state.take_images(), state.take_written());
+            let images = state.take_images();
             let quoted = matches!(action, Action::SubmitQuoted(_));
-            let situation = capture_submit_situation(
-                &state,
-                &board,
-                panel.as_ref(),
-                attached.as_ref(),
-                code_reader.borrow().is_some(),
-            );
-            let result = panel.as_mut().map(|p| {
-                p.only_wrote(written);
-                if quoted {
-                    p.submit_quoted_with_situation(text, images, board.selected_session(), situation)
-                } else if images.is_empty() {
-                    p.submit_input_with_situation(text, board.selected_session(), situation)
-                } else {
-                    p.submit_input_with_images_and_situation(text, images, board.selected_session(), situation)
+            if !quoted && images.is_empty() && panel.as_mut().is_some_and(|p| p.try_intercept_cloud_auth(text)) {
+                state.wipe_submitted();
+            } else {
+                let written = state.take_written();
+                let situation = capture_submit_situation(
+                    &state,
+                    &board,
+                    panel.as_ref(),
+                    attached.as_ref(),
+                    code_reader.borrow().is_some(),
+                );
+                let result = panel.as_mut().map(|p| {
+                    p.only_wrote(written);
+                    if quoted {
+                        p.submit_quoted_with_situation(text, images, board.selected_session(), situation)
+                    } else if images.is_empty() {
+                        p.submit_input_with_situation(text, board.selected_session(), situation)
+                    } else {
+                        p.submit_input_with_images_and_situation(text, images, board.selected_session(), situation)
+                    }
+                });
+                match result {
+                    Some(Submit::Sent | Submit::Queued) => {
+                        if quoted { state.quote = None; }
+                        state.accepted_message(text);
+                    }
+                    Some(Submit::Empty) | None => {},
+                    // The line comes back as it was typed, chips included.
+                    Some(Submit::Unavailable | Submit::TooLong) => state.restore_submitted(text),
                 }
-            });
-            match result {
-                Some(Submit::Sent | Submit::Queued) => {
-                    if quoted { state.quote = None; }
-                    state.accepted_message(text);
-                }
-                Some(Submit::Empty) | None => {},
-                // The line comes back as it was typed, chips included.
-                Some(Submit::Unavailable | Submit::TooLong) => state.restore_submitted(text),
             }
         }
         // A typed `!` line (terminal-manager S14, keys rule 24): run now, in the radar-selected row's folder (the rule
@@ -6535,8 +6562,12 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     }    if let Some(secret) = &state.secret {
         // The secret entry (T10b): what the bar asks for, then one bullet per character, never the characters.
         let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
-        let target_label = state.secret_target.map_or("DeepSeek", keys::SecretTarget::label);
-        let prompt = format!("clave de {target_label} (oculta) ❯ ");
+        let prompt = if state.secret_target == Some(keys::SecretTarget::CloudAuth) {
+            "código para la VM (oculto) ❯ ".to_owned()
+        } else {
+            let target_label = state.secret_target.map_or("DeepSeek", keys::SecretTarget::label);
+            format!("clave de {target_label} (oculta) ❯ ")
+        };
         let bullets = secret.bullets();
         let before = width(&prompt).saturating_add(width(&bullets));
         let scroll = (before + 1).saturating_sub(area.width);

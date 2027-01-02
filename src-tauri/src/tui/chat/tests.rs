@@ -1507,6 +1507,7 @@ fn the_encargo_cards_read_as_words_never_as_their_kind() {
     assert_eq!(card_title("aether_cloud_machine"), "Máquina en la nube");
     assert_eq!(card_title("aether_cloud_delivery"), "Entrega verificada en la nube");
     assert_eq!(card_title("aether_cloud_vm"), "Máquina virtual (gcloud)");
+    assert_eq!(card_title("aether_cloud_auth"), "Autenticación en la nube");
 
     let mut log = Log::default();
     log.apply(&AetherEvent::Confirm {

@@ -1,6 +1,7 @@
 //! The chat side of the work in a machine of the person: one tool, one card, and a thread that follows the job until it
 //! can say how it ended. Nothing here contacts a machine until someone asks.
 use super::{
+    auth::{self, AuthSecret, AuthStartPlan, InterceptKind},
     deliver::{self, Landed, Report},
     delivery,
     doing, follow_observed, guide, jobs, launch, nobody, open, prepare, prepare_for_chat, registered, size, step, warm_survey,
@@ -24,7 +25,11 @@ use crate::{
     collector::now_ms,
     persistence::Memory,
 };
-use aether_run::{agent::{profile_name, validate_summary, LaunchMode}, windows_release};
+use aether_run::{
+    agent::{profile_name, validate_summary, LaunchMode},
+    auth::{AuthPromptKind, AuthSessionState},
+    windows_release,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -47,13 +52,15 @@ const FOLDER: &str = "indica la carpeta del proyecto con su ruta completa";
 const FINISHED: usize = 4;
 /// How long a stop waits for the machine to confirm it.
 const STOPPING: Duration = Duration::from_secs(45);
+/// Poll interval for guided VM provider login sessions.
+const AUTH_POLL: Duration = if cfg!(test) { Duration::from_millis(25) } else { Duration::from_secs(2) };
 
 /// How a message reaches a machine. Tests put a machine of their own here.
 pub(in crate::aether) type Link = Arc<dyn Fn(&Path, &Machine, &Value) -> Result<Value, String> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Action { Status, Agent, Build, Deliver, Result, Cancel, Prepare, Restart, Terminal, Repair, Files }
+enum Action { Status, Agent, Build, Deliver, Result, Cancel, Prepare, Restart, Terminal, Repair, Files, AuthStatus, AuthLogin, AuthCancel }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +70,8 @@ struct Request {
     folder: Option<String>,
     #[serde(default)]
     agent: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -230,6 +239,7 @@ enum Approval {
     RestartVm(Box<PowerCycle>),
     Deliver { plan: Box<delivery::DeliveryPlan>, details: String, parts: Vec<ConfirmPart> },
     VmManage { plan: Box<vm::gcloud::VmPlan>, details: String, parts: Vec<ConfirmPart> },
+    AuthLogin { plan: Box<AuthStartPlan> },
     Stop { project: String, root: PathBuf, id: String, what: String, machine: String, agent: bool },
     StopDelivery { project: String, root: PathBuf, id: String, what: String, target: String },
 }
@@ -244,12 +254,13 @@ impl Ask {
             Approval::Deliver { .. } => delivery::AUDIT,
             Approval::VmManage { .. } => vm::gcloud::AUDIT,
             Approval::RestartVm(_) => vm::gcloud::AUDIT,
+            Approval::AuthLogin { .. } => auth::AUDIT,
             Approval::Start { .. } | Approval::Stop { .. } | Approval::StopDelivery { .. } => AUDIT,
         }
     }
 
     pub(in crate::aether) fn starts(&self) -> bool {
-        matches!(self.0, Approval::Start { .. } | Approval::Deliver { .. } | Approval::VmManage { .. } | Approval::RestartVm(_))
+        matches!(self.0, Approval::Start { .. } | Approval::Deliver { .. } | Approval::VmManage { .. } | Approval::RestartVm(_) | Approval::AuthLogin { .. })
     }
 
     pub(in crate::aether) fn target(&self) -> String {
@@ -259,6 +270,7 @@ impl Ask {
             Approval::Deliver { plan, .. } => plan.target_lock(),
             Approval::VmManage { plan, .. } => plan.target_lock(),
             Approval::RestartVm(cycle) => cycle.plan.lock(),
+            Approval::AuthLogin { plan } => plan.target_lock(),
             Approval::Stop { machine, .. } => row(machine),
             Approval::StopDelivery { target, .. } => target.clone(),
         }
@@ -279,6 +291,7 @@ impl Ask {
             Approval::Deliver { plan, .. } => plan.summary(),
             Approval::VmManage { plan, .. } => plan.summary(),
             Approval::RestartVm(cycle) => cycle.plan.summary(),
+            Approval::AuthLogin { plan } => plan.summary(),
             Approval::Stop { what, id, .. } => format!("parar {what} · {id:.12}"),
             Approval::StopDelivery { what, .. } => format!("parar {what}"),
         }
@@ -352,6 +365,9 @@ impl Ask {
         if let Approval::RestartVm(cycle) = &self.0 {
             return cycle.plan.details(cycle.next.as_ref().map(|next| next.label()).as_deref());
         }
+        if let Approval::AuthLogin { plan } = &self.0 {
+            return plan.details();
+        }
         let task = self.task().map(|(_, task)| format!("\nTarea: {task}")).unwrap_or_default();
         self.facts().iter().fold(task, |text, (name, value)| format!("{text}\n{name}: {value}"))
     }
@@ -362,6 +378,9 @@ impl Ask {
         }
         if let Approval::RestartVm(_) = &self.0 {
             return vec![ConfirmPart::action(self.summary()), ConfirmPart::data("Consecuencias", self.details())];
+        }
+        if let Approval::AuthLogin { plan } = &self.0 {
+            return plan.parts();
         }
         let mut parts = vec![ConfirmPart::action(self.summary())];
         parts.extend(self.task().map(|(who, task)| ConfirmPart::prompt(format!("Tarea para {who}"), task)));
@@ -379,6 +398,7 @@ impl Ask {
             Approval::Deliver { plan, .. } => plan.consequences(),
             Approval::VmManage { plan, .. } => plan.consequences(),
             Approval::RestartVm(_) => vec!["Detiene e inicia una VM compartida; puede interrumpir otros trabajos y cambiar la IP.", "El reinicio no aprueba ni lanza ningún agente ni compilación."],
+            Approval::AuthLogin { plan } => plan.consequences(),
             Approval::Start { plan: Plan { job: Job::Agent { .. }, .. }, .. } => vec![
                 FOLLOWS,
                 "Lo que haga llega a una rama aparte; no se une a nada.",
@@ -601,6 +621,11 @@ fn overview(
                 }
             }
             lines.push(line);
+            if role == Some(Role::Agent) {
+                if let Some(auth_line) = auth::cached_summary_line(db, &machine.id) {
+                    lines.push(format!("  {auth_line}"));
+                }
+            }
         }
     }
     lines.extend(told.notes);
@@ -718,8 +743,8 @@ impl Aether {
     pub(in crate::aether) fn cloud_machine_prompt(&self, user: &str) -> &'static str {
         let answered = || self.history().iter().rev().find(|turn| turn.role == "aether").is_some_and(|turn| guide::named(&turn.text));
         let running = || self.background.running().iter().any(|job| {
-            job.kind == AUDIT || job.kind == delivery::AUDIT || job.kind == vm::gcloud::AUDIT
-        });
+            job.kind == AUDIT || job.kind == delivery::AUDIT || job.kind == vm::gcloud::AUDIT || job.kind == auth::AUDIT
+        }) || self.cloud_auth.get(&self.conversation_key()).is_some();
         if guide::named(user) || running() || answered() { guide::GUIDE } else { "" }
     }
 
@@ -765,9 +790,12 @@ impl Aether {
             Ok(req) => req,
             Err(_) => return self.refuse(TOOL, &invalid_cloud_request_reason(&call.args)),
         };
-        if self.read_only_host() && req.action != Action::Status { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
+        if self.read_only_host() && !matches!(req.action, Action::Status | Action::AuthStatus) { return self.refuse(TOOL, READ_ONLY_REFUSAL); }
         if req.action != Action::Agent && (req.model.is_some() || req.effort.is_some() || mode.is_some()) {
             return self.refuse(TOOL, "model y effort solo se usan con action=\"agent\"");
+        }
+        if req.action != Action::AuthLogin && req.provider.is_some() {
+            return self.refuse(TOOL, "provider solo se usa con action=\"auth_login\"");
         }
         if req.action != Action::Status && req.since_hours.is_some() {
             return self.refuse(TOOL, &crate::aether::refusal::Because::Arguments.says("sinceHoursAgo solo se usa con action=\"status\""));
@@ -790,6 +818,9 @@ impl Aether {
         }
         let done = match req.action {
             Action::Status => self.cloud_status(&req),
+            Action::AuthStatus => self.cloud_auth_status(&req),
+            Action::AuthLogin => return self.cloud_auth_login(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
+            Action::AuthCancel => self.cloud_auth_cancel(&req),
             Action::Agent | Action::Build | Action::Repair => return self.cloud_launch_request(&req, intent, warm, mode).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Deliver => return self.cloud_deliver(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
             Action::Cancel => return self.cloud_stop(&req).unwrap_or_else(|why| self.refuse(TOOL, &why)),
@@ -1525,12 +1556,170 @@ impl Aether {
         }))
     }
 
+    fn cloud_auth_status(&self, req: &Request) -> Result<String, String> {
+        if req.task.is_some() || req.level.is_some() || req.id.is_some() {
+            return Err("en auth_status indica solo opcionalmente machine y agent".into());
+        }
+        let mut db = if self.read_only_host() {
+            self.cloud_registry().ok_or_else(|| {
+                format!(
+                    "Todavía no hay ninguna máquina virtual vinculada. {} para conectar o preparar una.",
+                    super::PREPARE
+                )
+            })?
+        } else {
+            self.cloud_store()?
+        };
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let reports = auth::check_providers(&mut db, given(&req.machine), given(&req.agent), &io)?;
+        Ok(auth::format_status_report(&reports))
+    }
+
+    fn cloud_auth_login(&self, req: &Request) -> Result<ToolOutcome, String> {
+        if req.task.is_some() || req.level.is_some() || req.id.is_some() {
+            return Err("en auth_login indica agent y opcionalmente machine y provider".into());
+        }
+        let profile = given(&req.agent)
+            .ok_or("indica el proveedor en «agent» (codex, claude, antigravity, gentle-shell u opencode)")?;
+        let mut db = self.cloud_store()?;
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let plan = auth::prepare_login(&mut db, given(&req.machine), profile, given(&req.provider), &io)?;
+        Ok(self.ask_op(
+            Op::CloudMachine(Box::new(Ask(Approval::AuthLogin { plan: Box::new(plan) }))),
+            Vec::new(),
+        ))
+    }
+
+    fn cloud_auth_cancel(&self, req: &Request) -> Result<String, String> {
+        if req.task.is_some() || req.level.is_some() || req.id.is_some() {
+            return Err("en auth_cancel no indiques task, level ni id; opcionalmente indica machine".into());
+        }
+        if let Some(wanted) = given(&req.machine) {
+            if let Some(snap) = self.cloud_auth.get(&self.conversation_key()) {
+                if !snap.machine.eq_ignore_ascii_case(wanted) {
+                    return Err(format!(
+                        "el inicio de sesión activo está en «{}», no en «{}»",
+                        snap.machine,
+                        clean(wanted, 40)
+                    ));
+                }
+            }
+        }
+        self.cancel_active_cloud_auth()
+    }
+
+    /// Whether this conversation currently has a guided VM login awaiting a verification code,
+    /// callback URL, choice, or Enter confirmation.
+    pub(crate) fn cloud_auth_awaiting_input(&self) -> bool {
+        self.cloud_auth.awaiting_input(&self.conversation_key()).is_some()
+    }
+
+    /// Whether the active guided VM login accepts an empty submission (Enter-only prompt).
+    pub(crate) fn cloud_auth_allows_empty_secret(&self) -> bool {
+        self.cloud_auth
+            .awaiting_input(&self.conversation_key())
+            .is_some_and(|snap| snap.prompt_kind == Some(AuthPromptKind::Enter))
+    }
+
+    /// Cached, zero-SSH auth warning for `profile` shown on the launch picker's VM tab.
+    pub(in crate::aether) fn cloud_auth_profile_warning(&self, profile: &str) -> Option<String> {
+        let db = self.cloud_registry()?;
+        auth::cached_profile_warning(&db, profile)
+    }
+
+    /// Zero-leak chat intercept shared by TUI (`try_intercept_cloud_auth`) and `Aether::say`.
+    /// Returns `None` when `text` is ordinary chat and must continue normally.
+    pub(crate) fn cloud_auth_intercept_chat(&self, text: &str) -> Option<Result<String, String>> {
+        let conv = self.conversation_key();
+        let snap = self.cloud_auth.get(&conv)?;
+        let no_card = self.question_expires().is_none();
+        match auth::classify_chat_intercept(text, snap.prompt_kind) {
+            InterceptKind::Cancel if no_card => Some(self.cancel_active_cloud_auth()),
+            InterceptKind::Code
+                if snap.state == AuthSessionState::AwaitingCode
+                    && (no_card
+                        || !matches!(
+                            snap.prompt_kind,
+                            Some(AuthPromptKind::Enter | AuthPromptKind::Choice)
+                        )) =>
+            {
+                Some(self.submit_cloud_auth_code(text))
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-leak intercept called by `Aether::say_with_visible_context` BEFORE `turn.try_lock`,
+    /// `record_turn`, `memory.db`, or the LLM. Emits only a neutral `AetherEvent::Say`.
+    pub(in crate::aether) fn cloud_auth_intercept(&self, text: &str) -> Option<String> {
+        let outcome = self.cloud_auth_intercept_chat(text)?;
+        let reply = match outcome {
+            Ok(msg) => msg,
+            Err(why) => format!("No se pudo enviar la entrada al login de la VM: {why}"),
+        };
+        self.emit(AetherEvent::Say { text: reply.clone(), is_final: true });
+        Some(reply)
+    }
+
+    /// Delivers a sensitive verification code / callback URL directly to the active VM login PTY
+    /// and zeroizes it immediately without storing it in chat history, SQLite, or audit logs.
+    pub(in crate::aether) fn submit_cloud_auth_secret(&self, mut secret: AuthSecret) -> Result<String, String> {
+        let conv = self.conversation_key();
+        let Some(snap) = self.cloud_auth.awaiting_input(&conv) else {
+            secret.wipe();
+            return Err("no hay ningún inicio de sesión en la VM esperando un código ahora mismo.".into());
+        };
+        if snap.prompt_kind == Some(AuthPromptKind::Enter) {
+            let lower = secret.as_str().trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "" | "enter" | "continuar" | "listo" | "ok" | "si" | "sí") {
+                secret.wipe();
+                secret = AuthSecret::new(String::new());
+            }
+        }
+        let db = match self.cloud_store() {
+            Ok(db) => db,
+            Err(err) => {
+                secret.wipe();
+                return Err(err);
+            }
+        };
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let next_state = auth::send_input(&db, &snap.machine, &snap.session_id, secret, &io)?;
+        self.cloud_auth.update(&conv, &snap.session_id, next_state, None, None);
+        Ok("Código enviado a la VM (oculto; no se guardó en el historial ni se envió al modelo). Comprobando…".into())
+    }
+
+    /// `crate`-visible entry point for `crate::tui` so it never names `pub(in crate::aether)` auth types.
+    pub(crate) fn submit_cloud_auth_code(&self, raw: &str) -> Result<String, String> {
+        self.submit_cloud_auth_secret(AuthSecret::from_str_trimmed(raw))
+    }
+
+    /// Cancels the active guided VM login session for this conversation (idempotent on the node).
+    pub(crate) fn cancel_active_cloud_auth(&self) -> Result<String, String> {
+        let conv = self.conversation_key();
+        let Some(snap) = self.cloud_auth.get(&conv) else {
+            return Err("no hay ningún inicio de sesión en la VM en marcha en este chat.".into());
+        };
+        let db = self.cloud_store()?;
+        let link = self.cloud_link();
+        let io = Io { events: None, now: &now_ms, request: &*link, wait: &|_| false, say: &|_| {} };
+        let res = auth::cancel_session(&db, &snap.machine, &snap.session_id, &io);
+        self.cloud_auth.clear(&conv, Some(&snap.session_id));
+        res?;
+        let who = agent(snap.profile);
+        Ok(format!("Cancelé el inicio de sesión de {who} en «{}».", snap.machine))
+    }
+
     /// The approved start: everything it does comes after its audit row.
     pub(in crate::aether) fn start_cloud_machine(&self, ask: Ask, ran: &mut bool) -> String {
         match ask.clone().0 {
             Approval::Deliver { plan, .. } => return self.start_cloud_delivery(ask, *plan, ran),
             Approval::VmManage { plan, .. } => return self.start_cloud_vm(ask, *plan, ran),
             Approval::RestartVm(cycle) => return self.start_cloud_vm_restart(ask, *cycle, ran),
+            Approval::AuthLogin { plan } => return self.start_cloud_auth(ask, *plan, ran),
             Approval::Start { plan, repair, .. } => {
                 let summary = match &plan.job {
                     Job::Agent { profile, task, .. } => format!("{} en «{}» («{}»)", agent(profile), plan.machine(), clean(task, 70)),
@@ -1672,6 +1861,173 @@ impl Aether {
         }
     }
 
+    fn start_cloud_auth(&self, ask: Ask, plan: AuthStartPlan, ran: &mut bool) -> String {
+        let summary = plan.summary();
+        let target_lock = plan.target_lock();
+        let conv = self.conversation_key();
+        let sink = self.sink.clone();
+        let who = agent(plan.profile);
+        let started = self.cloud_thread_with_kind(
+            auth::AUDIT,
+            &target_lock,
+            Path::new(""),
+            &summary,
+            self.origin(),
+            || self.admit_op(&Op::CloudMachine(Box::new(ask)), true).map(Some),
+            move |line, ticket| {
+                line.run(ticket, |db, _, io| {
+                    let mut poll = match auth::start_session(db, &plan, io) {
+                        Ok(poll) => poll,
+                        Err(why) => {
+                            return Ok(Some(Report {
+                                ok: false,
+                                text: format!("No pude iniciar la sesión de {who} en «{}»: {why}", plan.machine),
+                                landed: None,
+                                resume: None,
+                                output: None,
+                            }));
+                        }
+                    };
+                    if !poll.state.is_terminal() {
+                        let Some(engine) = line.engine.upgrade() else { return Ok(None); };
+                        engine.cloud_auth.register(
+                            conv.clone(),
+                            auth::ActiveAuthSnapshot {
+                                machine: plan.machine.clone(),
+                                profile: plan.profile,
+                                session_id: plan.session_id.clone(),
+                                state: poll.state,
+                                prompt_kind: poll.prompt_kind,
+                                prompt: poll.prompt.clone(),
+                            },
+                        );
+                    }
+
+                    let mut last_screen: Option<String> = None;
+                    let mut consecutive_errors: u8 = 0;
+
+                    loop {
+                        let step_label = match poll.state {
+                            AuthSessionState::Starting => "iniciando sesión en la VM",
+                            AuthSessionState::AwaitingBrowser => "esperando confirmación en el navegador",
+                            AuthSessionState::AwaitingCode => "esperando código o confirmación",
+                            AuthSessionState::Completing => "comprobando sesión",
+                            _ => "",
+                        };
+                        if !step_label.is_empty() {
+                            ticket.step(step_label);
+                        }
+
+                        if poll.state.is_terminal() {
+                            if let Some(engine) = line.engine.upgrade() {
+                                engine.cloud_auth.clear(&conv, Some(&plan.session_id));
+                            }
+                            let history = auth::format_poll_guidance(&plan.machine, &poll)
+                                .map(|(_, safe)| safe)
+                                .unwrap_or_else(|| {
+                                    format!("Inicio de sesión de {who} en «{}» finalizado.", plan.machine)
+                                });
+                            return Ok(Some(Report {
+                                ok: poll.state == AuthSessionState::Succeeded,
+                                text: history,
+                                landed: None,
+                                resume: None,
+                                output: None,
+                            }));
+                        }
+
+                        if let Some((screen, _safe_history)) = auth::format_poll_guidance(&plan.machine, &poll) {
+                            if last_screen.as_deref() != Some(screen.as_str()) {
+                                last_screen = Some(screen.clone());
+                                // Ephemeral display only: validated URL query params and user_code
+                                // never enter memory.db, conversation history, or audit logs.
+                                Aether::emit_background_notice(&line.engine, &sink, conv.as_deref(), screen);
+                            }
+                        }
+
+                        let after = poll.next;
+                        if !(io.wait)(AUTH_POLL) {
+                            if let Some(engine) = line.engine.upgrade() {
+                                engine.cloud_auth.clear(&conv, Some(&plan.session_id));
+                            }
+                            return Ok(None);
+                        }
+
+                        let still_active = line.engine.upgrade().is_some_and(|engine| {
+                            engine
+                                .cloud_auth
+                                .get(&conv)
+                                .is_some_and(|snap| snap.session_id == plan.session_id)
+                        });
+                        if !still_active {
+                            return Ok(None);
+                        }
+
+                        match auth::poll_session(db, &plan.machine, &plan.session_id, after, io) {
+                            Ok(next_poll) => {
+                                consecutive_errors = 0;
+                                poll = next_poll;
+                                if let Some(engine) = line.engine.upgrade() {
+                                    if poll.state.is_terminal() {
+                                        engine.cloud_auth.clear(&conv, Some(&plan.session_id));
+                                    } else {
+                                        engine.cloud_auth.update(
+                                            &conv,
+                                            &plan.session_id,
+                                            poll.state,
+                                            poll.prompt_kind,
+                                            poll.prompt.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(why) => {
+                                let still_active = line.engine.upgrade().is_some_and(|engine| {
+                                    engine
+                                        .cloud_auth
+                                        .get(&conv)
+                                        .is_some_and(|snap| snap.session_id == plan.session_id)
+                                });
+                                if !still_active {
+                                    return Ok(None);
+                                }
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                let fatal = why.contains("ya no está registrada")
+                                    || why.contains("inválido")
+                                    || why.contains("otra sesión")
+                                    || why.contains("rechazó");
+                                if fatal || consecutive_errors >= 3 {
+                                    if let Some(engine) = line.engine.upgrade() {
+                                        engine.cloud_auth.clear(&conv, Some(&plan.session_id));
+                                    }
+                                    return Ok(Some(Report {
+                                        ok: false,
+                                        text: format!(
+                                            "Se interrumpió el seguimiento del inicio de sesión de {who} en «{}»: {why}",
+                                            plan.machine
+                                        ),
+                                        landed: None,
+                                        resume: None,
+                                        output: None,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                })
+            },
+        );
+        match started {
+            Ok(()) => {
+                *ran = true;
+                format!(
+                    "Inicié el proceso para {summary}. Te mostraré aquí el enlace o código en cuanto la VM lo genere; mientras, puedes seguir escribiendo."
+                )
+            }
+            Err(why) => format!("No pude hacerlo: {why}"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn cloud_thread_with_kind(
         &self, kind: &'static str, target: &str, root: &Path, summary: &str, chat: waits::Origin,
@@ -1750,9 +2106,9 @@ fn finish_delivery_report(
     Some(delivery_to_chat_report(report))
 }
 
-const VALID_ACTIONS_HINT: &str = "status, agent, build, deliver, result, files, cancel, terminal, repair, restart o prepare";
+const VALID_ACTIONS_HINT: &str = "status, agent, build, deliver, result, files, cancel, terminal, repair, restart, prepare, auth_status, auth_login o auth_cancel";
 const REQUEST_FIELDS: &[&str] = &[
-    "action", "folder", "agent", "model", "effort", "task", "level", "id", "machine",
+    "action", "folder", "agent", "provider", "model", "effort", "task", "level", "id", "machine",
     "branches", "target", "platforms", "repair_agent", "max_repairs",
     "deliver_binaries", "install_binaries", "integrate_target", "cleanup_worktrees",
     "mode", "windows", "sinceHoursAgo",
@@ -1772,7 +2128,10 @@ fn invalid_cloud_request_reason(args: &Value) -> String {
     match obj.get("action") {
         None | Some(Value::Null) => format!("falta «action» en cloud_machine; usa una de: {VALID_ACTIONS_HINT}"),
         Some(Value::String(action)) => {
-            const ACTIONS: &[&str] = &["status", "agent", "build", "deliver", "result", "cancel", "prepare", "restart", "terminal", "repair", "files"];
+            const ACTIONS: &[&str] = &[
+                "status", "agent", "build", "deliver", "result", "cancel", "prepare", "restart",
+                "terminal", "repair", "files", "auth_status", "auth_login", "auth_cancel",
+            ];
             if !ACTIONS.contains(&action.as_str()) {
                 format!("acción no válida «{}» en cloud_machine; usa una de: {VALID_ACTIONS_HINT}", clean(action, 40))
             } else {

@@ -64,8 +64,10 @@ Each `serve` command accepts one bounded JSON v1 request and EOF. A probe report
 allowlisted projects, `aether-node`, `codex`, and `git`, exact Codex version,
 operator session alias, explicit model/network policy, and `spending: false`.
 The agent endpoint supports `agent_start`, `agent_status`, `agent_cancel`,
-`agent_result` and `agent_recv` ([sealed results](agent-result.md));
-each control request binds the same run, epoch, attempt 1, and spec digest.
+`agent_result`, `agent_recv` ([sealed results](agent-result.md)), and the
+provider authentication operations `agent_auth_status`, `agent_auth_start`,
+`agent_auth_poll`, `agent_auth_input`, and `agent_auth_cancel`;
+each run control request binds the same run, epoch, attempt 1, and spec digest.
 
 When `hello.caps` includes `agent_steps`, send `run`, `attempt`, `epoch`, `spec_sha`
 and `after` (logical byte offset, initially 0) to follow the agent even while it works.
@@ -132,6 +134,13 @@ waits for quota or was suspended: at most 6000 characters of its closing message
 or of the error its provider gave (`failed`), without control characters. An
 attempt that failed without telling why in an event gives the end of its error
 output instead, up to 4 KiB of `agent.err`, a private file next to `agent.log`.
+When `hello.caps` includes `agent_answer_diagnostics` and the attempt ended in
+`agent_failed`, `agent_answer` always reads `agent.err` alongside structured
+provider errors (including pre-spawn failures written before `agent.log` exists),
+redacts failed `text` and `stderr` outbound, and adds optional `stderr`,
+`stderr_cut` (when non-empty and distinct from `text`), `signal` (for confirmed
+`SIGXFSZ`), and `error_kind: "auth"` (for recognized 5-provider authentication
+failures). Successful and non-`agent_failed` responses omit these additive fields.
 `cut` says that there was more. It is untrusted text that proves nothing about the
 work, and the client shows it as a quote. An already admitted terminal observer
 also sees a confirmed file-size signal. On a missed final failure page, that
@@ -141,6 +150,50 @@ an active run simply continues polling. `sources` says which commits of an
 allowed project this account already has ([protocol](node.md#protocolo-v1)).
 [`usage`](node.md#protocolo-v1) measures the machine without running any agent.
 All of them are listed in `hello.caps`.
+
+## Provider authentication verification and guided login
+
+When `hello.caps` includes `agent_auth_status`, `agent_auth_status` (optional
+`profile` filter) runs strictly allowlisted, headless, non-interactive checks
+for Codex, Claude, Antigravity, OpenCode, and Gentle Shell using a cleared
+headless `auth_env` (no D-Bus or ambient API keys). Matching mission
+containment, Antigravity, OpenCode, and Gentle Shell execute probes and guided
+login inside `contained_for_auth` (`bwrap` with `/run/user/<uid>`, node state,
+`~/.ssh`, and `~/.config/aether-node-agent` masked via `--tmpfs`), while Codex
+and Claude execute directly with `auth_env`.
+Each provider reports an explicit `AuthState` (`ready`, `needs_login`, `expired`,
+`unconfigured`, `missing_binary`, `version_mismatch`, `headless_env_blocked`,
+`probe_timeout`, `error`, or `unknown`), a short `reason_code`, redacted `detail`,
+and whether guided login is supported. Never trust binary presence alone as
+authentication readiness.
+
+When `hello.caps` includes `agent_auth_login`, the host may orchestrate one
+confirmed guided login session at a time per agent account (`refused/auth_session_busy`
+if another `aether-auth-*.service` is active):
+
+- `agent_auth_start` (`profile`, 32-hex `session_id`, optional `provider`,
+  `ttl_s` clamped to `60..=600`, default `300`) starts a dedicated transient
+  systemd unit running the provider's allowlisted official login command inside
+  a 240-column PTY (`aether-node agent-auth-login`, local-only), wrapped in
+  `contained_for_auth` (`bwrap`) for Antigravity, OpenCode, and Gentle Shell
+  and with headless `auth_env` directly for Codex and Claude. No arbitrary
+  shell or caller argv is accepted.
+- `agent_auth_poll` (`session_id`, `after`) returns incremental redacted output,
+  parsed `state` (`starting`, `awaiting_browser`, `awaiting_code`, `completing`,
+  `succeeded`, `failed`, `cancelled`, `timed_out`), optional allowlist-validated
+  `https://` `url` (checked by both node and PC against per-provider auth host
+  allowlists; wiped on terminal states), optional `user_code`, `prompt`, and
+  `prompt_kind` (`code`, `callback_url`, `choice`, `enter`). A session reaches
+  `succeeded` only when the login process exits `0` **and** a post-exit
+  `agent_auth_status` probe confirms `state: "ready"`.
+- `agent_auth_input` (`session_id`, single-line `input` <= 2048 B) delivers a
+  verification code, callback URL, choice, or Enter confirmation to the PTY
+  supervisor over a `0600` `SOCK_SEQPACKET` Unix socket verified via `SO_PEERCRED`.
+  The node and PC zeroize the input immediately, suppress echoed input from
+  `output.log`, and never persist user codes or OAuth callback URLs to disk,
+  chat history, or model context.
+- `agent_auth_cancel` (`session_id`) stops the login unit and cleans up its
+  runtime socket/state idempotently.
 
 When `hello.caps` includes `agent_handoff`, a frozen `AgentSpec` may carry an
 optional `handoff`: the whole brief of the task, up to 64 KiB in several lines.
@@ -253,9 +306,10 @@ and read the login of its own account. Use a dedicated account.
 
 On a first launch with the default agent home, the node prepares missing
 directories **after** it rechecks the permit and before it builds the final
-mounts. For Gentle Shell these are `~/.gentle-shell`, `~/.pi`,
-`~/.local/share/gentle-shell` and `~/.cache`; interactive Codex only needs
-`~/.cache` prepared. New directories are private (0700). The node does not
+mounts. For Antigravity these are `~/.gemini` and `~/.cache` (giving autonomous
+runs and guided auth runs the same private home directories); for Gentle Shell
+these are `~/.gentle-shell`, `~/.pi`, `~/.local/share/gentle-shell` and `~/.cache`;
+interactive Codex only needs `~/.cache` prepared. New directories are private (0700). The node does not
 change existing permissions, follow links or create a custom login directory.
 An interactive takeover checks the existing directories before it reserves a
 visit or stops the autonomous agent. It rejects directories owned by another
