@@ -1406,7 +1406,7 @@ mod rule_tests {
             "verification_status lee los recibos",
             "Code questions:",
             "«¿Cómo funciona X en este proyecto?»",
-            "Routine project work belongs to this chat.",
+            "Routine project work belongs to this chat",
         ] {
             assert!(plan_minimal.contains(preserved), "plan minimal lost active core/read-only rule: {preserved}");
         }

@@ -770,6 +770,7 @@ impl Handoff {
 
     /// Switch `## finish` to delegated branch-integration mode for `target` (e.g. `main`), replacing the default
     /// "do not integrate" instruction while preserving no-publish and Git-only protections.
+    #[cfg(test)]
     pub(in crate::aether) fn with_integration_target(mut self, target: &str) -> Self {
         let clean_target = clean(target.trim(), 80);
         let next = (!clean_target.is_empty()).then_some(clean_target);

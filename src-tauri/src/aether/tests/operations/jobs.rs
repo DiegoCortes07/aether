@@ -700,3 +700,48 @@ fn what_is_left_of_a_request_after_its_card_may_run_what_it_needs() {
     assert!(seen.contains("comprueba que los tests pasen"), "the rest of the request was lost: {seen}");
     assert!(seen.contains("] run_operation -> Operación local: código 0;"), "{seen}");
 }
+
+#[test]
+fn confirmed_check_job_omits_raw_output_and_internal_tools_while_keeping_trace_and_job() {
+    let _serial = edit::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let repo = temp_repo();
+    let r = rig(&[DONE], AutonomySettings { enabled: true, edits: true, ..none() });
+    r.aether.bind_conversation("confirmed-check");
+    keeps_copies(&r);
+    save_root(&r, &repo.root);
+    let _ = r.aether.me.set(Arc::downgrade(&r.aether));
+    r.aether.processes.wait_at_most(LONG);
+    let console = r.aether.console_events();
+
+    // Fast confirmed check (<= patience): bounded verdict without raw console body or internal tool syntax,
+    // while still emitting ConsoleMessage::Check and Activity Trace.
+    let fast_call = declares(&repo, "console.log('RAW_CONFIRMED_SECRET_BODY');");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([one_call(CHECK, fast_call)]);
+    r.aether.say("corre el check").unwrap();
+    assert!(r.aether.question_expires().is_some(), "supervised run_command must ask for confirmation");
+    let fast_reply = r.aether.say("sí").unwrap().reply;
+    assert!(fast_reply.contains("verificado: verify.quick (node check.mjs)"), "{fast_reply}");
+    assert!(!fast_reply.contains("RAW_CONFIRMED_SECRET_BODY"), "confirmed user reply must omit raw console body: {fast_reply}");
+    assert!(!fast_reply.contains("Lo que escribió son datos") && !fast_reply.contains("background_status"), "{fast_reply}");
+    assert!(r.aether.history().iter().all(|turn| !turn.text.contains("RAW_CONFIRMED_SECRET_BODY")));
+    let mut shown = Vec::new();
+    until("fast confirmed check trace never ended", || {
+        shown.extend(console.try_iter());
+        shown.iter().any(|message| matches!(message, ConsoleMessage::Activity { update, .. } if update.tool == CHECK && update.duration.is_some()))
+    });
+    assert!(shown.iter().any(|message| matches!(message, ConsoleMessage::Check { body, .. } if body.contains("RAW_CONFIRMED_SECRET_BODY"))));
+
+    // Slow confirmed check (> patience): detaches to background p2 with user-facing /processes & /kill controls
+    // and zero internal model tool syntax or raw tail.
+    r.aether.processes.wait_at_most(Duration::ZERO);
+    let slow_call = declares(&repo, "import fs from 'node:fs';\nconsole.log('RAW_SLOW_TAIL');\nwhile (!fs.existsSync('ya.txt')) await new Promise(next => setTimeout(next, 30));\nconsole.log('todo bien');");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([one_call(CHECK, slow_call)]);
+    r.aether.say("corre el check lento").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    let slow_reply = r.aether.say("sí").unwrap().reply;
+    assert!(slow_reply.contains("Inicié comprobación") && slow_reply.contains("Proceso p2 · /processes · /kill p2."), "{slow_reply}");
+    assert!(!slow_reply.contains("background_status") && !slow_reply.contains("stop_process") && !slow_reply.contains("RAW_SLOW_TAIL"), "{slow_reply}");
+    until("slow confirmed check never started", || r.aether.background_status(&json!({ "id": "p2" })).unwrap().contains("$ node check.mjs"));
+    std::fs::write(repo.repo.join("ya.txt"), "").unwrap();
+    until("slow confirmed check never ended", || r.aether.process_indicator().is_none());
+}

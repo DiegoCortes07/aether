@@ -419,6 +419,30 @@ impl Aether {
         };
         let repo_str = repo.to_string_lossy().into_owned();
         if branches.len() == 1 && self.cloud_git_only(&repo) {
+            if !target.is_empty() {
+                let args = ["symbolic-ref", "--quiet", "HEAD"].map(str::to_owned);
+                let current = match self.runner.run_readonly_git(&args, &repo) {
+                    Ok((0, out)) => out.trim_end_matches(['\r', '\n']).strip_prefix("refs/heads/").map(str::to_owned),
+                    _ => None,
+                };
+                match current {
+                    Some(current) if current == target => {}
+                    Some(current) => {
+                        return self.refuse(
+                            TOOL,
+                            &format!(
+                                "el repositorio está en la rama «{current}», no en «{target}»; cambia primero a «{target}» o apunta a «{current}»"
+                            ),
+                        );
+                    }
+                    None => {
+                        return self.refuse(
+                            TOOL,
+                            "no pude verificar la rama local actual (posible HEAD separado); cambia a la rama destino antes de fusionar",
+                        );
+                    }
+                }
+            }
             let merge_call = Call {
                 tool: processes::TOOL.into(),
                 args: json!({ "folder": repo_str, "command": format!("git merge {}", branches[0]) }),
@@ -608,5 +632,29 @@ mod tests {
 
         let bad_target = Call { tool: TOOL.into(), args: json!({ "role": "integrate", "task": "merge", "folder": dir.0, "target": "--force" }) };
         assert!(matches!(aether.delegate_subagent_tool(&bad_target, None), ToolOutcome::Result(ref s) if s.starts_with("refused:")));
+    }
+
+    #[test]
+    fn git_only_single_branch_integrate_rejects_mismatched_target_branch() {
+        let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+        let (aether, _provider, _dir, _console) = subagent_rig(&[], None);
+        let memory = aether.assistant.memory().unwrap();
+        memory.aether_add_root(&repo.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+        memory.cloud_enable_for_test(&repo.repo);
+
+        let mismatched = Call {
+            tool: TOOL.into(),
+            args: json!({
+                "role": "integrate",
+                "task": "merge feature into develop",
+                "folder": repo.repo,
+                "branches": ["feature-a"],
+                "target": "develop"
+            }),
+        };
+        let ToolOutcome::Result(ref msg) = aether.delegate_subagent_tool(&mismatched, None) else {
+            panic!("mismatched target must be refused");
+        };
+        assert!(msg.starts_with("refused:") && msg.contains("«main»") && msg.contains("«develop»"), "{msg}");
     }
 }

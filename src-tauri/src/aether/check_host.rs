@@ -90,10 +90,29 @@ fn ending(end: &Result<CommandRun, String>) -> (activity::Outcome, Option<i32>, 
     (state, code, why, &run.output)
 }
 
+/// Bounds a user-facing check verdict strictly under `speak_turn`'s 2,000-char cap (matching `run_command_op`'s
+/// `format_bounded(&header, "", &footer)`), never embedding raw console output in saved chat history.
+fn format_user_verdict(header: &str, footer: &str) -> String {
+    const MAX_SAY_CHARS: usize = 1_880;
+    let footer_chars = footer.chars().count();
+    if footer_chars >= MAX_SAY_CHARS {
+        return footer.chars().take(MAX_SAY_CHARS).collect();
+    }
+    let max_header_chars = MAX_SAY_CHARS.saturating_sub(footer_chars + 4).min(360);
+    let bounded_header: String = if header.chars().count() > max_header_chars {
+        let take = max_header_chars.saturating_sub(1);
+        format!("{}…", header.chars().take(take).collect::<String>())
+    } else {
+        header.to_owned()
+    };
+    format!("{bounded_header}\n\n{footer}")
+}
+
 impl Aether {
     /// Whether a check ran, and what it gave its call: an error is that it did not pass. One that goes on comes back by
-    /// itself.
-    pub(super) fn check_job(&self, op: &Op, check: &RunOp) -> (bool, Result<String, String>) {
+    /// itself. When `for_user` is true (a confirmed `Op::Run` spoken directly to the user), omits raw console output
+    /// (already rendered via `ConsoleMessage::Check`) and internal model tool syntax.
+    pub(super) fn check_job(&self, op: &Op, check: &RunOp, for_user: bool) -> (bool, Result<String, String>) {
         let label = check_label(&check.command).ok();
         let title = label.clone().unwrap_or_else(|| "comprobación".into());
         let shown_title = match check.project.file_name().and_then(|s| s.to_str()) {
@@ -109,12 +128,23 @@ impl Aether {
         });
         let (mut started, mut duration) = (true, None);
         let (summary, result) = match told {
-            Ok(Told::Running { id, last }) => (format!("{id} sigue en marcha"), Ok(job::goes_on(&id, &title, &last))),
+            Ok(Told::Running { id, last }) => {
+                let text = if for_user {
+                    format!("Inicié comprobación · {title} en segundo plano. {}", super::processes::controls(&id))
+                } else {
+                    job::goes_on(&id, &title, &last)
+                };
+                (format!("{id} sigue en marcha"), Ok(text))
+            }
             Ok(Told::Ended { id, end: Ok(run) }) => {
                 duration = self.show_check(&run);
                 started = !matches!(run.outcome, RunOutcome::NotRun(_));
                 let (passed, header, footer) = self.check_verdict(check, &run, true);
-                let text = job::ended(&id, &format!("{header}\n{footer}"), &run.output, run.truncated);
+                let text = if for_user {
+                    format_user_verdict(&header, &footer)
+                } else {
+                    job::ended(&id, &format!("{header}\n{footer}"), &run.output, run.truncated)
+                };
                 (header, if passed { Ok(text) } else { Err(text) })
             }
             Err(why) | Ok(Told::Ended { end: Err(why), .. }) => { started = false; (why.clone(), Err(why)) }

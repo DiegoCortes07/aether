@@ -4093,7 +4093,7 @@ fn ev(agent: Agent, session: &str, kind: Kind, ts: u64, project: Option<&str>, t
 #[test]
 fn the_rules_tell_aether_to_act_in_the_same_turn_instead_of_asking_where_to_start() {
     for phrase in [
-        "Act like a senior engineer with your own hands, not a dispatcher",
+        "Operate as a responsive delegation-first orchestrator (Pi / Gentle Shell style): never bounce work back to the user or make them run your steps",
         "gather what you need with your tools in this same turn and carry the work as far as your tools go",
         "Never end a turn asking the user which of your own investigation steps to take first, offering a menu of things you could look at, or announcing that you will look",
         "Ask the user only for a decision that is genuinely theirs",
