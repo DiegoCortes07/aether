@@ -285,8 +285,9 @@ impl Aether {
             return Err(release_on_err("El historial no se puede compartir íntegro tras el filtrado de privacidad.".into()));
         }
         mission.shared_images = shared.clone();
+        let keep = self.direct_chat() && checkpoint.is_some();
         let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint, with_history: history.is_some(),
-            lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: self.direct_chat() && checkpoint.is_some(), routed: String::new(),
+            lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep, routed: String::new(),
             original: original.map(str::to_owned), instructions, handoff_only };
         let path = op.store.path_for(&op.mission.id).map_err(&release_on_err)?;
         let path = path.to_str().ok_or_else(|| release_on_err("ruta de handoff no válida".into()))?;

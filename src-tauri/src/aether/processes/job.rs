@@ -175,7 +175,7 @@ impl Aether {
     pub(in crate::aether) fn spawn_background_job<W: Work>(
         &self,
         kind: Kind,
-        op_kind: &str,
+        op_kind: &'static str,
         title: String,
         folder: String,
         mut work: W,
