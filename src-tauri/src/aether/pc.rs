@@ -4,16 +4,25 @@
 //! can hold a key. Closing is for a program of the user and nothing else: not Aether, not an agent, not the system.
 use super::{refusal::Because, Aether, AetherEvent, Op, ToolOutcome};
 use crate::{assistant::clean, terminal::protocol::SessionInfo};
-use aether_worktrees::resources::{self, Process, Use, Used};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use aether_worktrees::resources::{self, Look, Process, Use, Used};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 mod close;
 #[cfg(test)]
 pub(super) mod tests;
 
 pub(super) const TOOL: &str = "pc_status";
-/// How long it looks: one reading says nothing of how busy a program is.
-const MEASURED: Duration = Duration::from_secs(1);
+/// Short cold fallback window when no recent prior snapshot exists (~120 ms instead of blocking 1,000 ms).
+const COLD_MEASURED: Duration = Duration::from_millis(120);
+/// Rolling snapshot age bounds for zero-sleep delta measurement (`resources::between`).
+const WARM_MIN_AGE: Duration = Duration::from_millis(120);
+const WARM_MAX_AGE: Duration = Duration::from_secs(10);
+/// Sub-second cache for back-to-back calls (e.g. Turn-1 prefetch followed by a tool call) so repeated reads take 0 ms.
+const FRESH_USE_TTL: Duration = Duration::from_millis(900);
 /// Programs listed by processor, and as many by memory.
 const SHOWN: usize = 10;
 /// Between the start of a program and the moment that the terminals say theirs began.
@@ -47,13 +56,68 @@ pub(super) trait Pc: Send + Sync {
 
 struct This;
 
+struct RollingSnapshot {
+    last_look: Option<(Instant, Look)>,
+    last_use: Option<(Instant, Use)>,
+}
+
+static ROLLING_PC: OnceLock<Mutex<RollingSnapshot>> = OnceLock::new();
+
+/// Drop cached PC snapshot after closing/stopping a process so the next `pc_status` reflects live changes immediately.
+pub(in crate::aether) fn invalidate_cache() {
+    if let Some(cache) = ROLLING_PC.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_use = None;
+    }
+}
+
+fn rolling_measure() -> Use {
+    let cache = ROLLING_PC.get_or_init(|| Mutex::new(RollingSnapshot { last_look: None, last_use: None }));
+    let now_instant = Instant::now();
+    // 1. Return immediately (<1 ms) when a fresh measurement was just taken (e.g. Turn-1 prefetch).
+    let prev_look = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ref used)) = guard.last_use {
+            if now_instant.saturating_duration_since(at) <= FRESH_USE_TTL {
+                return used.clone();
+            }
+        }
+        match guard.last_look.take() {
+            Some((at, look)) if {
+                let age = now_instant.saturating_duration_since(at);
+                age >= WARM_MIN_AGE && age <= WARM_MAX_AGE
+            } => Some(look),
+            Some((at, look)) if now_instant.saturating_duration_since(at) < WARM_MIN_AGE => {
+                // Keep very young look; wait only the tiny remainder below rather than discarding it.
+                guard.last_look = Some((at, look));
+                None
+            }
+            _ => None,
+        }
+    };
+    // 2. Warm rolling path (0 ms sleep): compare current counters against the recent prior Look.
+    let (used, fresh_look) = if let Some(before) = prev_look {
+        let after = resources::look();
+        let used = resources::between(&before, &after);
+        (used, after)
+    } else {
+        // 3. Cold fallback: short bounded delta (~180 ms) instead of blocking a full 1,000 ms.
+        let before = resources::look();
+        std::thread::sleep(COLD_MEASURED);
+        let after = resources::look();
+        let used = resources::between(&before, &after);
+        (used, after)
+    };
+    let finished = Instant::now();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.last_look = Some((finished, fresh_look));
+    guard.last_use = Some((finished, used.clone()));
+    used
+}
+
 impl Pc for This {
     fn all(&self) -> Vec<Process> { resources::processes() }
-    fn measure(&self) -> Use {
-        let before = resources::look();
-        std::thread::sleep(MEASURED);
-        resources::between(&before, &resources::look())
-    }
+    fn measure(&self) -> Use { rolling_measure() }
     fn own(&self) -> u32 { std::process::id() }
     fn barred(&self, process: &Process) -> Option<String> { close::barred(process) }
     fn close(&self, process: &Process) -> Result<(), String> { close::close(process) }
@@ -292,6 +356,7 @@ impl Target {
     pub(super) fn close(&self, chat: &Aether) -> Result<String, String> {
         self.recheck(chat)?;
         this().close(&Process { pid: self.pid, name: self.name.clone(), born: self.born, ..Process::default() })?;
+        invalidate_cache();
         Ok(format!("Cerré {}. Era solo ese proceso.", self.said()))
     }
 }
@@ -374,8 +439,35 @@ impl Aether {
             return self.refuse(op.kind(), &Because::Permission.says("nadie ha pedido ahora cerrar nada. Pregúntaselo al usuario."));
         }
         let result = self.run_audited(&op, false, |_| plan.execute(self));
+        if result.is_ok() { invalidate_cache(); }
         let text = match &result { Ok(text) | Err(text) => super::refusal::bare(text) };
         self.emit(AetherEvent::Tool { tool: op.kind().into(), ok: result.is_ok(), summary: clean(text, 160) });
         ToolOutcome::Result(match result { Ok(text) => text, Err(why) => format!("failed: {}", super::refusal::bare(&why)) })
+    }
+}
+
+#[cfg(test)]
+mod rolling_cache_tests {
+    use super::*;
+
+    #[test]
+    fn rolling_measure_avoids_one_second_sleep_and_serves_cached_repeat_immediately() {
+        let start = Instant::now();
+        let first = rolling_measure();
+        let first_elapsed = start.elapsed();
+        assert!(first.cores >= 1);
+        assert!(
+            first_elapsed < Duration::from_millis(850),
+            "cold pc_status must stay well below the old 1,000 ms sleep (took {first_elapsed:?})"
+        );
+
+        let repeat_start = Instant::now();
+        let second = rolling_measure();
+        let repeat_elapsed = repeat_start.elapsed();
+        assert_eq!(second.cores, first.cores);
+        assert!(
+            repeat_elapsed < Duration::from_millis(50),
+            "cached repeat pc_status should return near-instantly (took {repeat_elapsed:?})"
+        );
     }
 }

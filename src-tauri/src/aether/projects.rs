@@ -53,13 +53,19 @@ impl State {
             Value::Null => String::new(),
             Value::Object(fields) if fields.is_empty() => String::new(),
             Value::Object(fields) if fields.len() == 1 => {
-                let Some(raw) = fields.get("query").and_then(Value::as_str) else { return missing("refused") };
-                if raw.chars().count() > 80 || raw.chars().any(char::is_control) { return missing("refused"); }
+                let Some(raw) = fields.get("query").and_then(Value::as_str) else {
+                    return invalid_args("list_projects solo admite el parámetro opcional «query» como texto (o ningún argumento)");
+                };
+                if raw.chars().count() > 80 || raw.chars().any(char::is_control) {
+                    return invalid_args("«query» en list_projects debe ser texto visible de 1 a 80 caracteres");
+                }
                 let query = clue(raw);
-                if query.is_empty() { return missing("refused"); }
+                if query.is_empty() {
+                    return invalid_args("«query» en list_projects no puede estar vacío; omítelo para listar todos los proyectos");
+                }
                 query
             }
-            _ => return missing("refused"),
+            _ => return invalid_args("list_projects solo admite el parámetro opcional «query» (o ningún argumento)"),
         };
         let titles = self.title_hints(&query);
         let mut matches = known.iter().filter(|path| query.is_empty()
@@ -71,6 +77,7 @@ impl State {
 }
 
 fn missing(state: &str) -> Value { json!({"origin":"local:project","state":state,"note":"sin datos: consulta incompleta o no disponible"}) }
+fn invalid_args(note: &str) -> Value { json!({"origin":"local:project","state":"refused","note":note}) }
 fn expired(deadline: Instant, stop: &AtomicBool) -> bool { Instant::now() >= deadline || stop.load(Ordering::SeqCst) }
 struct DeadlineRunner { runner: Arc<dyn Runner>, deadline: Instant, stop: Arc<AtomicBool> }
 impl Runner for DeadlineRunner {
@@ -93,17 +100,35 @@ impl Aether {
         let value=if call.tool=="list_projects" {
             self.projects.inventory(&known, &call.args)
         } else {
-            let key=if call.tool=="project_card" {"path"} else {"base"};
-            let path=call.args.as_object().filter(|args|args.len()==1).and_then(|args|args.get(key)).and_then(Value::as_str);
-            match path {
-                Some(path) if !path.trim().is_empty() => {
-                    let result = self.project_job(path.to_owned(),call.tool=="scan_projects",Access{roots,seen:known});
-                    if call.tool == "project_card" && result["state"] == "available" {
+            let is_card = call.tool == "project_card";
+            let key = if is_card { "path" } else { "base" };
+            let parsed = match call.args.as_object() {
+                Some(args) if args.len() == 1 => {
+                    // Accept unambiguous `folder` alias on `project_card` so models using the repo-wide
+                    // `folder` convention succeed instead of hitting an opaque refusal.
+                    let val = args.get(key)
+                        .or_else(|| is_card.then(|| args.get("folder")).flatten())
+                        .and_then(Value::as_str);
+                    match val {
+                        Some(path) if !path.trim().is_empty() => Ok(path),
+                        Some(_) => Err(format!("«{key}» no puede estar vacío; usa list_projects para ver las rutas conocidas")),
+                        None => {
+                            let bad = args.keys().next().map(|k| crate::assistant::clean(k, 32)).unwrap_or_default();
+                            Err(format!("parámetro no admitido «{bad}» en {}; usa {{\"{key}\": \"<ruta absoluta>\"}} (o list_projects para ver rutas conocidas)", call.tool))
+                        }
+                    }
+                }
+                _ => Err(format!("{} requiere exactamente el parámetro «{key}» con una ruta absoluta (usa list_projects para ver rutas conocidas)", call.tool)),
+            };
+            match parsed {
+                Ok(path) => {
+                    let result = self.project_job(path.to_owned(), !is_card, Access{roots,seen:known});
+                    if is_card && result["state"] == "available" {
                         self.queue_profile_offer(path, false);
                     }
                     result
                 }
-                _ => missing("refused"),
+                Err(note) => invalid_args(&note),
             }
         };
         let mut value=value;
@@ -361,5 +386,51 @@ mod tests {
         let stopped = aether.project_job(dirs[0].clone(), false, Access { roots: vec![root_str], seen: vec![] });
         assert_eq!(stopped["state"], "partial");
         assert_eq!(aether.projects.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn project_card_accepts_folder_alias_and_gives_actionable_arg_refusals() {
+        struct NoGitRunner;
+        impl Runner for NoGitRunner {
+            fn run(&self, _: &str, _: &[String], _: &Path) -> Result<(i32, String), String> {
+                Ok((128, "fatal: not a git repository".into()))
+            }
+        }
+        let root = TempRoot::new();
+        let proj = root.0.join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let memory = crate::persistence::Memory::open_in_memory().unwrap();
+        memory.aether_add_root(&root.0.to_string_lossy(), 1).unwrap();
+        let store = Arc::new(EventStore::new(10));
+        let assistant = Arc::new(Assistant::new(store, Arc::new(DummyProvider), None, Limits::default()));
+        assistant.set_memory(Arc::new(memory));
+        let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+        let aether_with_root = Aether::with(assistant, monitor, Arc::new(|_| {}), Arc::new(NoGitRunner), Duration::from_secs(5));
+
+        let via_folder = aether_with_root.project_tool(
+            &Call { tool: "project_card".into(), args: json!({"folder": proj.to_string_lossy()}) },
+            8_000,
+        );
+        let ToolOutcome::Result(text) = via_folder else { panic!("expected Result") };
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["state"], "available", "{text}");
+
+        let bad_key = aether_with_root.project_tool(
+            &Call { tool: "scan_projects".into(), args: json!({"folder": root.0.to_string_lossy()}) },
+            8_000,
+        );
+        let ToolOutcome::Result(bad_text) = bad_key else { panic!("expected Result") };
+        let bad_val: Value = serde_json::from_str(&bad_text).unwrap();
+        assert_eq!(bad_val["state"], "refused");
+        assert!(bad_val["note"].as_str().unwrap().contains("base") && bad_val["note"].as_str().unwrap().contains("folder"), "{bad_text}");
+
+        let extra = aether_with_root.project_tool(
+            &Call { tool: "project_card".into(), args: json!({"path": proj.to_string_lossy(), "extra": true}) },
+            8_000,
+        );
+        let ToolOutcome::Result(extra_text) = extra else { panic!("expected Result") };
+        let extra_val: Value = serde_json::from_str(&extra_text).unwrap();
+        assert_eq!(extra_val["state"], "refused");
     }
 }

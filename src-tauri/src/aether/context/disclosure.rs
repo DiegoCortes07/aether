@@ -160,6 +160,9 @@ impl ActiveTools<'_> {
         if all_active(&["read_file"]) {
             routes.push("read_file".into());
         }
+        if all_active(&["pc_status"]) {
+            routes.push("this PC (CPU, RAM, disks, processes): pc_status".into());
+        }
         if all_active(&[visible_context::TOOL]) {
             routes.push("current UI: ui_read".into());
         }
@@ -283,6 +286,10 @@ mod tests {
         assert_eq!(
             sources_line(&["agent_tree", "terminal_agents"]),
             "Sources: agents: agent_tree, terminal_agents."
+        );
+        assert_eq!(
+            sources_line(&["pc_status"]),
+            "Sources: this PC (CPU, RAM, disks, processes): pc_status."
         );
     }
 

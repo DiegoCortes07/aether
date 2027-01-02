@@ -26,6 +26,7 @@ const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 const STATUS_CACHE_CAP: usize = 64;
 const MAX_FILES: usize = 60;
 const MAX_COMMITS: usize = 30;
+const MAX_RECENT_COMMITS: usize = 5;
 const MAX_BRANCHES: usize = 30;
 /// Branches whose distance to the default branch is counted (one git process each).
 const COUNTED_BRANCHES: usize = 12;
@@ -282,10 +283,11 @@ fn status_with_options(
         (None, json!(false), guessed_key)
     };
     let unpushed_limit = format!("--max-count={}", MAX_COMMITS + 1);
+    let recent_limit = format!("-n{MAX_RECENT_COMMITS}");
     let scope_repo_key = pre_repo_key.clone().unwrap_or_else(|| dir.to_path_buf());
     // Consolidated read-only probes run in parallel (including `rev-parse --show-toplevel` on `!fetch`):
-    // 4–5 git calls total instead of ~24, reusing `for-each-ref` for both `unmergedBranches` and `vsDefault`.
-    let (top_opt, parsed_status, (default, branches, branch_distances), (unpushed_count, unpushed), (remotes, prs)) = std::thread::scope(|scope| {
+    // 5–6 git calls total instead of ~24, reusing `for-each-ref` for both `unmergedBranches` and `vsDefault`.
+    let (top_opt, parsed_status, (default, branches, branch_distances), (unpushed_count, unpushed), recent_commits, (remotes, prs)) = std::thread::scope(|scope| {
         let h_top = pre_top.is_none().then(|| {
             scope.spawn(|| b.git(dir, &["rev-parse", "--show-toplevel"]).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()))
         });
@@ -321,6 +323,11 @@ fn status_with_options(
                 None => (None, Vec::new()),
             }
         });
+        let h_recent = scope.spawn(|| {
+            b.git(dir, &["log", &recent_limit, "--format=%h %s (%an, %ar)%d"])
+                .map(|out| rows(&out, MAX_RECENT_COMMITS).1)
+                .unwrap_or_default()
+        });
         let h_remotes_prs = scope.spawn(|| {
             let mut network_urls: Vec<String> = Vec::new();
             let remotes = b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
@@ -355,6 +362,7 @@ fn status_with_options(
             h_status.join().ok().flatten(),
             h_default.join().unwrap_or_else(|_| (None, None, std::collections::HashMap::new())),
             h_unpushed.join().unwrap_or((None, Vec::new())),
+            h_recent.join().unwrap_or_default(),
             h_remotes_prs.join().unwrap_or_else(|_| (Vec::new(), json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" }))),
         )
     });
@@ -386,6 +394,7 @@ fn status_with_options(
         "upstream": upstream, "vsUpstream": vs_upstream,
         "defaultBranch": default.as_ref().map(|(n, _)| n), "comparedWith": default.as_ref().map(|(_, r)| r), "vsDefault": vs_default,
         "fetched": fetched,
+        "recentCommits": recent_commits,
         "unpushedCommits": { "count": unpushed_count, "rows": unpushed },
         "workingTree": { "clean": tree_ok.then_some(changed == 0), "count": changed, "files": files },
         "remotes": remotes,
@@ -881,7 +890,8 @@ impl Aether {
         let args = ["status".into(), "--porcelain=v1".into(), "--branch".into()];
         let dir = match self.read_or_ask(access, TOOL, &args, budget) { Ok(d) => d, Err(reply) => return reply };
         let fetch = call.args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
-        let include_prs = call.args.get("includePrs").and_then(Value::as_bool).unwrap_or(true);
+        // Local-only by default: skip GitHub `gh` network latency unless the caller explicitly asks for PRs.
+        let include_prs = call.args.get("includePrs").and_then(Value::as_bool).unwrap_or(false);
         let mut value = status_with_options(&*self.runner, &dir, fetch, include_prs, &self.stop, Some(&self.stop));
         // "Unavailable" is either git not answering or a folder with no repository in it: only the second is said so.
         if value["state"] == "unavailable" {
@@ -939,9 +949,17 @@ fn fit(mut value: Value, budget: usize) -> String {
         if super::block(&text, "tool_results").len() <= budget { return text; }
         let longest = LISTS.iter().filter_map(|(a, b)| value.get(*a).and_then(|v| v.get(*b)).and_then(Value::as_array).map(|r| (r.len(), *a, *b)))
             .filter(|(n, ..)| *n > 0).max();
-        let Some((_, a, b)) = longest else { return json!({ "origin": "local:git", "state": "partial", "note": "sin datos: el estado no cabe en el presupuesto de esta respuesta" }).to_string() };
-        if let Some(rows) = value[a][b].as_array_mut() { rows.pop(); }
-        value["truncated"] = json!(true);
+        if let Some((_, a, b)) = longest {
+            if let Some(rows) = value[a][b].as_array_mut() { rows.pop(); }
+            value["truncated"] = json!(true);
+            continue;
+        }
+        if let Some(rows) = value.get_mut("recentCommits").and_then(Value::as_array_mut).filter(|r| !r.is_empty()) {
+            rows.pop();
+            value["truncated"] = json!(true);
+            continue;
+        }
+        return json!({ "origin": "local:git", "state": "partial", "note": "sin datos: el estado no cabe en el presupuesto de esta respuesta" }).to_string();
     }
 }
 
@@ -1005,11 +1023,14 @@ mod fast_status_tests {
         let runner = CountingRunner::new();
         let stop = AtomicBool::new(false);
 
-        // 1. includePrs: false skips `gh` completely while returning full git state.
+        // 1. includePrs: false skips `gh` completely while returning full local git state + recentCommits.
         let no_prs = status_with_options(&runner, &root, false, false, &stop, None);
         assert_eq!(no_prs["state"], "available");
         assert_eq!(no_prs["pullRequests"]["state"], "omitted");
         assert_eq!(runner.gh_calls.load(Ordering::SeqCst), 0);
+        let recent = no_prs["recentCommits"].as_array().expect("recentCommits array");
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].as_str().unwrap().contains("init"), "{recent:?}");
         let calls_after_first = runner.git_calls.load(Ordering::SeqCst);
         assert!(calls_after_first > 0);
 

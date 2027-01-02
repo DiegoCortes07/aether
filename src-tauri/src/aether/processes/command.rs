@@ -5,7 +5,7 @@ use super::git::{Action, Selection};
 use crate::verify::{allowlist::Program, exec};
 use std::{io::Read, path::{Path, PathBuf}, process::Command};
 
-const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores. Para Git: git switch rama, git pull, git add, git commit o git merge rama. Indica los archivos en paths y el mensaje del commit en message.";
+const INVALID: &str = "Usa un comando de servidor, compilación o Git admitido, sin shell ni operadores. Para Git: git switch rama, git pull, git add, git commit o git merge rama. Indica los archivos en paths y el mensaje del commit en message. Para cualquier otro comando local (scripts, CLI, python, etc.), usa run_operation.";
 const MANIFEST: &str = "No pude verificar el archivo o el script en esa carpeta. Revisa la carpeta y los scripts del proyecto.";
 const AFTER: &str = "after solo admite continue (sigues con la tarea) o leave (lo dejas en marcha).";
 
@@ -27,8 +27,8 @@ impl Recipe {
     pub(super) fn from_args(args: &serde_json::Value) -> Result<Self, String> {
         let fields = args.as_object().ok_or("Faltan folder y command.")?;
         let line = args["command"].as_str().ok_or("Falta command.")?;
-        if fields.keys().any(|k| !matches!(k.as_str(), "folder" | "command" | "paths" | "message" | "after")) {
-            return Err(INVALID.into());
+        if let Some(unknown) = fields.keys().find(|k| !matches!(k.as_str(), "folder" | "command" | "paths" | "message" | "after")) {
+            return Err(format!("parámetro no admitido «{}» en project_process (solo se aceptan folder, command, paths, message y after). {INVALID}", crate::assistant::clean(unknown, 40)));
         }
         let leave = match args["after"].as_str() {
             Some("leave") => true,
@@ -40,7 +40,9 @@ impl Recipe {
             let files = Selection::parse(line, fields.get("paths"), fields.get("message"))?;
             return Ok(Self { kind: Kind::Git, program: "git".into(), args: Vec::new(), git: Some(Action::Files(files)), leave });
         }
-        if fields.contains_key("paths") || fields.contains_key("message") { return Err(INVALID.into()); }
+        if fields.contains_key("paths") || fields.contains_key("message") {
+            return Err(format!("paths y message solo se usan con «git add» o «git commit». {INVALID}"));
+        }
         Ok(Self { leave, ..Self::parse(line)? })
     }
 

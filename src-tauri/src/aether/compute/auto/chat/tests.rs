@@ -656,11 +656,49 @@ fn an_explicit_cloud_job_id_only_creates_a_confirmation_before_any_stop_request(
     let (h, cloud, _, record) = working(true);
     cloud.seen.take();
     let listed = answered(&h, &cloud, json!({"action":"files"}));
-    assert!(listed.contains(&record.id()[..12]) && listed.contains("ACTIVO según el registro local"), "{listed}");
+    assert!(
+        listed.contains(&record.id()[..12])
+            && listed.contains("sin consultar la VM")
+            && listed.contains("action=\"status\"")
+            && !listed.contains("ACTIVO según el registro local"),
+        "{listed}"
+    );
 
     let question = asked(&h, &cloud, json!({"action":"cancel", "id": &record.id()[..8]}));
     assert!(question.contains(&record.id()[..8]) && question.contains("parar"), "{question}");
     assert!(cloud.seen.borrow().is_empty(), "contacted the VM before confirmation: {:?}", cloud.seen.borrow());
+}
+
+#[test]
+fn cloud_machine_invalid_args_name_unknown_field_or_action_and_dedupes_identical_failure_notices() {
+    let (h, cloud, _) = rig();
+    assert!(matches!(
+        direct(&h, &cloud, json!({"action": "status", "repo": "C:/x"})),
+        Direct::Refused(why) if why.contains("parámetro no admitido") && why.contains("repo")
+    ));
+    assert!(matches!(
+        direct(&h, &cloud, json!({"action": "kill_vm"})),
+        Direct::Refused(why) if why.contains("acción no válida") && why.contains("kill_vm")
+    ));
+    let dir = PathBuf::from(format!("dedupe-test-{}", uuid::Uuid::new_v4()));
+    let msg = "Codex no terminó en la nube: falló tras 1 s.\nTrabajo abcdef123456. La autenticación falló.";
+    assert!(!is_duplicate_cloud_notice(&dir, 7, "nube-run:abcdef123456", false, msg));
+    assert!(is_duplicate_cloud_notice(&dir, 7, "nube:vm1", false, msg), "second identical failure notice must be suppressed");
+    assert!(!is_duplicate_cloud_notice(&dir, 8, "nube:vm1", false, msg), "different chat is unaffected");
+
+    // Local context is empty with no open jobs and lists exact id + folder offline when an open run exists.
+    assert!(h.aether.cloud_local_jobs_context().is_empty());
+    let (h2, cloud2, _, record) = working(true);
+    cloud2.seen.take();
+    let ctx = h2.aether.cloud_local_jobs_context();
+    assert!(cloud2.seen.borrow().is_empty(), "must stay offline without SSH");
+    assert!(
+        ctx.contains(&record.id()[..12])
+            && ctx.contains("folder:")
+            && ctx.contains("no verificado en la VM")
+            && ctx.contains("action=\"cancel\""),
+        "{ctx}"
+    );
 }
 
 #[test]
@@ -1058,6 +1096,7 @@ fn what_is_done_in_a_terminal_comes_back_to_the_chat_that_sent_the_agent() {
     let (host, visit) = (Arc::new(Views::default()), Arc::new(Mutex::new("running")));
     h.aether.assistant.set_terminals(host.clone());
     cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.leaves(&[("notas.md", "hecho\n")]);
     cloud.states.set(vec![(0, "completed")]);
     let (far, state) = (cloud.clone(), visit.clone());
     *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
@@ -1083,6 +1122,34 @@ fn what_is_done_in_a_terminal_comes_back_to_the_chat_that_sent_the_agent() {
     assert!(h.aether.history().is_empty() && !h.aether.wake_due(), "the open chat asked for nothing");
     h.aether.resume_conversation(&sender).unwrap();
     wakes(&h);
+}
+
+#[test]
+fn an_empty_closing_visit_posts_notice_without_an_unsolicited_wake() {
+    let (h, cloud, _) = rig();
+    let (host, visit) = (Arc::new(Views::default()), Arc::new(Mutex::new("running")));
+    h.aether.assistant.set_terminals(host.clone());
+    cloud.caps.borrow_mut().extend(["attach", "agent_visit"]);
+    cloud.states.set(vec![(0, "completed")]);
+    let (far, state) = (cloud.clone(), visit.clone());
+    *h.aether.cloud_link.lock().unwrap() = Some(Arc::new(move |_: &Path, machine: &Machine, body: &Value| {
+        if body["op"] == "agent_visit" {
+            return Ok(json!({"rid":body["rid"], "ok":true, "result":{"visit":1, "state":*state.lock().unwrap()}}));
+        }
+        far.now.set(now_ms());
+        far.reply(machine, body)
+    }));
+    asked(&h, &cloud, json!({"action":"agent","agent":"claude","task":"Revisa"}));
+    h.aether.say("sí").unwrap();
+    notice(&h, "La terminal sigue abierta");
+    until("the job is let go", || (!h.aether.comes_back()).then_some(()));
+
+    *visit.lock().unwrap() = "completed";
+    host.0.lock().unwrap()[0].alive = false;
+    let told = notice(&h, "Visita 1 a la terminal de Claude");
+    assert!(told.contains("no cambió ningún archivo"), "{told}");
+    idle(&h);
+    assert!(!h.aether.wake_due(), "empty closing visit must not wake the model for an unsolicited turn");
 }
 
 // A real registry and Git project, with only the terminal transport substituted.

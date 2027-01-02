@@ -97,9 +97,16 @@ impl Aether {
         candidates.sort_by_key(|dir| !hints.contains(&crate::assistant::norm(&dir.to_string_lossy())));
         let mut matched = Vec::new();
         let readme = if path.eq_ignore_ascii_case("README.md") { path.as_str() } else { "README.md" };
-        for folder in candidates.iter().take(MAX_FILE_PROJECTS) {
-            if self.stop.load(Ordering::SeqCst) { return Err("Me detuve.".into()); }
-            let Some(page) = self.direct_read(folder, readme, 1, 8, user) else { continue };
+        let probed: Vec<&PathBuf> = candidates.iter().take(MAX_FILE_PROJECTS).collect();
+        let pages: Vec<Option<Value>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = probed.iter().copied().map(|folder| {
+                scope.spawn(move || self.direct_read(folder, readme, 1, 8, user))
+            }).collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        if self.stop.load(Ordering::SeqCst) { return Err("Me detuve.".into()); }
+        for (folder, page) in probed.into_iter().zip(pages) {
+            let Some(page) = page else { continue };
             if page["state"] != "ok" { continue; }
             let Some(title) = page["text"].as_str().and_then(project_card::readme_title) else { continue };
             let name = title.split([':', '|', '—', '–']).next().unwrap_or(title);

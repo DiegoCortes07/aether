@@ -1,4 +1,4 @@
-use super::{direct_tool, only_for_agents, requires_agent, routine_hint};
+use super::{bare_agent_request, direct_tool, only_for_agents, requires_agent, routine_hint, stop_mismatch, stop_mismatch_for, vm_stop, vm_stop_for};
 
 #[test]
 fn sending_an_agent_is_not_sending_something_to_an_agent() {
@@ -94,4 +94,64 @@ fn existing_direct_routes_remain_available() {
     assert_eq!(direct_tool("git status"), Some("git_status o git"));
     assert_eq!(direct_tool("git push"), Some("publish_branches"));
     assert_eq!(routine_hint("compila"), Some("project_process solo para el PC o cloud_machine para la VM; pregunta primero si falta el destino"));
+}
+
+#[test]
+fn polite_and_natural_spanish_delegation_phrasings_route_to_agents_even_with_compound_payload() {
+    for req in [
+        "pido un agente para arreglar el chat",
+        "Te pido un agente para revisar el rendimiento",
+        "Quiero un agente para arreglar el login y agrega pruebas unitarias",
+        "Necesito un agente para investigar el parser y prueba los casos borde",
+        "Dame un agente para refactorizar el carrito",
+        "Pon un agente para revisar los logs",
+        "Por favor, créame un agente que revise el backend y implementa la corrección",
+        "I need an agent to fix the parser and add tests",
+    ] {
+        assert!(requires_agent(req), "requires_agent: {req}");
+        assert!(only_for_agents(req), "only_for_agents: {req}");
+    }
+    for bare in ["pido un agente", "quiero un agente", "necesito un agente", "dame un agente", "por favor, créame un agente"] {
+        assert!(bare_agent_request(bare), "bare_agent_request: {bare}");
+    }
+    assert!(!requires_agent("¿Necesito un agente para esto?"));
+    assert!(!requires_agent("No quiero un agente para esto"));
+}
+
+#[test]
+fn vm_stop_and_stop_mismatch_catch_polite_and_outbound_dispatch_phrasings_without_blocking_local() {
+    // Explicit cloud/VM wording is always blocked from local stop_agent, even without active cloud context.
+    for explicit_cloud in [
+        "Por favor, mata al agente que enviaste a la nube",
+        "Oye, cancela el envío que está corriendo en la nube",
+        "¿Puedes detener el trabajo en la VM?",
+        "Mata al agente de la nube, no el local",
+    ] {
+        assert!(vm_stop(explicit_cloud), "vm_stop: {explicit_cloud}");
+        assert!(vm_stop_for(explicit_cloud, false), "vm_stop_for(false): {explicit_cloud}");
+        assert!(stop_mismatch(explicit_cloud, true).is_some(), "stop_mismatch(local=true): {explicit_cloud}");
+        assert!(stop_mismatch_for(explicit_cloud, false, true).is_none(), "stop_mismatch_for(local=false): {explicit_cloud}");
+    }
+    // Generic outbound phrasing without cloud/VM words is gated on active cloud context so local stops still work.
+    for outbound in [
+        "mata al agente que estas intentando enviar",
+        "Por favor, mata al agente que enviaste",
+        "Cancela al agente que mandaste",
+    ] {
+        assert!(vm_stop_for(outbound, true), "vm_stop_for(cloud=true): {outbound}");
+        assert!(!vm_stop_for(outbound, false), "vm_stop_for(cloud=false): {outbound}");
+        assert!(stop_mismatch_for(outbound, true, true).is_some(), "must refuse local stop when cloud is active: {outbound}");
+        assert!(stop_mismatch_for(outbound, true, false).is_none(), "must allow local stop when no cloud context exists: {outbound}");
+    }
+    for local_req in [
+        "Cierra el agente t-gs1",
+        "Mata al agente t-gs1",
+        "Detén el agente local",
+        "Para el agente en este PC",
+    ] {
+        assert!(!vm_stop(local_req), "must not hijack local stop: {local_req}");
+        assert!(stop_mismatch_for(local_req, true, true).is_none(), "must allow local stop: {local_req}");
+    }
+    assert!(stop_mismatch("Por favor, ya maté al agente.", true).is_some());
+    assert!(stop_mismatch("Oye, mate al agente ya.", true).is_some());
 }

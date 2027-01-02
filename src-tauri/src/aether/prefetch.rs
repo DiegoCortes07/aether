@@ -42,11 +42,56 @@ fn names_local_file_or_worktree(user: &str) -> bool {
 }
 
 fn explicit_git_source(user: &str) -> bool {
-    let lower = user.to_lowercase();
+    let lower = super::investigation_intent::fold(user);
     words(&lower).any(|w| matches!(
         w,
-        "worktree" | "worktrees" | "rama" | "ramas" | "commit" | "commits" | "git" | "diff" | "branch" | "branches"
-    )) || lower.contains("cambios locales")
+        "worktree" | "worktrees" | "rama" | "ramas" | "commit" | "commits" | "git" | "diff" | "branch" | "branches" | "unpushed"
+    )) || [
+        "cambios locales", "cambios sin subir", "cambios sin commitear", "sin commitear",
+        "sin confirmar", "sin fusionar", "estado del repo", "estado del repositorio",
+    ].iter().any(|p| lower.contains(p))
+}
+
+/// Pure PC performance/resource/heavy-process query on this local machine (never cloud VMs or Engram memory).
+pub(super) fn asks_about_pc(user: &str) -> bool {
+    if super::compute::auto::guide::named(user) { return false; }
+    let folded = super::investigation_intent::fold(user);
+    let tokens: Vec<&str> = words(&folded).collect();
+    if tokens.iter().any(|w| matches!(*w, "engram" | "memory_search" | "memory_context" | "memory_status")) {
+        return false;
+    }
+    const STRONG: [&str; 44] = [
+        "rendimiento de mi pc", "rendimiento del pc", "rendimiento de la pc", "rendimiento de este pc",
+        "rendimiento de la computadora", "rendimiento del equipo", "rendimiento del ordenador",
+        "rendimiento del sistema", "rendimiento pc",
+        "uso de mi pc", "uso del pc", "uso de la pc", "uso de este pc",
+        "uso de cpu", "uso del cpu", "uso de la cpu", "uso de procesador", "uso del procesador",
+        "uso de ram", "uso de la ram", "uso de memoria", "uso de disco", "uso del disco",
+        "como va mi pc", "como esta mi pc", "estado de mi pc", "estado del pc", "estado de este pc",
+        "mi pc esta lent", "mi pc va lent", "va lento mi pc", "pc lento", "pc lenta",
+        "computadora lenta", "equipo lento",
+        "procesos pesados", "procesos del pc", "procesos en mi pc", "procesos de mi pc",
+        "pc performance", "system performance", "cpu usage", "ram usage", "memory usage",
+    ];
+    if STRONG.iter().any(|p| folded.contains(p)) { return true; }
+    if ["disk usage", "how is my pc", "is my pc slow", "mas memoria", "mas cpu", "mas ram", "mas procesador",
+        "gastando memoria", "gastando cpu", "gastando ram", "consume mucha ram", "consume mucha memoria",
+        "consume mucho cpu", "consume mucho procesador"].iter().any(|p| folded.contains(p)) {
+        return !asks_how(user);
+    }
+    let has_metric = tokens.iter().any(|w| matches!(*w,
+        "cpu" | "ram" | "procesador" | "rendimiento" | "disco" | "discos" | "memoria" | "performance"));
+    if !has_metric { return false; }
+    let names_host = tokens.iter().any(|w| matches!(*w, "pc" | "computador" | "computadora" | "ordenador" | "equipo"));
+    if names_host { return true; }
+    if asks_how(user) || names_local_file_or_worktree(user) || explicit_git_source(user) { return false; }
+    if tokens.iter().any(|w| matches!(*w, "proyecto" | "project" | "repo" | "repositorio" | "codigo" | "funcion" | "algoritmo")) {
+        return false;
+    }
+    tokens.iter().any(|w| matches!(*w,
+        "procesos" | "lento" | "lenta" | "trabado" | "trabada" | "saturado" | "saturada"
+        | "consume" | "consumiendo" | "consumo" | "gasta" | "gastando"
+        | "espacio" | "libre" | "libres" | "lleno" | "llena" | "cuanta" | "cuanto" | "porcentaje"))
 }
 
 fn has_distinctive_anchor(user: &str) -> bool {
@@ -54,15 +99,39 @@ fn has_distinctive_anchor(user: &str) -> bool {
         || user.split('`').skip(1).step_by(2).any(|piece| is_anchor_token(piece.trim()))
 }
 
+/// Distinctive natural-language topic words in a how-it-works question (e.g. "carrito", "autenticacion", "router"),
+/// excluding generic question words like "este proyecto" or "repositorio".
+fn how_topics(user: &str) -> Vec<String> {
+    const EXTRA_GENERIC: [&str; 36] = [
+        "que", "los", "las", "del", "por", "con", "una", "uno", "sus", "para", "este", "esta", "esto",
+        "ese", "esa", "eso", "mas", "sin", "hay", "son", "ser", "fue", "ver", "uso", "usa", "the", "and", "for",
+        "cosa", "cosas", "repositorio", "repo", "codigo", "archivo", "carpeta", "aplicacion",
+    ];
+    let folded = super::investigation_intent::fold(user);
+    let mut topics: Vec<String> = words(&folded)
+        .filter(|w| w.chars().count() >= 4
+            && !NOT_TOPICS.contains(w)
+            && !EXTRA_GENERIC.contains(w)
+            && !w.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_owned)
+        .collect();
+    topics.sort_unstable();
+    topics.dedup();
+    topics
+}
+
+fn has_how_topic(user: &str) -> bool { !how_topics(user).is_empty() }
+
 /// A source the user named explicitly, not a guess from words like “project” or “agent”.
 /// Explicit web searches mentioning a CLI product («busca en internet qué trae Claude») skip
 /// agent prefetch so automatic local reads do not taint outgoing web calls.
 pub(super) fn explicit_source(user: &str) -> bool {
     if names_local_file_or_worktree(user) { return true; }
     if super::research::is_explicit_web_turn(user) { return false; }
-    (asks_about_an_agent(user) && named_harness(user).is_some())
+    asks_about_pc(user)
+        || (asks_about_an_agent(user) && named_harness(user).is_some())
         || explicit_git_source(user)
-        || (asks_how(user) && has_distinctive_anchor(user))
+        || (asks_how(user) && (has_distinctive_anchor(user) || has_how_topic(user)))
 }
 
 /// Identifies `(source, session_id)` for a `session_read` prefetch seed so the caller can
@@ -137,13 +206,14 @@ fn name_word(word: &str) -> Option<&str> {
 /// Searches a how-it-works question gets from the README's own names for it.
 const MAX_ANCHORS: usize = 4;
 /// Words of such a question that name no topic of the project.
-const NOT_TOPICS: [&str; 49] = [
-    "funciona", "funcionan", "implementado", "implementada", "implementa", "explícame", "explicame", "detalle",
-    "asistente", "acciones", "proyecto", "aether", "están", "cómo", "como", "sistema",
+const NOT_TOPICS: [&str; 60] = [
+    "funciona", "funcionan", "funcionar", "implementado", "implementada", "implementa", "explícame", "explicame", "explica", "detalle",
+    "asistente", "acciones", "proyecto", "aether", "están", "estan", "cómo", "como", "sistema",
     "respuesta", "respuestas", "construye", "aplica", "ejecuta", "internamente", "intenta", "herramientas",
-    "nativas", "sobre", "puede", "pueden", "donde", "dónde", "entre", "desde", "hasta", "cuál", "cuáles",
+    "nativas", "sobre", "puede", "pueden", "puedes", "podrias", "podrías", "dime", "decirme",
+    "donde", "dónde", "entre", "desde", "hasta", "cuál", "cuáles",
     "cuales", "quién", "quien", "todos", "todas", "hacer", "tiene", "tienen", "motor",
-    "cuéntame", "cuentame", "mantiene", "guarda", "usamos",
+    "cuéntame", "cuentame", "mantiene", "guarda", "usamos", "ahora", "mismo", "aqui",
 ];
 
 /// Blocks of `readme` that match at least one topic stem of `user`, ordered by distinct matching stems (most relevant first).
@@ -345,10 +415,7 @@ fn asks_about_worktrees(user: &str) -> bool {
 
 /// Directly asks about Git branch, local changes or recent commits (e.g. «¿En qué rama estamos y cuáles fueron los últimos commits?»).
 fn asks_about_git(user: &str) -> bool {
-    let lower = user.to_lowercase();
-    asks_about_worktrees(user)
-        || words(&lower).any(|w| matches!(w, "rama" | "commit" | "commits" | "git" | "diff" | "branch" | "branches"))
-        || lower.contains("cambios locales")
+    asks_about_worktrees(user) || explicit_git_source(user)
 }
 
 /// Harness explicitly named in `user`, when exactly one harness is named (e.g. «gentle shell» -> `"pi"`).
@@ -381,6 +448,8 @@ pub(super) fn asks_about_an_agent(user: &str) -> bool {
     ];
     let other_agent = ["qué hizo", "que hizo", "qué hace", "que hace"];
     let has_live = live_activity.iter().any(|p| lower.contains(p));
+    // PC performance queries like «¿cómo va el uso de mi PC?» contain «como va» but are never about agents.
+    if asks_about_pc(user) && !names_agent && named_harness(user).is_none() { return false; }
     if asks_how(user) && !names_agent && !has_live { return false; }
     names_agent
         || named_harness(user).is_some()
@@ -890,42 +959,54 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
     seeds_for(user, target, events, &named_apart(user, target, events))
 }
 
-/// The seeds of a turn: project/file seeds when the code target is resolved to one folder, plus session & tree seeds
-/// for agent questions — including multi-session harness questions («que esta haciendo gentle shell ahora mismo») even
-/// when several sessions span multiple worktrees. `named` is what `named_apart` found for this turn.
+/// The seeds of a turn: PC performance snapshot when asked about this PC, project/file/git seeds when the code target
+/// is resolved to one folder, plus session & tree seeds for agent questions — including multi-session harness questions
+/// («que esta haciendo gentle shell ahora mismo») even when several sessions span multiple worktrees.
 pub(super) fn seeds_for(user: &str, target: &TurnTarget, events: &[AgentEvent], named: &[Named]) -> Vec<Call> {
+    let pc_asked = asks_about_pc(user);
+    if pc_asked && !asks_about_an_agent(user) && !names_local_file_or_worktree(user) && !explicit_git_source(user) && !asks_how(user) {
+        return vec![Call { tool: "pc_status".into(), args: json!({}) }];
+    }
+    let mut prefix: Vec<Call> = if pc_asked {
+        vec![Call { tool: "pc_status".into(), args: json!({}) }]
+    } else {
+        Vec::new()
+    };
     let harness = asks_about_an_agent(user).then(|| named_harness(user)).flatten();
     // A worktree or project the question names that the turn did not resolve to a folder from the user's words (the only
     // recognized folder is a guess, not a name): its own sessions, never the newest of any.
-    if !named.is_empty() { return named.iter().flat_map(|n| named_seeds(n, harness, events)).collect(); }
+    if !named.is_empty() {
+        prefix.extend(named.iter().flat_map(|n| named_seeds(n, harness, events)));
+        return prefix;
+    }
     if let Some(h) = harness {
         let hs = harness_seeds(events, Some(h));
         if !hs.is_empty() {
-            let mut out = Vec::new();
             if let CodeTarget::Resolved { target: folder, .. } = &target.target {
                 if folder.is_dir() && agent_session(events, folder).is_some_and(|s| s.args["source"] == h) {
-                    out = seeds_in(user, folder);
+                    prefix.extend(seeds_in(user, folder));
                 }
             }
-            out.extend(hs);
-            return out;
+            prefix.extend(hs);
+            return prefix;
         }
         // Harness explicitly named but no in-memory events yet (cold observer): list that store directly + agent_tree
         // instead of falling through to an unrelated harness/folder's files.
         let mut list_args = json!({"limit": 10});
         if h != "pi" { list_args["source"] = json!(h); }
-        return vec![
-            Call { tool: "session_list".into(), args: list_args },
-            Call { tool: "agent_tree".into(), args: json!({"limit": 6}) },
-        ];
+        prefix.push(Call { tool: "session_list".into(), args: list_args });
+        prefix.push(Call { tool: "agent_tree".into(), args: json!({"limit": 6}) });
+        return prefix;
     }
     let Some(folder) = (match &target.target {
         CodeTarget::Resolved { target, .. } => Some(target),
         _ => None,
     }) else {
-        return if asks_about_an_agent(user) { harness_seeds(events, None) } else { Vec::new() };
+        if asks_about_an_agent(user) { prefix.extend(harness_seeds(events, None)); }
+        return prefix;
     };
-    let mut out = seeds_in(user, folder);
+    let mut out = prefix;
+    out.extend(seeds_in(user, folder));
     if asks_about_an_agent(user) && folder.is_dir() {
         if let Some(index) = agent_session(events, folder).filter(|i| i.args["source"] == "agy") {
             // An Antigravity session has no timeline (no index, tail or file view, S10): its one paged read, and its
@@ -986,14 +1067,43 @@ fn wants_touched_files(user: &str) -> bool {
         ].iter().any(|p| lower.contains(p))
 }
 
-/// A question about an agent whose seeds read its session (index, latest text, tree) next to the git state: everything
-/// such an answer uses is in front of the model, so it answers on its first step.
-/// Only a question about its state: anything that asks for something to be done keeps every step it needs.
+/// A question whose seeds already cover the requested snapshot (PC metrics, pure local Git status, or agent state):
+/// everything the answer needs is already in front of the model, nudging a fast 1-round answer without removing tools.
 pub(super) fn answers_from_seeds(user: &str, seeds: &[Call]) -> bool {
     let has = |tool: &str| seeds.iter().any(|c| c.tool == tool);
+    if asks_how(user) { return false; }
+    if asks_about_pc(user) && has("pc_status") && !asks_about_an_agent(user) { return true; }
+    if asks_about_git(user) && !asks_about_an_agent(user) && has("git_status") { return true; }
     // Its session and tree, or (a hosted agent whose session names no folder yet, S10) its live screen.
-    // Never lock a how-it-works code question to step 1: it needs freedom to search and read implementation files.
-    !asks_how(user) && asks_agent_state(user) && ((has("session_read") && has("agent_tree")) || has("terminal_agents"))
+    asks_agent_state(user) && ((has("session_read") && has("agent_tree")) || has("terminal_agents"))
+}
+
+/// Tailored 1-round synthesis hint injected into Turn-1 prefetch evidence when the prefetched snapshot
+/// already covers the question (PC metrics, pure local Git status, grounded code explanation, or agent state).
+/// Never removes tools: the model may still inspect concrete gaps if needed.
+#[allow(dead_code)]
+pub(super) fn synthesis_hint(user: &str, seeds: &[Call]) -> Option<&'static str> {
+    let has = |tool: &str| seeds.iter().any(|c| c.tool == tool);
+    if asks_about_pc(user) && has("pc_status") && !asks_about_an_agent(user) && !asks_how(user) {
+        return Some("[0] Current live pc_status metrics (CPU, RAM, disks, heaviest processes) are already loaded above. Answer naturally and concretely from this data without calling pc_status or run_operation again unless the user asked for extra details.\n");
+    }
+    if asks_about_git(user) && !asks_about_an_agent(user) && !asks_how(user) && has("git_status") {
+        return Some("[0] Current local git_status (branch, dirty files, ahead/behind, recent commits, unmerged branches, remotes) is already loaded above. Answer directly from this data without calling git_status, git, or search again unless PRs or a specific file diff were asked.\n");
+    }
+    if asks_how(user) && !asks_about_an_agent(user) {
+        let has_code_file = seeds.iter().any(|c| {
+            c.tool == "read_file"
+                && c.args["path"].as_str().is_some_and(is_code)
+        });
+        if has_code_file {
+            return Some("[0] Relevant README and implementation source file(s) are already loaded above. If they already define the behavior asked about, explain it clearly and directly with exact symbols, files and lines without running extra list_dir or search calls.\n");
+        }
+        return None;
+    }
+    if answers_from_seeds(user, seeds) {
+        return Some("[0] Session evidence is available. Answer directly if sufficient; inspect missing details with your tools.\n");
+    }
+    None
 }
 
 /// «¿Qué está haciendo…?», «¿Por qué está…?», «¿De qué manera lo está ejecutando?», «¿Cuánto le falta…?»: a question
@@ -1260,6 +1370,8 @@ pub(super) fn describe(call: &Call) -> String {
     let text = |key: &str| call.args[key].as_str().unwrap_or_default().to_owned();
     let what = match call.tool.as_str() {
         "read_file" => match call.args["offset"].as_u64() { Some(at) => format!("{} from character {at}", text("path")), None => text("path") },
+        "pc_status" => "current PC performance (CPU, RAM, disks, heaviest processes)".to_owned(),
+        "git_status" => "local git status (branch, dirty files, ahead/behind, recent commits, unmerged branches)".to_owned(),
         "git" => format!("git {}", call.args["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(" ")),
         "search" => format!("search for «{}»", text("pattern")),
         "session_read" if call.args["file"].is_string() => format!("the agent's edits of {}, each with the words it wrote before it", text("file")),
@@ -1336,9 +1448,12 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
         args.extend(files.iter().cloned());
         out.push(call("git", json!({"folder": root, "args": args})));
     }
-    if files.is_empty() {
+    let folder_name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if files.is_empty() && !git_only {
         let mut names: Vec<&str> = Vec::new();
         for name in words(user).filter_map(name_word) {
+            // Never waste a full-tree search looking for the target repository's own hyphenated folder name.
+            if !folder_name.is_empty() && name.eq_ignore_ascii_case(&folder_name) { continue; }
             if names.len() < MAX_SEARCHES && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) { names.push(name); }
         }
         out.extend(names.into_iter().map(|name| call("search", json!({"folder": root, "pattern": name}))));
@@ -1367,16 +1482,55 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
         for anchor in text.map(|t| anchors(user, &t)).unwrap_or_default().into_iter().filter(|a| !searched.contains(a)).take(MAX_ANCHORS) {
             out.push(call("search", json!({"folder": root, "pattern": anchor})));
         }
+        // For natural-language how-it-works questions with no explicit file or README anchors, run up to 2 bounded
+        // topic searches when the project actually contains source code files so Turn 1 starts grounded.
+        if files.is_empty() && !out.iter().any(|c| c.tool == "search") {
+            let mut has_code = false;
+            walk_source_entries(folder, |entry| {
+                if !has_code && is_code(entry.rel) { has_code = true; }
+            });
+            if has_code {
+                let folded_folder = super::investigation_intent::fold(&folder_name);
+                let mut folder_words: Vec<String> = folded_folder
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !folded_folder.is_empty() { folder_words.push(folded_folder); }
+                for topic in how_topics(user).into_iter()
+                    .filter(|t| !folder_words.iter().any(|fw| fw == t))
+                    .take(MAX_SEARCHES)
+                {
+                    let pattern = if topic.chars().count() >= 9 {
+                        topic.chars().take(6).collect::<String>()
+                    } else {
+                        topic
+                    };
+                    if pattern.chars().count() >= 3
+                        && !out.iter().any(|c| c.tool == "search" && c.args["pattern"].as_str() == Some(pattern.as_str()))
+                    {
+                        out.push(call("search", json!({"folder": root, "pattern": pattern})));
+                    }
+                }
+            }
+        }
     }
-    if asks_about_an_agent(user) || asks_about_git(user) {
-        // `status --short --branch`, not the git_status tool: the same branch and dirty files in a tenth of the time (the
-        // tool also resolves upstreams and worktrees, about two seconds on Windows).
+    if asks_about_an_agent(user) {
+        // `status --short --branch`, not the git_status tool: the same branch and dirty files in a tenth of the time
+        // (and substituted from RAM ProjectState when fresh).
         out.push(call("git", json!({"folder": root, "args": ["status", "--short", "--branch"]})));
         out.push(call("git", json!({"folder": root, "args": ["log", "-n", "5", "--stat"]})));
         out.push(call("git", json!({"folder": root, "args": ["diff", "--stat"]})));
         if asks_about_worktrees(user) {
             out.push(call("git", json!({"folder": root, "args": ["worktree", "list"]})));
             out.push(call("git", json!({"folder": root, "args": ["branch", "-vv"]})));
+        }
+    } else if asks_about_git(user) {
+        // Pure Git status query: one fast local `git_status` (includePrs:false, 5s StatusCache) gives branch, dirty
+        // files, ahead/behind, recent 5 commits, unpushed commits, unmerged branches, and remotes without `gh`.
+        out.push(call("git_status", json!({"folder": root, "fetch": false, "includePrs": false})));
+        if asks_about_worktrees(user) {
+            out.push(call("git", json!({"folder": root, "args": ["worktree", "list"]})));
         }
     }
     out
@@ -1686,12 +1840,11 @@ mod tests {
         std::fs::write(dir.join("README.md"), "# App\n").unwrap();
         std::fs::write(dir.join("theme.rs"), "pub const X: u8 = 1;\n").unwrap();
         let git_q = seeds_in("¿En qué rama estamos en este proyecto, qué cambios locales hay y cuáles fueron los últimos commits?", &dir);
-        let shaped = shape(&git_q);
-        assert_eq!(shaped, [
-            r#"git ["status","--short","--branch"]"#.to_owned(),
-            r#"git ["log","-n","5","--stat"]"#.to_owned(),
-            r#"git ["diff","--stat"]"#.to_owned(),
-        ], "pure git status question skips README noise");
+        assert_eq!(git_q.len(), 1, "pure git status question seeds one fast local git_status: {:?}", shape(&git_q));
+        assert_eq!(git_q[0].tool, "git_status");
+        assert_eq!(git_q[0].args["fetch"], false);
+        assert_eq!(git_q[0].args["includePrs"], false);
+        assert!(answers_from_seeds("¿Cómo está este proyecto en git?", &git_q));
         let t0 = crate::collector::now_ms() + 60_000;
         let events = vec![tool_event("live", &dir, t0, "Edit", "theme.rs")];
         let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()], roots: vec![], pointed: Default::default(), said: String::new() };
@@ -2026,5 +2179,83 @@ mod tests {
         let third = git_source_paths(&dir).expect("refreshed git_source_paths");
         assert!(third.iter().any(|p| p == "src/two.rs"), "index mtime change must invalidate cache: {third:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pc_performance_queries_prefetch_pc_status_without_agent_hijack_and_skip_cloud_vm() {
+        let unresolved = TurnTarget { target: CodeTarget::Unresolved, recognized: vec![], roots: vec![], pointed: Default::default(), said: String::new() };
+        for q in [
+            "¿Podrías decirme el rendimiento de mi PC?",
+            "podrias decirme el rendimiento de mi pc",
+            "como va el uso de mi pc, esta muy mal de rendimiento?",
+            "¿cuánta RAM libre tengo?",
+            "¿qué está gastando tanta memoria?",
+        ] {
+            assert!(asks_about_pc(q), "{q}");
+            assert!(explicit_source(q), "{q}");
+            assert!(!asks_about_an_agent(q), "must never hijack PC query as agent query: {q}");
+            let calls = seeds(q, &unresolved, &[]);
+            assert_eq!(calls.len(), 1, "{q}: {calls:?}");
+            assert_eq!(calls[0].tool, "pc_status");
+            assert!(answers_from_seeds(q, &calls), "{q}");
+        }
+        for not_pc in [
+            "¿Cómo está la CPU de la VM en la nube?",
+            "¿Cómo funciona la memoria en Engram?",
+            "¿Cómo funciona el rendimiento de este proyecto?",
+            "¿Cómo está este proyecto en git?",
+        ] {
+            assert!(!asks_about_pc(not_pc), "must not misclassify as local PC query: {not_pc}");
+        }
+    }
+
+    #[test]
+    fn natural_spanish_how_questions_enable_prefetch_with_topic_code_and_search() {
+        assert!(explicit_source("¿Cómo funciona el carrito de compras?"));
+        assert!(explicit_source("como funciona la autenticacion"));
+        assert!(!explicit_source("¿Cómo funciona este proyecto?"));
+
+        let dir = repo();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("carrito.ts"), "export function addItem() {}\n").unwrap();
+        let calls = seeds_in("¿Cómo funciona el carrito?", &dir);
+        let shaped = shape(&calls);
+        assert!(shaped.contains(&r#"read_file "src/carrito.ts""#.to_owned()), "{shaped:?}");
+        assert!(shaped.contains(&r#"search "carrito""#.to_owned()), "{shaped:?}");
+        assert!(synthesis_hint("¿Cómo funciona el carrito?", &calls).is_some_and(|h| h.contains("without running extra list_dir or search")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hyphenated_project_name_never_triggers_search_on_git_status_or_how_works_and_emits_tailored_hints() {
+        let base = std::env::temp_dir().join(format!("aether-prefetch-named-{}", uuid::Uuid::new_v4()));
+        let git_dir = base.join("alpha-git-123456");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let git_q = "¿Cómo está el proyecto alpha-git-123456 en git?";
+        let git_calls = seeds_in(git_q, &git_dir);
+        assert_eq!(git_calls.len(), 1, "pure git status must seed ONLY git_status, never search: {:?}", shape(&git_calls));
+        assert_eq!(git_calls[0].tool, "git_status");
+        assert_eq!(git_calls[0].args["fetch"], false);
+        assert_eq!(git_calls[0].args["includePrs"], false);
+        assert!(synthesis_hint(git_q, &git_calls).is_some_and(|h| h.contains("git_status") && h.contains("without calling")));
+
+        let how_dir = base.join("nova-router-123456");
+        std::fs::create_dir_all(how_dir.join("src")).unwrap();
+        std::fs::write(how_dir.join("README.md"), "# nova-router-123456\nDispatcher in `src/dispatcher.rs`.\n").unwrap();
+        std::fs::write(how_dir.join("src/dispatcher.rs"), "pub fn dispatch() {}\n").unwrap();
+        let how_q = "¿Cómo funciona el dispatcher del proyecto nova-router-123456?";
+        let how_calls = seeds_in(how_q, &how_dir);
+        assert!(!how_calls.iter().any(|c| c.tool == "search" && c.args["pattern"] == "nova-router-123456"), "must skip searching own repo folder name: {:?}", shape(&how_calls));
+        assert!(how_calls.iter().any(|c| c.tool == "read_file" && c.args["path"] == "src/dispatcher.rs"), "{:?}", shape(&how_calls));
+        assert!(synthesis_hint(how_q, &how_calls).is_some_and(|h| h.contains("without running extra list_dir or search")));
+
+        let pc_q = "¿Podrías decirme el rendimiento de mi PC?";
+        let unresolved = TurnTarget { target: CodeTarget::Unresolved, recognized: vec![], roots: vec![], pointed: Default::default(), said: String::new() };
+        let pc_calls = seeds(pc_q, &unresolved, &[]);
+        assert_eq!(pc_calls.len(), 1);
+        assert_eq!(pc_calls[0].tool, "pc_status");
+        assert!(synthesis_hint(pc_q, &pc_calls).is_some_and(|h| h.contains("pc_status") && h.contains("without calling")));
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

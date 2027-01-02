@@ -11,7 +11,7 @@ For Linux VM jobs (nube, Google) use `cloud_machine`, never `cloud_integration` 
 - `agent`: full task/context, only committed code, separate branch. Set agent only if named; never choose an agent for the user.
 - `build`: HEAD; omit level for this PC's platform, `release-windows` for Windows, `release` for Linux, `full` for tests. Honor the user's chosen location; otherwise prefer the configured cloud builder, omit machine unless named; ask before using this PC if none compatible.
 - `terminal`: folder + optional id; only user types. Manual: `/llevar actividad <id> actualizar`.
-- `files`: offline, folder for active local IDs for cancel, id for downloads. Local `stop_agent` is not cloud cancel. `cancel`: job ID, ask if ambiguous. `status`: online VM resources/jobs. `result`: bring/resume; for a live copy include uncommitted changes on a new branch, leave agent running.
+- `files`: offline local record (not live VM status; use `status` for VM truth), folder for active local IDs for cancel, id for downloads. Local `stop_agent` is not cloud cancel. `cancel`: job ID, ask if ambiguous. `status`: online VM resources/jobs. `result`: bring/resume; for a live copy include uncommitted changes on a new branch, leave agent running.
 - `prepare`: setup/start/upgrade via gcloud (mode auto/script, windows). `restart`: explicit Google stop/start, folder + exact alias; affects all linked accounts. On low time let Aether check power and revalidate before launch.
 - `run_operation`: other authorized gcloud admin, exact target. Never work around a refusal.
 Call directly; Aether handles stop confirmation. Results arrive automatically; never poll or claim early.
