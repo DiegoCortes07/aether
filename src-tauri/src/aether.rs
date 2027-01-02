@@ -3791,7 +3791,6 @@ impl Aether {
         let request_text = answers.map_or(text, |a| a.request.as_str());
         // Nobody wrote: what the user has on screen to answer stays as it is.
         let woken = answers.is_some_and(|a| a.woken);
-        let _local_request = self.local_checks.enter(request_text.trim(), voice);
         let _night_source = if woken { self.workbenches.bind_original(&questionnaire::chosen(request_text)) } else { self.workbenches.bind_original(request_text) };
         let profile_offer = if woken { None } else { self.take_profile_offer() };
         let mut attached = images::attach(paths);
@@ -3844,6 +3843,10 @@ impl Aether {
         } else { (None, None, false) };
         let build_choice = build_request.as_deref().filter(|_| can_pick_build)
             .and_then(|order| build_location::complete_choice(order, text, saved_options.as_deref()?));
+        let _local_request = self.local_checks.enter(
+            if woken { "" } else { build_choice.as_deref().unwrap_or(request_text).trim() },
+            voice,
+        );
         let _request = if woken {
             answers.filter(|a| a.project_followup).and_then(|_| self.continue_project_request())
         } else {
@@ -4697,14 +4700,21 @@ impl Aether {
                     };
                     return self.confirm_operation(&op, plan, confirmation, ran, receipt);
                 }
-                if let (Op::Run(check), Decision::Requested) = (&op, &decision) {
-                    let (started, told) = self.check_job(&op, check);
-                    *ran = started;
-                    return match told {
-                        Ok(text) => text,
-                        Err(why) if started => format!("failed: {why}"),
-                        Err(why) => refusal::of_kind(refusal::Because::State, &why),
-                    };
+                if let Op::Run(check) = &op {
+                    if matches!(decision, Decision::Requested) {
+                        let (started, told) = self.check_job(&op, check);
+                        *ran = started;
+                        return match told {
+                            Ok(text) => text,
+                            Err(why) if started => format!("failed: {why}"),
+                            Err(why) => refusal::of_kind(refusal::Because::State, &why),
+                        };
+                    }
+                    if self.goes_on_alone() {
+                        let (_, told) = self.check_job(&op, check);
+                        *ran = told.is_ok();
+                        return told.unwrap_or_else(|why| why);
+                    }
                 }
                 let result = self.execute_confirmed_op(&op);
                 *ran = result.is_ok();
@@ -7037,6 +7047,7 @@ impl Aether {
             }
         }
         // From here the order is the user's own request; only the brief of a mission also takes what a form decided.
+        let raw_original = original;
         let (whole, original) = (kept.as_deref().or(original), original.map(questionnaire::asked_for));
         let selected = self.thread.portable.has_selection();
         if matches!(call.tool.as_str(), "start_agent" | resume::TOOL | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
@@ -7179,7 +7190,7 @@ impl Aether {
             "computer_observe" | "computer_act" => return self.computer_tool(call, budget),
             pilot::TOOL => self.pilot_tool(call),
             "edit_file" | "write_file" => self.edit_file_tool(call),
-            "run_command" => self.run_command_tool(call, original),
+            "run_command" => self.run_command_tool(call, raw_original),
             processes::TOOL => self.project_process_tool(call),
             subagent::TOOL => self.delegate_subagent_tool(call, original),
             operation::TOOL => self.operation_tool(call, self.thread.portable.has_explicit_selection() || original.and_then(recall::Range::parse).is_some()),
@@ -8201,7 +8212,7 @@ impl Aether {
             _ => clean(&summary, 200),
         };
         let publication = if matches!(&op, Op::Publish(_)) {
-            match self.processes.register(processes::Kind::Git, label.clone(), None) {
+            match self.processes.register_for(processes::Kind::Git, label.clone(), None, self.conversation_key()) {
                 Ok(task) => Some(task),
                 Err(why) => {
                     let _ = memory.audit_update_status(&id, "failed");
