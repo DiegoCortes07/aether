@@ -138,3 +138,61 @@ fn git_only_policy_keeps_local_execution_refused_while_cloud_delivery_remains_al
     assert!(blocks_tool(classify(order), "run_command"));
     assert!(blocks_tool(classify(order), "project_process"));
 }
+
+#[test]
+fn questionnaire_and_build_picker_local_choices_authorize_one_time_local_checks() {
+    use super::build_location::{complete_choice, CHOICE_OPTIONS};
+    use super::questionnaire::{BETWEEN, DECIDED};
+    use cloud_policy::{request_intent, Intent::{Build, Verify}, Requests};
+
+    let form = |own: &str, pairs: &[(&str, &str)]| {
+        let decided = pairs.iter().map(|(q, a)| format!("- {q}{BETWEEN}{a}")).collect::<Vec<_>>().join("\n");
+        format!("{own}{DECIDED}{decided}")
+    };
+
+    for accepted in [
+        form("compila Aether", &[("Dónde compilo Aether", "En este PC")]),
+        form("fusiona las ramas y recompila Aether", &[("Destino", "En este PC"), ("Pruebas", "Sin pruebas")]),
+        form("¿puedes recompilar Aether?", &[("Dónde compilo", "En mi PC")]),
+        form("recompila el proyecto", &[("Lugar", "En local")]),
+        form("quiero recompilar en local", &[("Pruebas", "Sin pruebas")]),
+        complete_choice("Compila el proyecto", "1", &CHOICE_OPTIONS.map(str::to_owned)).unwrap(),
+    ] {
+        assert_eq!(request_intent(&accepted), Some(Build), "{accepted}");
+        let requests = Requests::default();
+        let _turn = requests.enter(&accepted, false);
+        assert_eq!(requests.requested(Some(&accepted)), Some(Build), "{accepted}");
+        assert!(requests.take(Build), "{accepted}");
+        assert!(!requests.take(Build), "single-use: {accepted}");
+    }
+
+    let verify_q = form("verifica el proyecto", &[("Dónde verifico", "En este PC")]);
+    assert_eq!(request_intent(&verify_q), Some(Verify), "{verify_q}");
+
+    for rejected in [
+        // «Decide tú» must never grant a local build exception.
+        form("compila Aether", &[("Dónde compilo", "En este PC (lo decide Aether)")]),
+        // Unrelated non-build request answering «En este PC».
+        form("revisa el README", &[("Dónde miro", "En este PC")]),
+        // Cloud or no-build answers override prior local wording.
+        form("quiero recompilar en local", &[("Dónde compilo", "En la nube (VM)")]),
+        form("compila Aether", &[("Dónde compilo", "En este PC"), ("Acción", "Sin compilar")]),
+        complete_choice("Compila el proyecto", "2", &CHOICE_OPTIONS.map(str::to_owned)).unwrap(),
+        // Negations, quotes, recipient-only answers, and conditional cloud fallbacks stay refused.
+        form("no compiles Aether", &[("Dónde", "En este PC")]),
+        form("compila Aether", &[("Dónde", "No en este PC")]),
+        form("compila Aether", &[("Dónde", "En este PC o en la nube")]),
+        form("compila Aether en la VM", &[("Entrega", "Binario en mi PC")]),
+        form("si falla la nube, compila Aether", &[("Dónde", "En este PC")]),
+        form("«compila el proyecto»", &[("Dónde", "En este PC")]),
+        form("quiero recompilar en local y publicar", &[("Rama", "main")]),
+    ] {
+        assert_eq!(request_intent(&rejected), None, "must reject: {rejected}");
+    }
+
+    // Voice never unlocks a local exception even for a completed questionnaire payload.
+    let local_q = form("compila Aether", &[("Dónde", "En este PC")]);
+    let requests = Requests::default();
+    let _voice = requests.enter(&local_q, true);
+    assert_eq!(requests.requested(Some(&local_q)), None);
+}

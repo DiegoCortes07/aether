@@ -136,3 +136,62 @@ fn a_repair_runs_the_build_it_needs_to_see_without_asking_where() {
         assert!(!prompts.iter().any(|prompt| prompt.contains("destino del build")), "{order}: {:?}", r.events());
     }
 }
+
+#[test]
+fn choosing_this_pc_in_a_questionnaire_or_build_picker_permits_a_git_only_local_build() {
+    let git_only_repo = |replies: &[&str]| {
+        let repo = dispatch::worktree_tests::temp_repo();
+        std::fs::create_dir_all(repo.repo.join(".aether")).unwrap();
+        std::fs::write(
+            repo.repo.join(".aether/project.json"),
+            r#"{"build":{"steps":[{"run":"node build.mjs"}]}}"#,
+        ).unwrap();
+        let r = rig(replies, AutonomySettings { enabled: true, edits: true, ..none() });
+        save_root(&r, &repo.root);
+        r.aether.bind_conversation("git-only-local-build");
+        r.memory.cloud_enable_for_test(&repo.repo);
+        (repo, r)
+    };
+    let build_call = |folder: &std::path::Path| {
+        serde_json::json!({"calls":[{"tool":"run_command","args":{"folder":folder,"command":"build"}}]}).to_string()
+    };
+    let place_questions = || {
+        questionnaire::Question::list(&serde_json::json!({"questions":[{
+            "question": "¿Dónde compilo Aether?",
+            "header": "Destino",
+            "options": [
+                {"label": "En este PC", "description": "Compila localmente solo esta vez"},
+                {"label": "En la nube (VM)", "description": "Usa la máquina virtual"}
+            ]
+        }]})).unwrap()
+    };
+
+    // 1. Selecting «En este PC» in an ask_user questionnaire opens the one-time git-only local build.
+    let (repo, r) = git_only_repo(&[r#"{"say":"Listo."}"#]);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([build_call(&repo.repo), r#"{"say":"Listo."}"#.into()]);
+    r.aether.open_form(place_questions(), "compila Aether");
+    let form = r.aether.waiting_form().unwrap();
+    r.aether.answer_form(form.id, &[questionnaire::Reply::Picked(vec![0])], None, None).unwrap();
+    assert!(r.aether.question_expires().is_some(), "expected build confirmation card: {:?}", r.events());
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { title, .. } if title == "aether_run")), "{:?}", r.events());
+    assert!(!r.events().iter().any(|e| matches!(e,
+        AetherEvent::Tool { tool, ok: false, summary } if tool == "run_command" && summary.contains("validación externa"))), "{:?}", r.events());
+
+    // 2. Delegating the questionnaire («Decide tú» / Reply::Leave) must still refuse the local build.
+    let (repo, r) = git_only_repo(&[r#"{"say":"No compilé."}"#]);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([build_call(&repo.repo), r#"{"say":"No compilé."}"#.into()]);
+    r.aether.open_form(place_questions(), "compila Aether");
+    let form = r.aether.waiting_form().unwrap();
+    r.aether.answer_form(form.id, &[questionnaire::Reply::Leave], None, None).unwrap();
+    assert!(r.aether.question_expires().is_none(), "Reply::Leave must never propose a local build: {:?}", r.events());
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, .. } if tool == "run_command")), "{:?}", r.events());
+
+    // 3. Selecting «1» (Compila en mi PC) in the host build picker also satisfies git-only local build consent.
+    let (repo, r) = git_only_repo(&[r#"{"say":"Listo."}"#]);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([build_call(&repo.repo), r#"{"say":"Listo."}"#.into()]);
+    let ask = r.aether.say("Compila el proyecto").unwrap();
+    assert_eq!(ask.reply, build_location::QUESTION);
+    r.aether.say("1").unwrap();
+    assert!(r.aether.question_expires().is_some(), "expected build confirmation card after picker '1': {:?}", r.events());
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { title, .. } if title == "aether_run")), "{:?}", r.events());
+}

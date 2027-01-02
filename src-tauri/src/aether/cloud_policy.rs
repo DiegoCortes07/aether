@@ -70,6 +70,98 @@ pub(super) fn intent(text: &str) -> Option<Intent> {
     }
 }
 
+/// Recognizes a one-time local build or verification request, either as a standalone user
+/// message (`intent`) or completed by explicit, non-delegated user answers in a host
+/// questionnaire or build picker (`questionnaire::DECIDED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerPlace { Local, Cloud }
+
+fn answer_place(answer: &str) -> Option<AnswerPlace> {
+    let bare = super::questionnaire::bare(answer);
+    if bare.is_empty() { return None; }
+    let direct = super::build_location::classify(bare);
+    if direct == super::build_location::Destination::Cloud {
+        return Some(AnswerPlace::Cloud);
+    }
+    if direct == super::build_location::Destination::Local {
+        return Some(AnswerPlace::Local);
+    }
+    let folded = super::context::work_state::fold(bare);
+    let recipient_only = folded.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word,
+        "binario" | "binarios" | "ejecutable" | "ejecutables" | "resultado" | "resultados"
+        | "artefacto" | "artefactos" | "binary" | "binaries" | "artifact" | "artifacts"
+    ));
+    if recipient_only { return None; }
+    match super::build_location::classify(&format!("compila {bare}")) {
+        super::build_location::Destination::Local => Some(AnswerPlace::Local),
+        super::build_location::Destination::Cloud => Some(AnswerPlace::Cloud),
+        _ => None,
+    }
+}
+
+fn asks_to_verify_without_place(text: &str) -> bool {
+    if text.len() > 240 || text.contains(['\n', '\r', '"', '\'', '«', '»', '“', '”', '`'])
+        || super::compute::auto::guide::named(text) {
+        return false;
+    }
+    let trimmed = text.trim().trim_matches(['¿', '?', '¡', '!', '.']).trim();
+    if trimmed.is_empty() { return false; }
+    intent(&format!("{trimmed} en local")) == Some(Intent::Verify)
+}
+
+fn quoted_or_fallback(text: &str) -> bool {
+    let names = |word: &&str| word.contains(['/', '#', '-']) && !word.contains(['?', '¿']);
+    if text.split_whitespace().filter(|word| !names(word))
+        .any(|word| word.contains(['«', '»', '“', '”', '‘', '’', '"', '\'', '`'])) {
+        return true;
+    }
+    let folded = super::context::work_state::fold(text);
+    let words: Vec<_> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|pair| matches!(pair, ["si", "falla" | "falle" | "fallan"] | ["if", "cloud" | "vm"]))
+        || words.windows(3).any(|triple| matches!(triple, ["si", "la", "nube"] | ["si", "no", "funciona"]))
+}
+
+pub(super) fn request_intent(text: &str) -> Option<Intent> {
+    if !text.contains(super::questionnaire::DECIDED) {
+        return intent(text);
+    }
+    let own = super::questionnaire::asked_for(text);
+    let decided = super::questionnaire::decided(text);
+    if decided.is_empty() {
+        return intent(own);
+    }
+    if let Some(verify) = decided.iter().rev().find_map(|(_, answer)| {
+        let bare = super::questionnaire::bare(answer);
+        if intent(bare) == Some(Intent::Verify) {
+            return Some(Intent::Verify);
+        }
+        if asks_to_verify_without_place(own) && intent(&format!("verifica {bare}")) == Some(Intent::Verify) {
+            return Some(Intent::Verify);
+        }
+        None
+    }) {
+        return Some(verify);
+    }
+    let place = decided.iter().rev().find_map(|(_, answer)| answer_place(answer));
+    if place == Some(AnswerPlace::Cloud) {
+        return None;
+    }
+    match super::build_location::classify_request(text) {
+        super::build_location::Destination::Local => match place {
+            Some(AnswerPlace::Local) => {
+                let explicit_build_answer = decided.iter().rev().any(|(_, answer)| {
+                    intent(super::questionnaire::bare(answer)) == Some(Intent::Build)
+                });
+                (explicit_build_answer || !quoted_or_fallback(own)).then_some(Intent::Build)
+            }
+            None => intent(own),
+            Some(AnswerPlace::Cloud) => None,
+        },
+        super::build_location::Destination::Cloud | super::build_location::Destination::NotBuild => None,
+        super::build_location::Destination::Ask => intent(own),
+    }
+}
+
 /// Scoped to say_locked, including its native bridge callbacks. Neither a later
 /// “yes”, a background task nor a seeded continuation inherits the original request.
 #[derive(Default)]
@@ -82,14 +174,14 @@ impl Drop for Input<'_> {
 
 impl Requests {
     pub(super) fn enter(&self, text: &str, voice: bool) -> Input<'_> {
-        *self.0.lock().unwrap() = if voice { None } else { intent(super::questionnaire::asked_for(text)) };
+        *self.0.lock().unwrap() = if voice { None } else { request_intent(text) };
         Input(self)
     }
 
     fn clear(&self) { *self.0.lock().unwrap() = None; }
 
     pub(super) fn requested(&self, original: Option<&str>) -> Option<Intent> {
-        let action = intent(super::questionnaire::asked_for(original?))?;
+        let action = request_intent(original?)?;
         (*self.0.lock().unwrap() == Some(action)).then_some(action)
     }
 
