@@ -908,6 +908,8 @@ pub(in crate::tui) struct Panel {
     pub(in crate::tui) orders: super::orders::List,
     /// What was left running, over the composer.
     dock: super::dock::Dock,
+    /// Fallback ticker for `tell_job_lines()` when SQLite live memory is unavailable (`watch_orders`).
+    job_lines_watcher: Option<std::sync::mpsc::Sender<()>>,
     log: Log,
     /// What arrived while it was looked at and still settles: since when, and the frame it is drawn at. One of a kind.
     arrivals: Vec<(super::Arrival, Instant, usize)>,
@@ -1263,7 +1265,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { recent_surface: None, last_written: None, written: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), dock: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, pending_choice: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
+        Self { recent_surface: None, last_written: None, written: None, origins: Default::default(), edits, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), dock: Default::default(), job_lines_watcher: None, live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, pending_choice: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
     }
 
     /// Best-effort standby CLI prewarm in the background (on startup after `Panel::open` initializes chat state,
@@ -2469,11 +2471,29 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// From now on the list of orders shows the ones of this chat's database, and the engine does what they need of an open
     /// window. Its thread ends with the panel, and does not keep the engine.
     pub(in crate::tui) fn watch_orders(&mut self) {
-        let Some((engine, memory)) = self.engine.as_ref().and_then(|engine| Some((Arc::downgrade(engine), engine.live_memory()?))) else { return };
-        self.orders = super::orders::List::watch(&memory, move || if let Some(engine) = engine.upgrade() {
+        let Some(engine) = self.engine.as_ref().map(Arc::downgrade) else { return };
+        if let Some(memory) = self.engine.as_ref().and_then(|engine| engine.live_memory()) {
+            self.job_lines_watcher = None;
+            self.orders = super::orders::List::watch(&memory, move || if let Some(engine) = engine.upgrade() {
+                engine.tell_job_lines();
+                engine.orders_tick();
+            });
+            return;
+        }
+        // Even without SQLite live memory, keep streaming live output tails for running chat processes.
+        let (stop, watch) = channel::<()>();
+        let every = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
+        if thread::Builder::new().name("aether-job-lines".into()).spawn(move || loop {
+            let Some(engine) = engine.upgrade() else { break };
             engine.tell_job_lines();
-            engine.orders_tick();
-        });
+            drop(engine);
+            match watch.recv_timeout(every) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }).is_ok() {
+            self.job_lines_watcher = Some(stop);
+        }
     }
 
     /// Whether an agent of an order that goes on works in `folder`.
@@ -2496,6 +2516,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// That press: it opens or closes the job. False when there is none there.
     pub(in crate::tui) fn dock_click(&mut self, at: ratatui::layout::Position) -> bool { self.dock.click(at) }
+
+    /// Keyboard toggle (`Ctrl+P`): expands, cycles through, or closes the running jobs pinned over the composer.
+    pub(in crate::tui) fn dock_toggle(&mut self) -> bool { self.dock.toggle_open(&self.conversation_key()) }
 
     /// These orders in the list, for the tests and the preview that need some.
     #[cfg(test)]
@@ -2782,7 +2805,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { recent_surface: None, last_written: None, written: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), dock: Default::default(), live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, pending_choice: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
+        Self { recent_surface: None, last_written: None, written: None, origins: Default::default(), edits: false, selected: None, selected_folder: None, selected_folder_known: false, autonomy_badge: None, mission_cache: RefCell::default(), last_total_rows: Cell::new(None), draft_rows: Cell::new(0), last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), orders: Default::default(), dock: Default::default(), job_lines_watcher: None, live_test: Default::default(), rendered: RefCell::default(), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), long_told: None, told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), integration_progress: None, integrations: None, question: None, form: None, waiting: None, computer_tick: Cell::new(None), desktop: None, scoped_approval: None, picked: None, pending_choice: None, running: Default::default(), find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None, voice_on_desktop: false, asides: Vec::new() }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer

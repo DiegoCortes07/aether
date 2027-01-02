@@ -11,16 +11,39 @@ const TOOL: &str = "run_command";
 pub(super) type CheckRun = Box<dyn FnOnce(&AtomicBool) -> Result<CommandRun, String> + Send>;
 
 /// `trace` shows it while it runs. Its call tells the end of one it waits for (`Aether::show_check`).
-struct Check { op: RunOp, run: Option<CheckRun>, trace: Trace }
+struct Check {
+    op: RunOp,
+    run: Option<CheckRun>,
+    trace: Option<Trace>,
+    ended: Option<(String, activity::Outcome)>,
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        let Some(trace) = self.trace.take() else { return };
+        if let Some((id, outcome)) = self.ended.take() {
+            trace.finish(outcome, &format!("PC · {id}"));
+        }
+    }
+}
 
 impl Work for Check {
     type End = CommandRun;
 
     fn run(&mut self, task: &Running) -> Result<CommandRun, String> {
         let run = self.run.take().ok_or("esta comprobación ya se ejecutó")?;
-        self.trace.at("PC", task.id());
-        self.trace.running(&format!("PC · {}", task.id()));
-        run(&task.stop)
+        if let Some(trace) = &mut self.trace {
+            trace.at("PC", task.id());
+            trace.running(&format!("PC · {}", task.id()));
+        }
+        let end = run(&task.stop);
+        let (outcome, code, why, output) = ending(&end);
+        if let Some(trace) = &mut self.trace {
+            trace.left(code, why, output);
+            if end.is_err() { trace.told(false); }
+        }
+        self.ended = Some((task.id().to_owned(), outcome));
+        end
     }
 
     fn state(&self, end: &Result<CommandRun, String>) -> (bool, String) {
@@ -36,10 +59,12 @@ impl Work for Check {
     }
 
     fn tell(mut self, id: &str, engine: Option<&Aether>, end: Result<CommandRun, String>) -> String {
-        let (outcome, code, why, output) = ending(&end);
-        self.trace.left(code, why, output);
-        self.trace.told(false);
-        self.trace.finish(outcome, &format!("PC · {id}"));
+        if let Some(mut trace) = self.trace.take() {
+            let (outcome, code, why, output) = ending(&end);
+            trace.left(code, why, output);
+            trace.told(false);
+            trace.finish(outcome, &format!("PC · {id}"));
+        }
         match (engine, end) {
             (Some(engine), Ok(run)) => {
                 let (passed, header, footer) = engine.check_verdict(&self.op, &run, false);
@@ -71,12 +96,16 @@ impl Aether {
     pub(super) fn check_job(&self, op: &Op, check: &RunOp) -> (bool, Result<String, String>) {
         let label = check_label(&check.command).ok();
         let title = label.clone().unwrap_or_else(|| "comprobación".into());
+        let shown_title = match check.project.file_name().and_then(|s| s.to_str()) {
+            Some(name) if !name.is_empty() => format!("{title} · {}", clean(name, 48)),
+            _ => title.clone(),
+        };
         let start = Start { kind: Kind::Check, title: title.clone(), folder: check.project.to_string_lossy().into_owned(), approved: true, patience: None };
         let told = self.run_job(op, start, || {
             let run = Some(self.check_to_run(check)?);
-            let mut trace = self.activity(TOOL, &title);
+            let mut trace = self.activity(TOOL, &shown_title);
             trace.told(true);
-            Ok(Check { run, op: check.clone(), trace })
+            Ok(Check { run, op: check.clone(), trace: Some(trace), ended: None })
         });
         let (mut started, mut duration) = (true, None);
         let (summary, result) = match told {

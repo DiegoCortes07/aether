@@ -4400,6 +4400,7 @@ where
             match action {
                 Action::ToggleMergeActivity => panel.merges.toggle(),
                 Action::ToggleOrders => panel.orders.toggle(),
+                Action::ToggleDock => { panel.dock_toggle(); }
                 Action::NextDetail => panel.detail_key(true),
                 Action::ToggleDetail => panel.detail_key(false),
                 Action::DraftMergeAction if state.text().is_empty() => {

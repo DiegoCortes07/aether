@@ -6076,7 +6076,7 @@ fn a_job_is_pinned_over_the_composer_while_it_runs_and_leaves_a_card_in_its_own_
     let rows = |panel: &Panel| all_text(100, 30, panel).lines().map(str::trim_end).filter(|row| !row.trim().is_empty()).map(str::to_owned).collect::<Vec<_>>();
     let active = rows(&panel);
     let at = active.iter().position(|row| row.contains("En marcha  1")).unwrap_or_else(|| panic!("{active:#?}"));
-    assert!(active[at + 1].contains("cargo test · aether") && active[at + 1].contains("00:07") && active[at + 2].contains("running 12 tests"), "{active:#?}");
+    assert!(active[at + 1].contains("cargo test · aether") && active[at + 1].contains("PC · p1") && active[at + 1].contains("00:07") && active[at + 1].contains("▸") && active[at + 2].contains("running 12 tests"), "{active:#?}");
     assert!(!active.join("\n").contains("lo del otro"));
 
     // It opens where the frame drew it, and nowhere else.
@@ -6095,6 +6095,78 @@ fn a_job_is_pinned_over_the_composer_while_it_runs_and_leaves_a_card_in_its_own_
     let ended = rows(&panel).join("\n");
     for part in ["Falló · 7,8 s", "código 101", "test uno ... FAILED", "PC · p1", "p7 · Claude: cerró su turno."] { assert!(ended.contains(part), "{part}: {ended}"); }
     assert!(!ended.contains("En marcha") && !ended.contains("terminó con código 101") && on(&panel).is_empty(), "{ended}");
+}
+
+#[test]
+fn ctrl_p_toggles_pinned_process_details_without_disturbing_input_or_focus() {
+    use crate::tui::chat::receipts::tests::runs;
+    use crate::tui::keys::{Action, Focus, Modal};
+    use aether::ConsoleMessage::{Activity, JobLines};
+
+    let ctrl_p = KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::CONTROL, KeyEventKind::Press);
+    let ctrl_p_repeat = KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::CONTROL, KeyEventKind::Repeat);
+    let mut keys = State::default();
+    assert_eq!((keys.handle(ctrl_p), keys.focus), (Action::ToggleDock, Focus::Navigation));
+    keys.focus = Focus::Input;
+    keys.input = "borrador".into();
+    keys.cursor = keys.input.len();
+    assert_eq!(keys.handle(ctrl_p), Action::ToggleDock);
+    assert_eq!((keys.focus, keys.input.as_str(), keys.cursor), (Focus::Input, "borrador", 8));
+    assert_eq!(keys.handle(ctrl_p_repeat), Action::None);
+    keys.modal = Some(Modal::Legend);
+    assert_eq!(keys.handle(ctrl_p), Action::None);
+
+    let (_, _, mut panel) = fixture(vec![], true);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    // Tracked local builds (`p36`) pin immediately without waiting 3s, and stay inspectable on a 24-row terminal.
+    tx.send(Activity { conversation: None, update: runs(21, "run_operation", "cargo build --release · Aether", "p36") }).unwrap();
+    let tail: Vec<String> = (1..=8).map(|n| format!("Compiling crate-{n} v0.1.0")).collect();
+    tx.send(JobLines { conversation: None, job: "p36".into(), lines: tail }).unwrap();
+    panel.poll();
+    let collapsed = all_text(100, 24, &panel);
+    for part in ["En marcha  1", "PC · p36", "▸", "Compiling crate-8"] {
+        assert!(collapsed.contains(part), "{part}: {collapsed}");
+    }
+    assert!(!collapsed.contains("Detener: /kill p36"), "{collapsed}");
+
+    assert!(panel.dock_toggle());
+    let opened = all_text(100, 24, &panel);
+    for part in ["PC · p36", "▾", "Compiling crate-8", "Detener: /kill p36"] {
+        assert!(opened.contains(part), "{part}: {opened}");
+    }
+
+    assert!(panel.dock_toggle());
+    let closed = all_text(100, 24, &panel);
+    assert!(closed.contains("▸") && !closed.contains("Detener: /kill p36"), "{closed}");
+}
+
+#[test]
+fn watch_orders_keeps_polling_job_lines_when_live_memory_is_unavailable() {
+    struct JobLinesEngine { ticks: AtomicUsize }
+    impl Engine for JobLinesEngine {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn cancel(&self) {}
+        fn tell_job_lines(&self) { self.ticks.fetch_add(1, Ordering::SeqCst); }
+    }
+
+    let engine = Arc::new(JobLinesEngine { ticks: AtomicUsize::new(0) });
+    assert!(engine.live_memory().is_none());
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(engine.clone(), rx);
+    panel.watch_orders();
+
+    let started = Instant::now();
+    while engine.ticks.load(Ordering::SeqCst) < 2 {
+        assert!(started.elapsed() < Duration::from_secs(1), "fallback watcher never polled tell_job_lines");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(panel);
+    let dropped = Instant::now();
+    while Arc::strong_count(&engine) > 1 {
+        assert!(dropped.elapsed() < Duration::from_millis(500), "fallback watcher kept a strong Engine ref");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

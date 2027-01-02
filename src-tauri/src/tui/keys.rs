@@ -211,6 +211,10 @@
 //!    the open one has no room or the chat is not on screen. It never takes the focus nor any other key. A modal, the secret
 //!    entry, the radar filter and the chat search keep it for themselves.
 //!
+//! 29. Pinned processes in the chat (`chat::dock`): Ctrl+P opens, cycles through and closes the running jobs pinned over
+//!    the composer from navigation and the input alike, like Ctrl+T (rule 28), without taking focus or disturbing typed
+//!    text. A modal, the secret entry, the radar filter and the chat search keep it for themselves.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -428,6 +432,8 @@ pub(crate) enum Action {
     DraftMergeAction,
     /// Ctrl+T (rule 28).
     ToggleOrders,
+    /// Ctrl+P (rule 29).
+    ToggleDock,
     /// Mouse (T18b, S25): a click on tree line `line` of the radar selects it; `fold` (a click on a project header's own
     /// text) also folds or unfolds its group, like Space.
     Pick { line: usize, fold: bool },
@@ -1562,6 +1568,9 @@ impl State {
         }
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('t' | 'T')) {
             return if key.kind == KeyEventKind::Press { Action::ToggleOrders } else { Action::None };
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('p' | 'P')) {
+            return if key.kind == KeyEventKind::Press { Action::ToggleDock } else { Action::None };
         }
         if self.form_takes(key) {
             return if self.burst_break { Action::None } else { Action::Form(key) };

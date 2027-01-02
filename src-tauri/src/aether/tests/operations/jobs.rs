@@ -468,9 +468,29 @@ fn a_check_that_ends_in_time_answers_its_own_call() {
     assert!(told.starts_with("Comando: verify.quick (node check.mjs) (") && told.contains("\nverificado: verify.quick (node check.mjs)\n") && told.ends_with("\ntodo bien"), "{told}");
     let told = gives(&r, CHECK, declares(&repo, "console.log('roto'); process.exit(3);"));
     assert!(told.starts_with("failed: Comando: verify.quick (node check.mjs) (") && told.contains("\nverificación fallida: ") && told.ends_with("\nroto"), "{told}");
-    let shown = console.try_iter().collect::<Vec<_>>();
+    let mut shown = Vec::new();
+    until("both check activities never ended", || {
+        shown.extend(console.try_iter());
+        shown.iter().filter(|message| matches!(message, ConsoleMessage::Activity { update, .. } if update.tool == CHECK && update.duration.is_some())).count() == 2
+    });
     assert_eq!(shown.iter().filter(|message| matches!(message, ConsoleMessage::Check { .. })).count(), 2);
     assert!(!shown.iter().any(|message| matches!(message, ConsoleMessage::BackgroundSay(_))) && !r.aether.wake_due());
+    let folder_name = repo.repo.file_name().unwrap().to_string_lossy().into_owned();
+    let expected_label = format!("verify.quick · {folder_name}");
+    let mut ended: Vec<_> = shown.iter().filter_map(|message| match message {
+        ConsoleMessage::Activity { update, .. } if update.tool == CHECK && update.duration.is_some() => Some(update),
+        _ => None,
+    }).collect();
+    ended.sort_by_key(|u| u.id);
+    assert_eq!(ended.len(), 2, "{ended:#?}");
+    assert!(ended.iter().all(|u| u.label == expected_label && u.facts.told), "{ended:#?}");
+    assert_eq!(
+        ended.iter().map(|u| (u.phase, u.facts.code)).collect::<Vec<_>>(),
+        [
+            (crate::aether::activity::Phase::Ended(crate::aether::activity::Outcome::Succeeded), Some(0)),
+            (crate::aether::activity::Phase::Ended(crate::aether::activity::Outcome::Failed), Some(3)),
+        ]
+    );
     assert_eq!(rows(&r, "aether_run"), [("ok".to_owned(), false), ("failed".to_owned(), false)]);
 }
 

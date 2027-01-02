@@ -19,6 +19,12 @@ const TITLE_LEAST: usize = 14;
 /// Whether `tool` leaves things running on purpose: those are seen from their first moment.
 pub(super) fn leaves_running(tool: &str) -> bool { matches!(tool, "project_process" | "cloud_machine" | "wait_for") }
 
+/// Whether `job` is pinned in the dock from its first moment instead of waiting for `SEEN`:
+/// tools that leave things running on purpose, plus any tracked process (`p1`, `p2`…) that already has a live job ID.
+pub(super) fn pins_immediately(job: &Update) -> bool {
+    leaves_running(job.tool) || !job.facts.job.is_empty()
+}
+
 /// How an action stands: its mark, its word and the ink of both.
 pub(super) fn stands(job: &Update) -> (&'static str, &'static str, Color) {
     match job.phase {
@@ -362,5 +368,14 @@ pub(super) mod tests {
         assert_eq!((rows(&log), super::super::user_fold_spots(&log, 80).len()), (4, 4));
         assert!(log.toggle_user_fold(0));
         assert_eq!(rows(&log), 7);
+    }
+
+    #[test]
+    fn tracked_processes_pin_immediately_while_short_finished_runs_stay_one_line() {
+        assert!(pins_immediately(&runs(1, "run_operation", "cargo build · aether", "p1")));
+        assert!(pins_immediately(&runs(2, "run_command", "verify.quick · aether", "p2")));
+        assert!(pins_immediately(&runs(3, "project_process", "npm run dev", "p3")));
+        assert!(!pins_immediately(&runs(4, "Codex · shell", "git status", "")));
+        assert!(Row::of(over(runs(5, "run_operation", "echo ok", "p5"), Outcome::Succeeded, 325)).is_quiet());
     }
 }

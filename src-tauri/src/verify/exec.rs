@@ -345,8 +345,23 @@ impl Live {
     /// The last `most` bytes of it, not masked: for who looks often and only shows the last lines.
     pub(crate) fn recent(&self, most: usize) -> String {
         let buf = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let end = if buf.tail.is_empty() { &buf.head } else { &buf.tail };
-        String::from_utf8_lossy(&end[end.len().saturating_sub(most)..]).into_owned()
+        if buf.tail.len() >= most {
+            return String::from_utf8_lossy(&buf.tail[buf.tail.len() - most..]).into_owned();
+        }
+        if buf.tail.is_empty() {
+            return String::from_utf8_lossy(&buf.head[buf.head.len().saturating_sub(most)..]).into_owned();
+        }
+        // While nothing has been drained between `head` and `tail`, stitch the end of `head` before `tail`
+        // so crossing the `head` boundary never drops the preceding lines.
+        if (buf.head.len() + buf.tail.len()) as u64 == buf.total {
+            let need = most - buf.tail.len();
+            let head_part = &buf.head[buf.head.len().saturating_sub(need)..];
+            let mut joined = Vec::with_capacity(head_part.len() + buf.tail.len());
+            joined.extend_from_slice(head_part);
+            joined.extend_from_slice(&buf.tail);
+            return String::from_utf8_lossy(&joined).into_owned();
+        }
+        String::from_utf8_lossy(&buf.tail).into_owned()
     }
 }
 
@@ -754,5 +769,36 @@ pub fn spec_from(program: PathBuf, args: Vec<String>, ctx: &Context) -> Spec {
         host_env: ctx.host_env.clone(),
         timeout: ctx.timeout,
         forbidden: ctx.forbidden.clone(),
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn live_recent_stitches_head_and_tail_across_the_head_boundary() {
+        let live = Live::default();
+        // Fill just under LIVE_ROOM.0 (256 KiB), ending with a marker line and a split multi-byte UTF-8 char.
+        let marker = "linea previa antes del borde\n";
+        let utf8 = "á";
+        let pad_len = LIVE_ROOM.0 - marker.len() - 1;
+        live.push(&vec![b'x'; pad_len]);
+        live.push(marker.as_bytes());
+        live.push(utf8.as_bytes());
+        live.push(b" despues\n");
+        let recent = live.recent(64);
+        assert!(recent.ends_with(&format!("{marker}{utf8} despues\n")), "{recent:?}");
+        assert_eq!(live.recent(0), "");
+    }
+
+    #[test]
+    fn live_recent_does_not_stitch_stale_head_after_tail_drains() {
+        let live = Live(Arc::new(Mutex::new(Buf { room: (16, 16), ..Buf::default() })));
+        live.push(b"HEAD_0123456789\n");
+        live.push(b"middle_dropped_0123456789_abcdef_TAIL_FINAL!");
+        let recent = live.recent(64);
+        assert!(!recent.contains("HEAD_"), "stale head must not leak after drain: {recent:?}");
+        assert!(recent.ends_with("TAIL_FINAL!"), "{recent:?}");
     }
 }

@@ -14,12 +14,13 @@ Estos controles no inician una conversación con el modelo, no responden a una c
 
 ## Lo que ves mientras corre y cuando termina
 
-**Mientras corre**, cada trabajo queda fijo encima del cuadro donde escribes: qué es, dónde corre, cuánto lleva y lo último que escribió. No se mueve con la conversación.
+**Mientras corre**, cada trabajo queda fijo encima del cuadro donde escribes: qué es, dónde corre y su identificador (`PC · p1`), cuánto lleva, la flecha (`▸` / `▾`) y lo último que escribió. No se mueve con la conversación.
 
-- Un clic en él muestra sus últimas líneas y cómo detenerlo.
-- Con más de tres a la vez se resumen en una línea; un clic los muestra todos.
+- Un clic en él, o **`Ctrl+P`** desde el teclado (sin perder foco ni lo que escribes), muestra sus últimas líneas en vivo y cómo detenerlo (`/kill p1`). Si hay varios, `Ctrl+P` los recorre y los vuelve a cerrar.
+- En terminales compactas, el detalle abierto ajusta cuántas líneas de salida muestra para caber en pantalla en lugar de plegarse.
+- Con más de tres a la vez se resumen en una línea; un clic o `Ctrl+P` los muestra todos y permite abrir la salida de cualquiera.
 - Un servidor que ya responde enseña su dirección. Una espera dice qué espera.
-- Lo que dura menos de 3 segundos no llega a aparecer ahí, salvo los procesos, los trabajos en la nube y las esperas.
+- Todo proceso, comando local o comprobación con identificador (`p1`, `p2`…), además de los trabajos en la nube y las esperas, aparece ahí desde el primer momento. Las llamadas breves sin identificador siguen ocultas por debajo de 3 segundos.
 
 **Al terminar**, deja una ficha en la conversación con el resultado, el tiempo, dónde corrió y el final de su salida.
 
