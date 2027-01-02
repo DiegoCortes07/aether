@@ -1,6 +1,6 @@
 //! The provider, bridge and watchdog share the same inactivity window. Do not
 //! renew it on a poll, a retry timer, stderr noise or an untrusted keep-alive.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use super::TurnStopReason;
@@ -63,11 +63,11 @@ impl DispatchWait {
 }
 
 /// How long an acting call waits for the rest of its message: until nothing is heard of it for this long, and never
-/// longer than the cap. Shorter in the tests, which wait for it.
-const MESSAGE_QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 3 });
+/// longer than the cap. Keep well above test pauses (150ms) while avoiding multi-second stalls on single actions.
+const MESSAGE_QUIET: Duration = Duration::from_millis(800);
 const MESSAGE_CAP: Duration = Duration::from_secs(15);
 /// The same for the calls that still arrive once a question is on screen.
-const SIBLING_QUIET: Duration = Duration::from_secs(2);
+const SIBLING_QUIET: Duration = Duration::from_millis(700);
 const SIBLING_CAP: Duration = Duration::from_secs(20);
 const MESSAGE_POLL: Duration = Duration::from_millis(50);
 
@@ -118,6 +118,12 @@ impl MessageCalls {
         (state.written > 0).then_some(state.serial)
     }
 
+    /// Whether the provider already declared more calls in the current message than the bridge has received.
+    pub(crate) fn has_pending_siblings(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.received < state.written
+    }
+
     /// Holds an acting call until the model ended its message, so the question it raises finds the other calls written
     /// before the user can answer it. `stopped` ends the wait at once.
     pub(crate) fn wait_end(&self, stopped: impl Fn() -> bool) {
@@ -137,6 +143,10 @@ impl MessageCalls {
     }
 }
 
+const STOP_RUNNING: u8 = 0;
+const STOP_ASKED: u8 = 1;
+const STOP_HARD: u8 = 2;
+
 #[derive(Debug)]
 struct ClockState {
     origin: Instant,
@@ -148,6 +158,12 @@ struct ClockState {
     heard_ns_plus_one: AtomicU64,
     /// The provider ended its turn: nobody reads what a call of it still answers.
     over: AtomicBool,
+    /// Latching stop state: `STOP_RUNNING` (0) -> `STOP_ASKED` (1) on clean `ToolOutcome::Ask`,
+    /// or irreversibly -> `STOP_HARD` (2) on user Esc, idle timeout, console loss, or refusal brake.
+    stop_mode: AtomicU8,
+    /// Set by the CLI runner only after its turn-boundary cancel/interrupt drain completed cleanly,
+    /// gating whether `native_turn` may persist the session cursor on `ToolOutcome::Ask`.
+    asked_drained: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +199,8 @@ impl From<Duration> for IdleClock {
                 last_ns: AtomicU64::new(0),
                 heard_ns_plus_one: AtomicU64::new(0),
                 over: AtomicBool::new(false),
+                stop_mode: AtomicU8::new(STOP_RUNNING),
+                asked_drained: AtomicBool::new(false),
             }),
             message: Arc::default(),
         }
@@ -254,6 +272,33 @@ impl IdleClock {
 
     /// The provider ended its turn. Some leave a call of theirs halfway when they do.
     pub(crate) fn end(&self) { self.state.over.store(true, Ordering::SeqCst); }
+
+    /// Marks that `cancel` is a clean stop for a user-facing `Ask` (confirmation card / launch picker).
+    /// Uses `compare_exchange(STOP_RUNNING, STOP_ASKED)` so an irreversible `STOP_HARD` can never be overwritten.
+    pub(crate) fn mark_asked_stop(&self) -> bool {
+        self.state.stop_mode.compare_exchange(STOP_RUNNING, STOP_ASKED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// Irreversibly latches a hard stop (user Esc, timeout, console loss, refusal brake, or loop stop),
+    /// superseding any `STOP_ASKED` and preventing any racing `mark_asked_stop` from taking effect.
+    pub(crate) fn mark_hard_stop(&self) {
+        self.state.stop_mode.store(STOP_HARD, Ordering::SeqCst);
+    }
+
+    /// Whether `cancel` was raised cleanly for a user-facing `Ask` and has not been superseded by a hard stop.
+    pub(crate) fn is_asked_stop(&self) -> bool {
+        self.state.stop_mode.load(Ordering::SeqCst) == STOP_ASKED
+    }
+
+    /// Records that the CLI runner cleanly drained its interrupted turn boundary after `Ask`.
+    pub(crate) fn mark_asked_drained(&self) {
+        self.state.asked_drained.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the CLI runner confirmed a clean turn-boundary drain after `Ask`.
+    pub(crate) fn is_asked_drained(&self) -> bool {
+        self.state.asked_drained.load(Ordering::SeqCst)
+    }
 
     #[cfg(test)]
     fn last(&self) -> Instant {
@@ -424,6 +469,7 @@ impl Brake {
 }
 
 pub(super) const WARNING: &str = "[AETHER: No new evidence in three repetitions; change approach or synthesize what is verified.]";
+pub(super) const REPEAT_FAILURE_WARNING: &str = "[AETHER: This tool failed twice for the same reason; do NOT retry with guessed syntax. Report the failure and ask or explain clearly.]";
 pub(super) const CLOSE: &str = "[AETHER: No more tools. Give the user one summary of verified results, pending work and sources. Do not claim unfinished actions.]";
 
 /// A call that returns new evidence breaks the cycle, even with identical
@@ -436,6 +482,9 @@ pub(super) struct Progress {
     /// What the calls brought, and how many were made since the last one that brought something new.
     found: std::collections::HashSet<(u64, u64)>,
     stale: usize,
+    /// Consecutive failures/refusals of the same mutating/action tool `(tool_name, failure_bucket, count)`,
+    /// catching retry loops where the model tweaks command arguments slightly on every attempt.
+    consecutive_failure: Option<(String, &'static str, usize)>,
 }
 
 fn fingerprint(value: impl std::hash::Hash) -> u64 {
@@ -488,6 +537,51 @@ impl Progress {
             }
         }
         false
+    }
+
+    /// Coarse classification of a failure or local refusal so retries with tweaked arguments
+    /// (e.g. `run_operation` syntax/flag guesses) still group into the same failure bucket.
+    pub(super) fn failure_bucket(text: &str) -> &'static str {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("refused: ") {
+            if rest.starts_with("[arguments]") { return "arguments"; }
+            if rest.starts_with("[permission]") { return "permission"; }
+            if rest.starts_with("[access]") { return "access"; }
+            if rest.starts_with("[state]") { return "state"; }
+            if rest.starts_with("[safety]") { return "safety"; }
+            return "refused";
+        }
+        if trimmed.starts_with(r#"{"state":"refused""#) { return "refused"; }
+        "failed"
+    }
+
+    /// Tracks consecutive failures/refusals of a mutating/command tool even across changed arguments.
+    /// Returns:
+    /// - `None` on success (clears streak) or first failure,
+    /// - `Some(false)` on the 2nd consecutive failure in the same `(tool, bucket)` (injects warning),
+    /// - `Some(true)` on the 3rd consecutive failure of the same tool (trips `Brake::Loop`).
+    pub(super) fn observe_action_failure(&mut self, tool: &str, text: &str, is_failure: bool) -> Option<bool> {
+        if !is_failure {
+            self.consecutive_failure = None;
+            return None;
+        }
+        let bucket = Self::failure_bucket(text);
+        match self.consecutive_failure.as_mut() {
+            Some((prev_tool, prev_bucket, count)) if prev_tool == tool => {
+                *count += 1;
+                let same_bucket = *prev_bucket == bucket;
+                *prev_bucket = bucket;
+                if *count >= 3 {
+                    self.closing = Some(Brake::Loop);
+                    return Some(true);
+                }
+                same_bucket.then_some(false)
+            }
+            _ => {
+                self.consecutive_failure = Some((tool.to_owned(), bucket, 1));
+                None
+            }
+        }
     }
 }
 
@@ -594,6 +688,22 @@ mod clock_tests {
         assert!(!idle.expired());
         assert!(idle.heard().is_some());
     }
+
+    #[test]
+    fn idle_clock_asked_stop_flag_marks_and_clears_for_hard_cancel() {
+        let idle = IdleClock::from(Duration::from_secs(30));
+        assert!(!idle.is_asked_stop());
+        assert!(!idle.is_asked_drained());
+        assert!(idle.mark_asked_stop());
+        assert!(idle.is_asked_stop());
+        assert!(idle.clone().is_asked_stop(), "shared across clones");
+        idle.mark_asked_drained();
+        assert!(idle.is_asked_drained());
+        idle.mark_hard_stop();
+        assert!(!idle.is_asked_stop(), "hard stop supersedes asked_stop");
+        assert!(!idle.mark_asked_stop(), "hard stop is irreversible against racing mark_asked_stop");
+        assert!(!idle.is_asked_stop());
+    }
 }
 
 #[cfg(test)]
@@ -684,6 +794,24 @@ mod refusal_tests {
         wait.mission_result(true, later);
         assert!(wait.since.is_some());
         assert_eq!(wait.closed, None);
+    }
+
+    #[test]
+    fn progress_action_failure_warns_on_second_and_closes_loop_on_third_across_changed_args() {
+        let mut progress = Progress::default();
+        // 1st failure: no warning yet.
+        assert_eq!(progress.observe_action_failure("run_operation", "refused: [arguments] bad flag", true), None);
+        assert_eq!(progress.closing, None);
+        // 2nd consecutive failure in same bucket (even with different args): warns.
+        assert_eq!(progress.observe_action_failure("run_operation", "refused: [arguments] other flag", true), Some(false));
+        assert_eq!(progress.closing, None);
+        // A successful call resets the consecutive failure streak cleanly.
+        assert_eq!(progress.observe_action_failure("run_operation", "terminó bien en 12ms", false), None);
+        assert_eq!(progress.observe_action_failure("run_operation", "terminó con código 1 en 10ms", true), None);
+        assert_eq!(progress.observe_action_failure("run_operation", "terminó con código 2 en 11ms", true), Some(false));
+        // 3rd consecutive failure of the same tool trips Brake::Loop.
+        assert_eq!(progress.observe_action_failure("run_operation", "terminó con código 127 en 9ms", true), Some(true));
+        assert_eq!(progress.closing, Some(Brake::Loop));
     }
 }
 

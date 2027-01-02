@@ -7,6 +7,7 @@
 //! `--allowedTools mcp__aether` carry the isolation, and anything that is not an AETHER tool fails closed.
 //!
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
+use crate::aether::latency::NativeTiming;
 use crate::aether::mcp_rpc::{ToolHost, ToolResult, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::aether::turn_progress::MessageCalls;
@@ -645,6 +646,14 @@ fn shared_file(workspace: &Path, text: &str) -> Option<PathBuf> {
 
 /// Small 2-slot LRU pool for live multi-turn `claude -p --input-format stream-json` workers.
 const CLAUDE_WARM_SLOTS: usize = 2;
+/// Bounded drain window after interrupting a Claude Code stream-json turn on `ToolOutcome::Ask`.
+const ASKED_DRAIN_CAP: Duration = Duration::from_millis(800);
+
+/// Whether `mcp_config` is the lightweight placeholder emitted when `uses_persistent_bridge()` is true.
+fn is_persistent_placeholder(config: &Value) -> bool {
+    let Some(args) = config["mcpServers"]["aether"]["args"].as_array() else { return false };
+    args.windows(2).any(|w| w[0] == "--pipe" && w[1] == "persistent")
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct ClaudeWarmKey {
@@ -1163,6 +1172,7 @@ impl ClaudeNativeRunner {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_on_warm_worker(
         &self,
         worker: &mut ClaudeWarmWorker,
@@ -1176,11 +1186,17 @@ impl ClaudeNativeRunner {
         turn_host: Arc<dyn ToolHost + Send + Sync>,
         console_access: Option<Arc<crate::aether::native_console::Access>>,
         received_any: &mut bool,
+        asked_drained: &mut bool,
+        clock: &mut TurnClock,
     ) -> Result<NativeAnswer, AssistantError> {
         let _turn_guard = worker.bridge.attach(turn_host);
         let _console_guard = worker.console_slot.attach(console_access);
         worker.child.write_line(message_line.as_bytes())
             .map_err(|_| disconnected("Claude Code terminó con un error"))?;
+        clock.sent();
+        if active_reuse {
+            clock.acknowledged();
+        }
         let mut stream = if active_reuse {
             Stream::new_reused(req.max_turns, model)
         } else {
@@ -1197,11 +1213,20 @@ impl ClaudeNativeRunner {
             session,
             &worker.console_slot,
             received_any,
+            asked_drained,
+            clock,
         );
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
         worker.denied_native = std::mem::take(&mut stream.denied_native);
-        if result.is_ok() {
+        if result.is_ok() || *asked_drained {
+            if active_reuse {
+                if let Some(sid) = worker.active_session_id.as_deref() {
+                    if let Some(s) = session.filter(|s| s.console.is_none() || s.console_resumable) {
+                        s.observe(sid);
+                    }
+                }
+            }
             worker.init_verified = stream.checked;
             worker.turns += 1;
             if let Some(id) = session.and_then(|s| s.observed()).filter(|id| strict_session_uuid(id)) {
@@ -1211,6 +1236,7 @@ impl ClaudeNativeRunner {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_pooled_turn(
         &self,
         req: &NativeRequest<'_>,
@@ -1227,6 +1253,7 @@ impl ClaudeNativeRunner {
         bridge_exe: &Path,
         turn_host: Arc<dyn ToolHost + Send + Sync>,
         listed: Option<Arc<AtomicBool>>,
+        clock: &mut TurnClock,
     ) -> Result<NativeAnswer, AssistantError> {
         let key = ClaudeWarmKey {
             program: self.program.clone(),
@@ -1253,6 +1280,7 @@ impl ClaudeNativeRunner {
                 turn_host.clone()
             };
             let mut received_any = false;
+            let mut asked_drained = false;
             let outcome = self.execute_on_warm_worker(
                 &mut worker,
                 active_reuse,
@@ -1265,6 +1293,8 @@ impl ClaudeNativeRunner {
                 slot_host,
                 console_access.clone(),
                 &mut received_any,
+                &mut asked_drained,
+                clock,
             );
             match outcome {
                 Ok(answer) => {
@@ -1298,12 +1328,29 @@ impl ClaudeNativeRunner {
                     // Parked worker exited before emitting any frame (e.g. idle exit or 1-turn script).
                     // Drop it cleanly and transparently respawn once on the cold path.
                     drop(worker);
+                    clock.reset_attempt();
                     if let (Some(flag), Some(prev)) = (&listed, prev_listed) {
                         flag.store(prev, Ordering::SeqCst);
                     }
                 }
                 Err(err) => {
-                    drop(worker);
+                    if let Some(flag) = &listed {
+                        if worker.bridge.slot().listed_ever() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let graceful_ask = asked_drained && cancel.load(Ordering::SeqCst) && req.idle.is_asked_stop();
+                    let keep = graceful_ask
+                        && worker.init_verified
+                        && worker.active_session_id.is_some()
+                        && worker.turns < WARM_MAX_SESSIONS
+                        && worker.bridge.slot().in_flight() == 0
+                        && worker.child.is_alive();
+                    if keep {
+                        park_claude_warm_worker(worker);
+                    } else {
+                        drop(worker);
+                    }
                     return Err(err);
                 }
             }
@@ -1322,6 +1369,7 @@ impl ClaudeNativeRunner {
             system_path,
         )?;
         let mut received_any = false;
+        let mut asked_drained = false;
         let outcome = self.execute_on_warm_worker(
             &mut worker,
             false,
@@ -1334,6 +1382,8 @@ impl ClaudeNativeRunner {
             turn_host,
             console_access,
             &mut received_any,
+            &mut asked_drained,
+            clock,
         );
         match outcome {
             Ok(answer) => {
@@ -1351,13 +1401,24 @@ impl ClaudeNativeRunner {
                 Ok(answer)
             }
             Err(err) => {
-                drop(worker);
+                let graceful_ask = asked_drained && cancel.load(Ordering::SeqCst) && req.idle.is_asked_stop();
+                let keep = graceful_ask
+                    && worker.init_verified
+                    && worker.active_session_id.is_some()
+                    && worker.turns < WARM_MAX_SESSIONS
+                    && worker.bridge.slot().in_flight() == 0
+                    && worker.child.is_alive();
+                if keep {
+                    park_claude_warm_worker(worker);
+                } else {
+                    drop(worker);
+                }
                 Err(err)
             }
         }
     }
 
-    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut TurnClock) -> Result<NativeAnswer, AssistantError> {
         let turn_host = self.attached_host.lock().unwrap_or_else(|e| e.into_inner()).take();
         let listed = self.listed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
@@ -1390,6 +1451,7 @@ impl ClaudeNativeRunner {
             None
         };
 
+        let mut cold_host = None;
         if self.pooled {
             if let (Some(host), Some(bridge_exe)) = (turn_host, bridge_exe_from_config(&req.mcp_config)) {
                 if let Some(chat_session) = session.filter(|s| s.console.is_none() || s.console_resumable) {
@@ -1408,6 +1470,7 @@ impl ClaudeNativeRunner {
                         &bridge_exe,
                         host,
                         listed,
+                        clock,
                     );
                 } else if session.is_none() {
                     // Never reuse an already-used Claude worker across unrelated `session: None` turns,
@@ -1416,7 +1479,7 @@ impl ClaudeNativeRunner {
                         program: self.program.clone(),
                         prefix: self.prefix.clone(),
                         workspace: self.workspace.clone(),
-                        bridge_exe,
+                        bridge_exe: bridge_exe.clone(),
                         model: model.to_owned(),
                         effort: effort.map(str::to_owned),
                         system_hash: fnv1a_64(req.system.as_bytes()),
@@ -1427,6 +1490,7 @@ impl ClaudeNativeRunner {
                         take_claude_warm_worker(&standby_key, None, host.as_ref(), listed.as_ref())
                     {
                         let mut received_any = false;
+                        let mut asked_drained = false;
                         let outcome = self.execute_on_warm_worker(
                             &mut worker,
                             false,
@@ -1436,9 +1500,11 @@ impl ClaudeNativeRunner {
                             None,
                             model,
                             &message_line,
-                            host,
+                            host.clone(),
                             None,
                             &mut received_any,
+                            &mut asked_drained,
+                            clock,
                         );
                         match outcome {
                             Ok(answer) => {
@@ -1460,6 +1526,7 @@ impl ClaudeNativeRunner {
                                     && worker.bridge.slot().in_flight() == 0 =>
                             {
                                 drop(worker);
+                                clock.reset_attempt();
                             }
                             Err(err) => {
                                 drop(worker);
@@ -1467,6 +1534,9 @@ impl ClaudeNativeRunner {
                             }
                         }
                     }
+                    cold_host = Some((host, bridge_exe));
+                } else {
+                    cold_host = Some((host, bridge_exe));
                 }
             }
             if std::env::var_os("AETHER_PERF_PROVIDER").is_some() {
@@ -1474,8 +1544,25 @@ impl ClaudeNativeRunner {
             }
         }
 
+        // If `uses_persistent_bridge()` omitted a per-turn bridge and we fell back to a cold one-shot
+        // child (e.g. `session: None` with no standby, or non-resumable console), host it on a local
+        // `PersistentBridge` declared first so it outlives both `config` and `child`.
+        let local_bridge = if is_persistent_placeholder(&req.mcp_config) {
+            let (host, bridge_exe) = cold_host.ok_or_else(|| provider("Radar no pudo preparar el puente MCP para Claude Code"))?;
+            let bridge = PersistentBridge::start().map_err(|_| provider("Radar no pudo abrir el puente MCP para Claude Code"))?;
+            let cfg_json = bridge.mcp_config(&bridge_exe).to_string();
+            Some((bridge, host, cfg_json))
+        } else {
+            None
+        };
+        let _local_turn_guard = local_bridge.as_ref().map(|(b, h, _)| b.attach(h.clone()));
+        let fallback_config_json = local_bridge.is_none().then(|| req.mcp_config.to_string());
+        let config_bytes = match &local_bridge {
+            Some((_, _, cfg)) => cfg.as_bytes(),
+            None => fallback_config_json.as_deref().unwrap_or_default().as_bytes(),
+        };
         // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
-        let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())
+        let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), config_bytes)
             .map_err(|_| provider("Radar no pudo preparar la configuración de herramientas para Claude Code"))?;
         let command = match session {
             Some(_) => self.command_with_console(
@@ -1498,17 +1585,25 @@ impl ClaudeNativeRunner {
         let _console_guard = console_slot.attach(console_arc);
         // One user message; stdin stays open until the result (the CLI waits for more input), then dropping the child ends it.
         child.write_line(message_line.as_bytes()).map_err(|_| disconnected("Claude Code terminó con un error"))?;
+        clock.sent();
         let mut stream = Stream::new(req.max_turns, model);
         stream.message = req.idle.message.clone();
         let mut received_any = false;
-        let result = Self::drive_with_console(&mut child, &mut stream, req, cancel, on_text, session, &console_slot, &mut received_any);
+        let mut asked_drained = false;
+        let result = Self::drive_with_console(&mut child, &mut stream, req, cancel, on_text, session, &console_slot, &mut received_any, &mut asked_drained, clock);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
         drop(child);
+        if let (Some(flag), Some((bridge, _, _))) = (&listed, &local_bridge) {
+            if bridge.slot().listed_ever() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         result
     }
 
     /// Reads the CLI's stdout until the answer, a failure, cancellation, or an idle timeout.
+    #[allow(clippy::too_many_arguments)]
     fn drive_with_console(
         child: &mut PersistentChild,
         stream: &mut Stream,
@@ -1518,24 +1613,90 @@ impl ClaudeNativeRunner {
         session: Option<&NativeSession>,
         console_slot: &ConsoleSlot,
         received_any: &mut bool,
+        asked_drained: &mut bool,
+        clock: &mut TurnClock,
     ) -> Result<NativeAnswer, AssistantError> {
         let mut command_traces: HashMap<String, crate::aether::activity::Trace> = HashMap::new();
+        let mut asked_drain_deadline: Option<Instant> = None;
         loop {
-            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+            if let Some(deadline) = asked_drain_deadline {
+                if !req.idle.is_asked_stop() {
+                    return Err(AssistantError::new("cancelled", "cancelado"));
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(AssistantError::new("cancelled", "cancelado"));
+                }
+                match child.recv_line(left.min(POLL)) {
+                    Ok(line) => {
+                        *received_any = true;
+                        let mut trimmed = line.as_slice();
+                        while let [rest @ .., b'\n' | b'\r'] = trimmed { trimmed = rest; }
+                        if trimmed.len() > MAX_LINE {
+                            return Err(AssistantError::new("cancelled", "cancelado"));
+                        }
+                        let Ok(value) = serde_json::from_slice::<Value>(trimmed) else { continue };
+                        if let Some(s) = session.filter(|s| s.console.is_none() || s.console_resumable) {
+                            if value["type"] == "result" || (value["type"] == "system" && value["subtype"] == "init") {
+                                if let Some(id) = value["session_id"].as_str().filter(|id| strict_session_uuid(id)) {
+                                    s.observe(id);
+                                }
+                            }
+                        }
+                        match value["type"].as_str() {
+                            Some("control_request") => return Err(AssistantError::new("cancelled", "cancelado")),
+                            Some("result") => {
+                                if stream.checked && stream.pending_native.is_empty() && stream.approved_native.is_empty() && req.idle.is_asked_stop() {
+                                    *asked_drained = true;
+                                    req.idle.mark_asked_drained();
+                                }
+                                return Err(AssistantError::new("cancelled", "cancelado"));
+                            }
+                            Some("user") => {
+                                let _ = stream.user(&value, console_slot.current().is_some());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err(AssistantError::new("cancelled", "cancelado")),
+                }
+                continue;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                if req.idle.is_asked_stop() && stream.checked && stream.pending_native.is_empty() && stream.approved_native.is_empty() {
+                    let interrupt = serde_json::json!({
+                        "type": "control_request",
+                        "request_id": "aether-ask-interrupt",
+                        "request": { "subtype": "interrupt" }
+                    });
+                    if child.write_line(interrupt.to_string().as_bytes()).is_ok() {
+                        asked_drain_deadline = Some(Instant::now() + ASKED_DRAIN_CAP);
+                        continue;
+                    }
+                }
+                return Err(AssistantError::new("cancelled", "cancelado"));
+            }
             let left = req.idle.remaining();
             if left.is_zero() { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
             match child.recv_line(left.min(POLL)) {
                 Ok(line) => {
                     *received_any = true;
                     let before = stream.turns.len() + stream.anonymous as usize;
-                    match stream.feed_chat_with_console(&line, session, console_slot) {
+                    let event = stream.feed_chat_with_console(&line, session, console_slot);
+                    if let Some(s) = session {
+                        if s.resume.is_some() && s.observed() == s.resume {
+                            clock.acknowledged();
+                        }
+                    }
+                    match event {
                         Event::Ignore => {}
                         Event::Progress => {
                             req.idle.pulse();
                             let round = stream.turns.len() + stream.anonymous as usize;
                             if round > before { (req.on_step)(round as u32); }
                         }
-                        Event::Text(text) => { req.idle.pulse(); on_text(&text); }
+                        Event::Text(text) => { req.idle.pulse(); clock.text(&text); on_text(&text); }
                         Event::Permission(permission) => {
                             let Some(access) = console_slot.current() else { return Err(tool_use()) };
                             if let Verdict::Deny(why) = authorize_native_permission(&access, &permission, cancel)? {
@@ -1594,7 +1755,7 @@ impl ClaudeNativeRunner {
                             }
                             req.idle.pulse();
                         }
-                        Event::Done(answer) => return Ok(answer),
+                        Event::Done(answer) => { clock.text(&answer.text); return Ok(answer); }
                         Event::Fail(error) => return Err(error),
                     }
                 }
@@ -1605,7 +1766,48 @@ impl ClaudeNativeRunner {
     }
 }
 
+struct TurnClock {
+    start: Instant,
+    sample: NativeTiming,
+}
+
+impl TurnClock {
+    fn start(resumed: bool) -> Self {
+        Self { start: Instant::now(), sample: NativeTiming { resumed, ..NativeTiming::default() } }
+    }
+
+    fn elapsed(&self) -> u64 { self.start.elapsed().as_micros() as u64 }
+
+    fn sent(&mut self) { self.sample.setup_us = Some(self.elapsed()); }
+
+    fn reset_attempt(&mut self) {
+        self.sample.setup_us = None;
+        self.sample.resume_us = None;
+        self.sample.first_text_us = None;
+    }
+
+    fn acknowledged(&mut self) {
+        if self.sample.resume_us.is_none() {
+            self.sample.resume_us = self.sample.setup_us.map(|sent| self.elapsed().saturating_sub(sent));
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.sample.first_text_us.is_none() && !text.trim().is_empty() {
+            self.sample.first_text_us = Some(self.elapsed());
+        }
+    }
+
+    fn finish(mut self, failed: bool) -> NativeTiming {
+        self.sample.failed = failed;
+        self.sample.total_us = self.elapsed();
+        self.sample
+    }
+}
+
 impl NativeRunner for ClaudeNativeRunner {
+    fn uses_persistent_bridge(&self) -> bool { self.pooled }
+
     fn watch_listing(&self, listed: &Arc<AtomicBool>) {
         *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone());
     }
@@ -1615,11 +1817,20 @@ impl NativeRunner for ClaudeNativeRunner {
     }
 
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
-        self.run_turn(req, cancel, on_text, None)
+        self.run_turn(req, cancel, on_text, None, &mut TurnClock::start(false))
     }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
-        self.run_turn(req, cancel, on_text, Some(session))
+        let can_resume = session.console.is_none() || session.console_resumable;
+        let mut clock = TurnClock::start(session.resume.is_some() && can_resume);
+        let result = self.run_turn(req, cancel, on_text, Some(session), &mut clock);
+        if let Ok(ref answer) = result {
+            clock.text(&answer.text);
+        }
+        let mut timing = clock.finish(result.is_err());
+        if session.observed().is_none() { timing.resume_us = None; }
+        *session.timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(timing);
+        result
     }
 }
 

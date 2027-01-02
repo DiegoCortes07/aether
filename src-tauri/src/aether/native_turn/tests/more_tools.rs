@@ -143,3 +143,38 @@ fn a_call_through_it_is_the_same_call_with_the_same_gate() {
     let started: Vec<String> = r.events().into_iter().filter_map(|e| match e { AetherEvent::ToolStart { tool, .. } => Some(tool), _ => None }).collect();
     assert_eq!(started, ["hidden_agents"], "the chat and the audit see the tool, not the way to it");
 }
+
+#[test]
+fn focus_launch_hides_recommend_agent_and_suggest_replies_when_picker_is_active() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let before = mcp.names();
+        for name in ["dispatch_mission", "start_agent", "more_tools", "ask_user"] {
+            assert!(before.iter().any(|n| n == name), "{name}: {before:?}");
+        }
+        assert!(!before.iter().any(|n| n == "recommend_agent"), "picker-active Focus::Launch must omit recommend_agent: {before:?}");
+        assert!(!before.iter().any(|n| n == "suggest_replies"), "Focus::Launch must omit suggest_replies: {before:?}");
+        answer("¿Qué tarea quieres que haga el agente?")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.enable_launch_selection();
+    r.aether.say("puedes enviar otro agente, encargado solo de probar aether").unwrap();
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains("Round 1") && prompt.contains("dispatch_mission") && prompt.contains("handoff"), "{prompt}");
+}
+
+#[test]
+fn more_tools_accepts_english_group_aliases_and_unwraps_opaque_args() {
+    let r = rig(true);
+    let fake = Fake::new(|mcp, _, _| {
+        for (alias, canonical) in [("worktrees", "integracion"), ("cloud", "nube"), ("missions", "misiones")] {
+            let (text, failed) = group(mcp, alias);
+            assert!(!failed && text.contains(&format!("Grupo «{canonical}» encendido")), "{alias}: {text}");
+        }
+        let (text1, failed1) = mcp.call("more_tools", json!({"call": {"tool": "hidden_agents", "args": {"_opaque": "{}"}}}));
+        assert!(!failed1, "string _opaque must unwrap cleanly: {text1}");
+        let (text2, failed2) = mcp.call("more_tools", json!({"call": {"tool": "hidden_agents", "args": {"_opaque": {}}}}));
+        assert!(!failed2, "object _opaque must unwrap cleanly: {text2}");
+        answer("listo")
+    });
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+}

@@ -56,6 +56,9 @@ const STALE_AGE: Duration = Duration::from_secs(600);
 const WARM_TOOL_TIMEOUT_SECS: u64 = 600;
 /// Maximum wait for background prewarm `initialize` before giving up silently.
 const PREWARM_INIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounded wait after sending `turn/interrupt` on a clean `ToolOutcome::Ask` stop so the
+/// warm `app-server` finishes emitting `turn/completed` before re-parking.
+const ASKED_DRAIN_CAP: Duration = Duration::from_millis(800);
 /// Read-only files copied verbatim from the user's `CODEX_HOME` (never `config.toml`, `AGENTS.md`, hooks, or rules).
 const AUTH_AND_CACHE_FILES: &[&str] = &[
     "auth.json",
@@ -431,8 +434,10 @@ struct CodexWarmKey {
 struct AppServerRpc {
     child: PersistentChild,
     next_id: u64,
-    /// Active thread IDs resident in this `app-server`'s RAM (same-thread fast path).
-    live_threads: HashSet<String>,
+    /// Active thread IDs resident in this `app-server`'s RAM (same-thread fast path),
+    /// mapped to the last explicit reasoning effort sent on that thread so a later turn
+    /// omitting `effort` (e.g. a `deep` turn after a routine `low` turn) restores the default.
+    live_threads: HashMap<String, Option<String>>,
 }
 
 impl AppServerRpc {
@@ -633,7 +638,7 @@ fn take_warm_worker(
             if let Some(idx) = guard.iter().rposition(|w| {
                 w.key == *key
                     && !w.prewarmed
-                    && w.rpc.live_threads.contains(tid)
+                    && w.rpc.live_threads.contains_key(tid)
                     && w.bridge.slot().listed_ever()
                     && w.bridge.reach().authenticated()
                     && !current_sig.is_empty()
@@ -650,7 +655,7 @@ fn take_warm_worker(
                 if let Some(idx) = guard.iter().rposition(|w| {
                     w.key == *key
                         && !w.prewarmed
-                        && w.rpc.live_threads.contains(tid)
+                        && w.rpc.live_threads.contains_key(tid)
                         && w.bridge.slot().listed_ever()
                         && w.bridge.reach().authenticated()
                 }) {
@@ -961,6 +966,7 @@ struct TurnState {
     native_commands: HashSet<String>,
     native_command_count: u64,
     thread_totals: Option<Usage>,
+    turn_completed: bool,
     #[cfg(test)]
     seen: Vec<String>,
 }
@@ -984,6 +990,7 @@ impl TurnState {
             native_commands: HashSet::new(),
             native_command_count: 0,
             thread_totals: None,
+            turn_completed: false,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -1369,12 +1376,22 @@ fn process_turn_message(
             return Ok(None);
         }
         return match params["turn"]["status"].as_str() {
-            Some("completed") => state.finish_completed().map(Some),
-            Some("interrupted") => Err(if cancel.load(Ordering::SeqCst) {
-                AssistantError::new("cancelled", "cancelado")
-            } else {
-                provider("Codex interrumpió el turno")
-            }),
+            Some("completed") => {
+                if !state.errored {
+                    state.turn_completed = true;
+                }
+                state.finish_completed().map(Some)
+            }
+            Some("interrupted") => {
+                if !state.errored {
+                    state.turn_completed = true;
+                }
+                Err(if cancel.load(Ordering::SeqCst) {
+                    AssistantError::new("cancelled", "cancelado")
+                } else {
+                    provider("Codex interrumpió el turno")
+                })
+            }
             Some("failed") => Err(rpc_error(&params["turn"]["error"])),
             _ => Err(provider("Codex terminó sin completar el turno")),
         };
@@ -1426,6 +1443,59 @@ fn process_turn_message(
         }
         other if is_harmless_lifecycle_notification(other) => Ok(None),
         _ => Err(tool_use()),
+    }
+}
+
+/// Briefly drains notifications after `turn/interrupt` on a clean `ToolOutcome::Ask` stop so
+/// the `app-server` stdio stream is back at a synchronized turn boundary before re-parking.
+/// Fails closed (returns `false`, evicting the worker) on timeout, disconnect, Esc, or server request.
+fn drain_interrupted_turn(
+    rpc: &mut AppServerRpc,
+    thread_id: &str,
+    turn_id: &str,
+    req: &NativeRequest<'_>,
+) -> bool {
+    let deadline = Instant::now() + ASKED_DRAIN_CAP;
+    loop {
+        if !req.idle.is_asked_stop() {
+            return false;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if left.is_zero() {
+            return false;
+        }
+        match rpc.child.recv_line(left.min(POLL)) {
+            Ok(raw) => {
+                let raw = strip_eol(&raw);
+                if raw.len() > MAX_LINE {
+                    return false;
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(raw) else {
+                    continue;
+                };
+                // Fail closed if the server asks for any approval/action during drain.
+                if let (Some(req_id), Some(method)) = (msg.get("id"), msg.get("method").and_then(Value::as_str)) {
+                    let reply = if matches!(method, "item/commandExecution/requestApproval" | "item/fileChange/requestApproval") {
+                        json!({ "id": req_id, "result": { "decision": "decline" } })
+                    } else {
+                        json!({ "id": req_id, "error": { "code": -32601, "message": "declined" } })
+                    };
+                    let _ = rpc.send_raw(&reply);
+                    return false;
+                }
+                if msg.get("method").and_then(Value::as_str) == Some("turn/completed") {
+                    let params = &msg["params"];
+                    let thread_ok = params.get("threadId").and_then(Value::as_str).is_none_or(|t| t == thread_id);
+                    if thread_ok && params["turn"]["id"].as_str() == Some(turn_id) {
+                        return matches!(params["turn"]["status"].as_str(), Some("interrupted" | "completed"));
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
     }
 }
 
@@ -1550,7 +1620,7 @@ pub(super) fn run_pooled(
                     rpc: AppServerRpc {
                         child,
                         next_id: 1,
-                        live_threads: HashSet::new(),
+                        live_threads: HashMap::new(),
                     },
                     bridge: bridge_srv,
                     console_slot: Arc::new(ConsoleSlot::new()),
@@ -1598,6 +1668,7 @@ pub(super) fn run_pooled(
     } else {
         cfg.turn_host
     };
+    let mut asked_drained = false;
     let outcome: Result<NativeAnswer, AssistantError> = {
         let _turn_guard = worker.bridge.attach(attached_host);
         let _console_guard = worker.console_slot.attach(console.cloned());
@@ -1610,7 +1681,7 @@ pub(super) fn run_pooled(
             let mut errored = false;
 
             let thread_id: String = match resume.as_deref() {
-                Some(id) if rpc.live_threads.contains(id) => {
+                Some(id) if rpc.live_threads.contains_key(id) => {
                     // Same-thread fast path: skip both `thread/start` and `thread/resume`.
                     if let Some(s) = session {
                         s.observe(id);
@@ -1630,6 +1701,9 @@ pub(super) fn run_pooled(
                     });
                     if cfg.model != DEFAULT_MODEL {
                         params["model"] = json!(cfg.model);
+                    }
+                    if let Some(effort) = cfg.effort {
+                        params["config"] = json!({ "model_reasoning_effort": effort });
                     }
                     clock.sent();
                     let req_id = rpc
@@ -1652,7 +1726,7 @@ pub(super) fn run_pooled(
                         s.observe(id);
                     }
                     clock.acknowledged();
-                    rpc.live_threads.insert(id.to_owned());
+                    rpc.live_threads.insert(id.to_owned(), cfg.effort.map(str::to_owned));
                     id.to_owned()
                 }
                 None => {
@@ -1664,6 +1738,9 @@ pub(super) fn run_pooled(
                     });
                     if cfg.model != DEFAULT_MODEL {
                         params["model"] = json!(cfg.model);
+                    }
+                    if let Some(effort) = cfg.effort {
+                        params["config"] = json!({ "model_reasoning_effort": effort });
                     }
                     let req_id = rpc
                         .send_request("thread/start", params)
@@ -1685,7 +1762,7 @@ pub(super) fn run_pooled(
                         }
                     }
                     if !ephemeral {
-                        rpc.live_threads.insert(tid.to_owned());
+                        rpc.live_threads.insert(tid.to_owned(), cfg.effort.map(str::to_owned));
                     }
                     clock.sent();
                     tid.to_owned()
@@ -1710,8 +1787,34 @@ pub(super) fn run_pooled(
             if cfg.model != DEFAULT_MODEL {
                 turn_params["model"] = json!(cfg.model);
             }
-            if let Some(effort) = cfg.effort {
+            let had_prev_effort = rpc
+                .live_threads
+                .get(&thread_id)
+                .is_some_and(Option::is_some);
+            let effective_turn_effort = match cfg.effort {
+                Some(effort) => Some(effort),
+                None if had_prev_effort => {
+                    // `turn/start`'s `effort` persists on subsequent turns of the same thread;
+                    // when a later turn omits `effort` (e.g. a `deep` turn after a routine `low` turn),
+                    // explicitly restore the model's default effort instead of staying stuck at `low`.
+                    // Match `engine.rs::routine_turn_effort`: models with empty `efforts_for` (such as
+                    // `gpt-6.3-astra` or newly discovered `models_cache.json` entries) fall back to
+                    // `"medium"`, while models with declared effort lists keep strict validation.
+                    crate::assistant::models::default_effort("openai", cfg.model)
+                        .or_else(|| crate::assistant::models::find_effort("openai", cfg.model, "medium"))
+                        .or_else(|| crate::assistant::models::efforts_for("openai", cfg.model).is_empty().then_some("medium"))
+                }
+                None => None,
+            };
+            if let Some(effort) = effective_turn_effort {
                 turn_params["effort"] = json!(effort);
+            }
+            if let Some(slot) = rpc.live_threads.get_mut(&thread_id) {
+                match cfg.effort {
+                    Some(effort) => *slot = Some(effort.to_owned()),
+                    None if effective_turn_effort.is_some() => *slot = None,
+                    None => {}
+                }
             }
 
             let turn_req_id = rpc
@@ -1766,10 +1869,28 @@ pub(super) fn run_pooled(
             }
 
             let final_result = match turn_outcome {
-                Some(res) => res,
+                Some(res) => {
+                    if matches!(&res, Err(e) if e.code == "cancelled")
+                        && !state.errored
+                        && state.turn_completed
+                        && cancel.load(Ordering::SeqCst)
+                        && req.idle.is_asked_stop()
+                        && state.native_commands.is_empty()
+                    {
+                        asked_drained = true;
+                        req.idle.mark_asked_drained();
+                    }
+                    res
+                }
                 None => loop {
                     if cancel.load(Ordering::SeqCst) {
                         rpc.interrupt(&thread_id, &turn_id);
+                        if !state.errored && req.idle.is_asked_stop() && state.native_commands.is_empty() {
+                            asked_drained = drain_interrupted_turn(rpc, &thread_id, &turn_id, req);
+                            if asked_drained {
+                                req.idle.mark_asked_drained();
+                            }
+                        }
                         break Err(AssistantError::new("cancelled", "cancelado"));
                     }
                     let left = req.idle.remaining();
@@ -1802,7 +1923,18 @@ pub(super) fn run_pooled(
                                 Ok(Some(ans)) => break Ok(ans),
                                 Ok(None) => {}
                                 Err(err) => {
-                                    rpc.interrupt(&thread_id, &turn_id);
+                                    if err.code == "cancelled"
+                                        && !state.errored
+                                        && state.turn_completed
+                                        && cancel.load(Ordering::SeqCst)
+                                        && req.idle.is_asked_stop()
+                                        && state.native_commands.is_empty()
+                                    {
+                                        asked_drained = true;
+                                        req.idle.mark_asked_drained();
+                                    } else {
+                                        rpc.interrupt(&thread_id, &turn_id);
+                                    }
                                     break Err(err);
                                 }
                             }
@@ -1817,7 +1949,7 @@ pub(super) fn run_pooled(
 
             // Unsubscribe non-resumable ephemeral threads (e.g. scoped observations / run_native)
             // so their per-thread MCP bridge relays do not accumulate on the warm app-server.
-            if ephemeral && final_result.is_ok() && !cancel.load(Ordering::SeqCst) {
+            if ephemeral && ((final_result.is_ok() && !cancel.load(Ordering::SeqCst)) || (asked_drained && req.idle.is_asked_stop())) {
                 let _ = rpc.send_request("thread/unsubscribe", json!({ "threadId": thread_id }));
             }
 
@@ -1839,8 +1971,9 @@ pub(super) fn run_pooled(
     }
     worker.prewarmed = false;
 
-    let reusable = outcome.is_ok()
-        && !cancel.load(Ordering::SeqCst)
+    let graceful_ask = cancel.load(Ordering::SeqCst) && asked_drained && req.idle.is_asked_stop();
+    let reusable = (outcome.is_ok() || graceful_ask)
+        && (!cancel.load(Ordering::SeqCst) || graceful_ask)
         && worker.sessions + 1 < WARM_MAX_SESSIONS
         && worker.rpc.child.is_alive()
         && worker.bridge.slot().in_flight() == 0
@@ -1936,7 +2069,7 @@ pub(super) fn prewarm_codex_worker_sync(
         rpc: AppServerRpc {
             child,
             next_id: 1,
-            live_threads: HashSet::new(),
+            live_threads: HashMap::new(),
         },
         bridge: bridge_srv,
         console_slot: Arc::new(ConsoleSlot::new()),

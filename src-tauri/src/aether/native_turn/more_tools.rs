@@ -31,21 +31,28 @@ impl Focus {
         None
     }
 
-    pub(super) fn shows(self, name: &str) -> bool {
-        if super::TURN_TOOLS.contains(&name) || matches!(name, "list_projects" | "project_card" | "cloud_machine"
-            | "chat_history" | "conversation_recall" | "look_at_image") { return true; }
+    pub(super) fn shows(self, name: &str, picker_active: bool) -> bool {
+        if (super::TURN_TOOLS.contains(&name) && name != super::SUGGEST_REPLIES)
+            || matches!(name, "list_projects" | "project_card" | "cloud_machine"
+                | "chat_history" | "conversation_recall" | "look_at_image") { return true; }
         match self {
-            Self::Launch => matches!(name, "recommend_agent" | "dispatch_mission" | "start_agent" | "message_agent"
-                | "batch_actions" | "mission_status" | "mission_handoff" | "add_root" | "start_order" | "dispatch_pipeline"),
+            Self::Launch => {
+                if picker_active && name == "recommend_agent" {
+                    return false;
+                }
+                matches!(name, "recommend_agent" | "dispatch_mission" | "start_agent" | "message_agent"
+                    | "batch_actions" | "mission_status" | "mission_handoff" | "add_root" | "start_order" | "dispatch_pipeline")
+            }
             Self::Command => matches!(name, "run_operation" | "project_process" | "run_command" | "stop_process"
-                | "git" | "read_file" | "list_dir" | "add_root"),
+                | "git" | "git_status" | "pc_status" | "search" | "read_file" | "list_dir" | "add_root"),
             Self::Stop => matches!(name, "agent_status" | "mission_status"),
         }
     }
 
-    pub(super) fn hint(self) -> &'static str {
+    pub(super) fn hint(self, picker_active: bool) -> &'static str {
         match self {
-            Self::Launch => "Delegate the supplied task now, not its execution or investigation here. For a mission use dispatch_mission; its picker lets the user choose agent and destination. Do not launch a second copy. Ask for a missing task.",
+            Self::Launch if picker_active => "Delegate the supplied task directly in Round 1 with dispatch_mission — do NOT call recommend_agent first; the launch picker lets the user choose agent, model, and destination. Write a rich, outcome-focused handoff (clear objective, expected final result, constraints, and grounded context) without investigating or executing the task here. Do not launch a second copy. Ask only if the task itself is missing.",
+            Self::Launch => "Delegate the supplied task now, not its execution or investigation here. For a mission use dispatch_mission with a rich, outcome-focused handoff; its picker lets the user choose agent and destination. Do not launch a second copy. Ask for a missing task.",
             Self::Command => "Use the requested guarded tool directly. Check its receipt, not Aether's implementation. Correct a failed command only when justified; never bypass a refusal or repeat a pending action.",
             Self::Stop => "For a VM job use cloud_machine. Missing job ID? First action=files with folder (local record, not status, no polling). Then action=cancel with that folder and exact ID. Ask if ambiguous. Never stop a local agent. A pending request is not a receipt.",
         }
@@ -129,13 +136,52 @@ pub(super) fn schema() -> Value {
     })
 }
 
+/// Maps Spanish canonical group names and common English aliases to a static `Group`.
+fn resolve_group(wanted: &str) -> Option<&'static Group> {
+    let canonical = match wanted {
+        "orders" | "order" => "encargos",
+        "integration" | "integrate" | "worktrees" | "worktree" => "integracion",
+        "missions" | "mission" => "misiones",
+        "hidden" => "ocultos",
+        "sessions" | "session" => "sesiones",
+        "pipelines" | "pipeline" | "chains" | "chain" => "cadenas",
+        "workbench" | "table" => "mesa",
+        "tests" | "test" | "live_test" | "live_tests" => "pruebas",
+        "cloud" | "vm" | "vms" => "nube",
+        other => other,
+    };
+    GROUPS.iter().find(|group| group.name == canonical)
+}
+
 /// The call that comes inside one of `more_tools`. It takes its place before anything looks at it: the budget, the questions
 /// that wait, the guards and the gate see only the tool it names.
 pub(super) fn inner(name: &str, args: &Value) -> Option<(String, Value)> {
     if name != NAME { return None; }
     let call = args.get("call")?;
     let tool = call["tool"].as_str().map(str::trim).filter(|tool| !tool.is_empty() && *tool != NAME)?;
-    let args = match call.get("args") { None | Some(Value::Null) => json!({}), Some(args @ Value::Object(_)) => args.clone(), Some(_) => return None };
+    let args = match call.get("args") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => {
+            // Unwrap accidental `{"_opaque": ...}` wrappers some models copy from the schema hint.
+            if map.len() == 1 {
+                if let Some(opaque) = map.get("_opaque") {
+                    match opaque {
+                        Value::Object(_) => opaque.clone(),
+                        Value::String(raw) => match serde_json::from_str::<Value>(raw.trim()) {
+                            Ok(parsed @ Value::Object(_)) => parsed,
+                            _ => Value::Object(map.clone()),
+                        },
+                        _ => Value::Object(map.clone()),
+                    }
+                } else {
+                    Value::Object(map.clone())
+                }
+            } else {
+                Value::Object(map.clone())
+            }
+        }
+        Some(_) => return None,
+    };
     Some((tool.to_owned(), args))
 }
 
@@ -211,7 +257,7 @@ impl TurnTools {
             else { reply.push_str(&format!("Grupos ocultos en este turno:\n{}\nEnciende uno con more_tools {{\"group\":\"nombre\"}}.", lines.join("\n"))); }
             return (reply, false);
         }
-        let Some(group) = GROUPS.iter().find(|group| group.name == wanted) else {
+        let Some(group) = resolve_group(&wanted) else {
             let all: Vec<&str> = GROUPS.iter().map(|group| group.name).collect();
             return refused(Because::Arguments, &format!("no hay un grupo «{}». Los que hay: {}.", super::super::clean(&wanted, 40), all.join(", ")));
         };

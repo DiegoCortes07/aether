@@ -20,6 +20,9 @@ pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
 pub(crate) const NATIVE_MAX_TOOL_CALLS: usize = MAX_STEPS * 2 - 1;
 /// Hard ceiling on non-substantive (effect-free presentation, guard-skipped, or locally refused) calls excluded from `budget_calls`.
 const MAX_FREE_OVERHEAD_CALLS: usize = 32;
+/// Maximum free overhead exemptions for repeated failures/refusals of the same mutating/action tool
+/// before subsequent retries burn substantive `budget_calls`.
+const MAX_FREE_ACTION_FAILURE_OVERHEAD: usize = 2;
 /// How often a turn looks at the stop flag and the clock while the model runs.
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
@@ -28,7 +31,7 @@ const WATCH_EVERY: Duration = Duration::from_millis(50);
 pub(crate) const NATIVE_UNAVAILABLE: &str = "native_unavailable";
 
 /// What a native turn reads when the question is how something works (`DEPTH_NOTE` says the same for the envelope, in its words).
-const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: the documents only name the parts. Call read_file and search for every part they name, where it is defined and where it is enforced; then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]\n";
+const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: use a bounded 2-step read strategy. Step 1: start from any prefetched data and run 1-3 targeted searches/headers in parallel to locate the defining files. Step 2: read the 2-4 core implementation files or symbols where the behavior is defined and enforced, then synthesize clearly with exact file:line citations and key limits. Do not exhaustively chase every transitive reference unless the user explicitly asked for a full audit.]\n";
 
 /// The prefetch data line in a native turn's words: the model has functions, so it is told to use them for what the data lacks.
 const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: call your tools for anything it does not hold.\n";
@@ -66,6 +69,59 @@ fn is_local_refusal(text: &str) -> bool {
         || text.starts_with(r#"{"state":"refused""#)
         || text.starts_with("### lookup 1 (")
             && text.trim_end().split_once('\n').is_some_and(|(_, body)| body.starts_with("refused: ") && !body.contains('\n'))
+}
+
+/// Whether an action/command tool result represents a failure or local refusal that should count
+/// toward consecutive retry-loop detection (even when `run_operation` exited non-zero with `failed == false`).
+fn is_action_failure(name: &str, text: &str, failed: bool) -> bool {
+    if failed || is_local_refusal(text) {
+        return true;
+    }
+    if matches!(name, "run_operation" | "run_command" | "project_process") {
+        let head = text.lines().next().unwrap_or("");
+        return head.contains("terminó con código ")
+            || head.contains("falló la ejecución")
+            || head.contains("no se inició")
+            || head.contains("tiempo agotado");
+    }
+    false
+}
+
+/// Whether `request` is a pure read/status/explanation question with no explicit absolute path
+/// and no execution/editing intent, so it does not need a separate console-folder warm worker.
+fn is_pure_read_or_status_turn(request: &str) -> bool {
+    let trimmed = request.trim();
+    if trimmed.is_empty() { return false; }
+    let has_explicit_abs_path = trimmed
+        .split(|c: char| c.is_whitespace() || "\"'«»`()[]{},;".contains(c))
+        .any(|token| {
+            let t = token.trim_end_matches(['.', ':']);
+            Path::new(t).is_absolute() && (!t.starts_with('/') || (t.len() > 2 && t[1..].contains('/')))
+        });
+    if has_explicit_abs_path {
+        return false;
+    }
+    let folded = super::investigation_intent::fold(trimmed);
+    const ACTION_STEMS: &[&str] = &[
+        "compil", "build", "ejecut", "corre ", "correr", "corre\t", "run ", "arregl",
+        "fix ", "edit", "crea ", "crear ", "escrib", "cambia", "modific", "borra",
+        "elimin", "instal", "commit", "push", "patch", "refactor", "actualiz", "deploy",
+        "reinici", "merge", "test", "prob", "levant", "arranc", "deten", "mata",
+        "cargo ", "npm ", "pnpm ", "pytest", "git add", "git commit", "git checkout",
+    ];
+    if ACTION_STEMS.iter().any(|stem| folded.contains(stem)) {
+        return false;
+    }
+    trimmed.starts_with('¿')
+        || trimmed.ends_with('?')
+        || [
+            "como va", "como esta", "que tal", "rendimiento", "cpu", "ram", "memoria",
+            "disco", "temperatura", "pc", "procesos", "estado", "status", "rama", "branch",
+            "agentes", "proyectos", "explica", "como funciona", "resume", "muestra", "lista",
+            "hola", "gracias",
+        ]
+        .iter()
+        .any(|cue| folded.contains(cue))
 }
 
 /// Whether `name` is an effect-free presentation tool (`ask_user` / `offer_options` / `propose_tasks` / `suggest_replies` /
@@ -247,6 +303,10 @@ pub(crate) trait NativeRunner: Send + Sync {
     /// Whether this runner requires a per-turn `mcp_bridge` pipe and secret handoff file.
     /// Direct API runners return `false` and use `attach_host` directly.
     fn needs_bridge(&self) -> bool { true }
+
+    /// Whether this runner manages its own `PersistentBridge` across turns and only needs
+    /// the `bridge_exe` path (no throwaway per-turn `SecretFile`, pipe listener, or bridge thread).
+    fn uses_persistent_bridge(&self) -> bool { false }
 
     fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
 
@@ -464,6 +524,8 @@ struct TurnTools {
     budget_calls: AtomicUsize,
     /// Non-substantive (presentation, guard-skipped, or locally refused) calls exempted from `budget_calls` so far.
     overhead_calls: AtomicUsize,
+    /// Per-tool count of failed/refused mutating action calls so retries stop receiving free overhead after 2 hits.
+    action_failure_overhead: Mutex<std::collections::HashMap<String, usize>>,
     /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
     listed: Arc<AtomicBool>,
     /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
@@ -511,7 +573,7 @@ impl TurnTools {
             }),
             json!({
                 "name": SUGGEST_REPLIES,
-                "description": format!("Sugiere hasta {} mensajes cortos (máximo {} caracteres cada uno, el más útil primero) que el usuario podría escribirte a continuación, en su voz y en su idioma (por ejemplo «Agrega pruebas para ese caso» o «¿Qué falta para cerrarlo?»). Se muestran debajo de tu respuesta final; elegir uno solo rellena el campo de mensaje del usuario, que decide si lo edita y lo envía. Úsala al terminar una respuesta cuando haya un siguiente paso natural. Nunca sugieras un «sí» ni una confirmación: eso lo escribe el usuario. Escribe siempre tu respuesta completa en tu mensaje final.", protocol::MAX_SUGGESTIONS, protocol::SUGGESTION_CHARS),
+                "description": format!("OPCIONAL: sugiere hasta {} mensajes cortos (máximo {} caracteres cada uno, el más útil primero) que el usuario podría escribirte a continuación, en su voz y en su idioma (por ejemplo «Agrega pruebas para ese caso» o «¿Qué falta para cerrarlo?»). Se muestran debajo de tu respuesta final; elegir uno solo rellena el campo de mensaje del usuario. NUNCA hagas una ronda extra de herramientas solo para llamarla cuando ya puedes responder directamente; omítela en respuestas simples, estados o despedidas, y solo inclúyela si aporta un siguiente paso útil. Nunca sugieras un «sí» ni una confirmación. Escribe siempre tu respuesta completa en tu mensaje final.", protocol::MAX_SUGGESTIONS, protocol::SUGGESTION_CHARS),
                 "inputSchema": {
                     "type": "object",
                     "properties": {"replies": {"type": "array", "items": {"type": "string", "maxLength": protocol::SUGGESTION_CHARS}, "maxItems": protocol::MAX_SUGGESTIONS, "description": "Los mensajes sugeridos, el más útil primero"}},
@@ -754,8 +816,22 @@ impl mcp_rpc::ToolHost for TurnTools {
                         Err(why) => (why, true),
                     };
                 }
-                let queued = self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !super::is_local_memory_write(name)
-                    && !is_presentation_tool(name) && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS | MORE_TOOLS);
+                // Never queue a duplicate agent launch for the same target behind a pending launch picker
+                // on a single-agent request, while still queuing distinct multi-project sibling launches.
+                fn launch_target(a: &Value) -> Option<&str> {
+                    a.get("repo").or_else(|| a.get("folder")).and_then(Value::as_str).map(str::trim)
+                }
+                let same_launch_target = launch_target(&args) == launch_target(&asked.call.args);
+                let duplicate_single_launch = super::LAUNCH_TOOLS.contains(&name)
+                    && super::LAUNCH_TOOLS.contains(&asked.call.tool.as_str())
+                    && same_launch_target
+                    && !self.expects_siblings();
+                let queued = !duplicate_single_launch
+                    && self.delegation_only.is_none()
+                    && !super::READ_ONLY_TOOLS.contains(&name)
+                    && !super::is_local_memory_write(name)
+                    && !is_presentation_tool(name)
+                    && !matches!(name, research::INTENT | research::TOOL | research::FETCH | BACKGROUND_STATUS | MORE_TOOLS);
                 if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
                 self.end_after(asked);
                 return if queued { (QUEUED_RESULT.to_owned(), false) } else { (WAITING_RESULT.to_owned(), true) };
@@ -769,12 +845,14 @@ impl mcp_rpc::ToolHost for TurnTools {
             if progress.closing.is_some() {
                 // The provider ignored the reserved answer-only step. End the
                 // run locally without dispatching or accepting another action.
+                self.idle.mark_hard_stop();
                 self.cancel.store(true, Ordering::SeqCst);
                 return (format!("not run: {}", turn_progress::CLOSE), true);
             }
             if !progress.allow(action) { return (format!("not run: {}", turn_progress::CLOSE), true); }
         }
         if !self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).begin_tool(Instant::now()) {
+            self.idle.mark_hard_stop();
             self.cancel.store(true, Ordering::SeqCst);
             return (STOPPED_RESULT.to_owned(), true);
         }
@@ -783,9 +861,27 @@ impl mcp_rpc::ToolHost for TurnTools {
         let folder = args["folder"].as_str().unwrap_or_default().to_owned();
         let (mut text, failed) = self.dispatch(name, args, &mut observation, &mut skipped);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
+            self.idle.mark_hard_stop();
             self.cancel.store(true, Ordering::SeqCst);
         }
-        let non_substantive = is_presentation_tool(name) || skipped || failed || is_local_refusal(&text);
+        let is_read_only_or_meta = super::READ_ONLY_TOOLS.contains(&name)
+            || research::is_web_tool(name)
+            || super::is_local_memory_write(name)
+            || is_presentation_tool(name)
+            || matches!(name, MORE_TOOLS | BACKGROUND_STATUS);
+        let action_failure = !is_read_only_or_meta && !skipped && is_action_failure(name, &text, failed);
+        let immutable_dispatch_refusal = name == "dispatch_mission"
+            && super::autonomy_tools::is_immutable_request_refusal(&text);
+        let action_overhead_allowed = if action_failure {
+            let mut counts = self.action_failure_overhead.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = counts.entry(name.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry <= MAX_FREE_ACTION_FAILURE_OVERHEAD
+        } else {
+            true
+        };
+        let non_substantive = (is_presentation_tool(name) || skipped || failed || is_local_refusal(&text))
+            && action_overhead_allowed;
         let free_overhead = non_substantive && {
             let mut cur = self.overhead_calls.load(Ordering::SeqCst);
             loop {
@@ -809,13 +905,24 @@ impl mcp_rpc::ToolHost for TurnTools {
             let left = self.tool_steps.saturating_sub(used);
             let overhead_exhausted = total_calls >= self.tool_steps.saturating_add(MAX_FREE_OVERHEAD_CALLS);
             let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let mut action_brake_msg: Option<&'static str> = None;
+            if !is_read_only_or_meta && !skipped && !immutable_dispatch_refusal {
+                match progress.observe_action_failure(name, &text, action_failure) {
+                    Some(true) => { action_brake_msg = Some(turn_progress::CLOSE); }
+                    Some(false) => { action_brake_msg = Some(turn_progress::REPEAT_FAILURE_WARNING); }
+                    None => {}
+                }
+            }
+            let loop_warned = match observation {
+                Some(outcome) => progress.observe_fingerprint(action, outcome),
+                None => progress.observe(action, &text, failed),
+            };
             if left == 0 || overhead_exhausted {
                 progress.closing = Some(Brake::Checkpoint);
                 text.push_str(&format!(" {}", turn_progress::CLOSE));
-            } else if match observation {
-                Some(outcome) => progress.observe_fingerprint(action, outcome),
-                None => progress.observe(action, &text, failed),
-            } {
+            } else if let Some(msg) = action_brake_msg {
+                text.push_str(&format!(" {msg}"));
+            } else if loop_warned {
                 text.push_str(&format!(" {}", turn_progress::WARNING));
             }
             let effective_left = if overhead_exhausted { 0 } else { left };
@@ -843,7 +950,8 @@ impl TurnTools {
         let allow = self.aether.active_tool_filter(&self.gate, self.has_image_guide);
         tools.retain(|tool| tool["name"].as_str().is_some_and(&allow));
         if let Some(focus) = self.more.focus {
-            let (first, rest): (Vec<_>, Vec<_>) = tools.into_iter().partition(|t| focus.shows(t["name"].as_str().unwrap_or_default()));
+            let picker_active = self.aether.select_launch_model.load(Ordering::SeqCst);
+            let (first, rest): (Vec<_>, Vec<_>) = tools.into_iter().partition(|t| focus.shows(t["name"].as_str().unwrap_or_default(), picker_active));
             tools = first;
             self.add_turned_on(&mut tools, read_only);
             if self.more.initial().is_none() {
@@ -878,10 +986,27 @@ impl TurnTools {
         heard_in.is_some() && heard_in == self.idle.message.current()
     }
 
+    /// Whether the user's request expects multiple sibling actions or agents in this turn.
+    fn expects_siblings(&self) -> bool {
+        if super::batch::joint(&self.user) {
+            return true;
+        }
+        let guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+        guards.plan.agents_left() > 1 || guards.plan.launches_left() > 1 || guards.plan.steps().len() > 1
+    }
+
     /// Tells the provider to stop once the question has everything its message had to say: the calls written after the
     /// one that asked. The model never gets to read what the question returned.
     fn end_after(&self, asked: &Asked) {
-        if !self.idle.message.more_to_come(asked.at) { self.cancel.store(true, Ordering::SeqCst); }
+        let single_launch = super::LAUNCH_TOOLS.contains(&asked.call.tool.as_str())
+            && !self.expects_siblings()
+            && !self.idle.message.has_pending_siblings();
+        if single_launch || !self.idle.message.more_to_come(asked.at) {
+            if !self.aether.stop.load(Ordering::SeqCst) && !self.idle.expired() {
+                let _ = self.idle.mark_asked_stop();
+            }
+            self.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     fn dispatch(&self, name: &str, args: Value, observation: &mut Option<u64>, skipped: &mut bool) -> (String, bool) {
@@ -903,7 +1028,7 @@ impl TurnTools {
             OFFER_OPTIONS => return self.offer_options(&args),
             SUGGEST_REPLIES => return self.suggest_replies(&args),
             WAIT_FOR => return self.wait_for(&args),
-            BACKGROUND_STATUS => return Self::told(self.aether.background_status(&args)),
+            BACKGROUND_STATUS => return Self::told(self.aether.background_status_overview(&args)),
             MORE_TOOLS => return self.more_tools(&args),
             PROPOSE_TASKS => {
                 if self.aether.web_tainted() {
@@ -965,10 +1090,15 @@ impl TurnTools {
             return (skip_text, false);
         }
         if !non_mutating {
-            // The user can only answer once the turn ends: ask when the message is whole.
-            let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
-            self.idle.message.wait_end(stopped);
-            if stopped() { return (STOPPED_RESULT.to_owned(), true); }
+            let single_launch = super::LAUNCH_TOOLS.contains(&call.tool.as_str())
+                && !self.expects_siblings()
+                && !self.idle.message.has_pending_siblings();
+            if !single_launch {
+                // The user can only answer once the turn ends: ask when the message is whole.
+                let stopped = || self.aether.stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst);
+                self.idle.message.wait_end(stopped);
+                if stopped() { return (STOPPED_RESULT.to_owned(), true); }
+            }
         }
         if !read_only && self.written_before_their_words() {
             *skipped = true;
@@ -1130,6 +1260,7 @@ impl Aether {
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return NativeOutcome::Done(Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into()))) };
         let needs_bridge = runner.needs_bridge();
+        let persistent_bridge = needs_bridge && runner.uses_persistent_bridge();
         // Only a CLI starts the relay: the API engines speak to the host in-process and need no bridge pipe or secret file.
         let spawns_relay = needs_bridge
             && crate::assistant::registry::get(input.engine).is_some_and(|e| e.kind == crate::assistant::registry::Kind::Cli);
@@ -1142,12 +1273,16 @@ impl Aether {
             if spawns_relay && !exe.is_file() {
                 return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo de {}: {}. Recompila aether-tui y reinicia AETHER; mientras tanto puedes usar un motor por API con /provider.", engine_label(input.engine), missing_exe(&exe)))));
             }
-            let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
-            let secret = match mcp_bridge::SecretFile::create(&token) {
-                Ok(secret) => secret,
-                Err(_) => return NativeOutcome::Done(Err(unavailable("No pude preparar el secreto privado del puente MCP; no se inició el proveedor.".into()))),
-            };
-            Some((exe, label, token, secret))
+            if persistent_bridge {
+                Some((exe, None))
+            } else {
+                let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+                let secret = match mcp_bridge::SecretFile::create(&token) {
+                    Ok(secret) => secret,
+                    Err(_) => return NativeOutcome::Done(Err(unavailable("No pude preparar el secreto privado del puente MCP; no se inició el proveedor.".into()))),
+                };
+                Some((exe, Some((label, token, secret))))
+            }
         } else {
             None
         };
@@ -1195,6 +1330,7 @@ impl Aether {
             calls: AtomicUsize::new(0),
             budget_calls: AtomicUsize::new(0),
             overhead_calls: AtomicUsize::new(0),
+            action_failure_overhead: Mutex::new(std::collections::HashMap::new()),
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             progress: Mutex::new(turn_progress::Progress::default()),
@@ -1216,14 +1352,13 @@ impl Aether {
         });
         let reach = Arc::new(mcp_bridge::Reach::default());
         struct ActiveBridge {
-            exe: PathBuf,
             label: String,
             _secret: mcp_bridge::SecretFile,
             stop: Arc<AtomicBool>,
             thread: std::thread::JoinHandle<()>,
         }
-        let (mcp_config, active_bridge) = match bridge_setup {
-            Some((exe, label, token, secret)) => {
+        let (mcp_config, bridge_exe_path, active_bridge) = match bridge_setup {
+            Some((exe, Some((label, token, secret)))) => {
                 let bridge_stop = Arc::new(AtomicBool::new(false));
                 let bridge = match mcp_bridge::serve_watched(&label, &token, host.clone(), bridge_stop.clone(), reach.clone()) {
                     Ok(bridge) => bridge,
@@ -1239,11 +1374,22 @@ impl Aether {
                     }
                 }
                 let cfg = mcp_bridge::mcp_config(&exe, &label, secret.path());
-                (cfg, Some(ActiveBridge { exe, label, _secret: secret, stop: bridge_stop, thread: bridge }))
+                (cfg, Some(exe), Some(ActiveBridge { label, _secret: secret, stop: bridge_stop, thread: bridge }))
             }
-            None => (Value::Null, None),
+            Some((exe, None)) => {
+                // Pooled CLI runners manage their own `PersistentBridge` across turns: record the audit row
+                // without creating a throwaway SecretFile, named pipe listener, or bridge thread.
+                if let Some(memory) = self.assistant.memory() {
+                    let token = mcp_bridge::new_token();
+                    if memory.audit_bridge_session(input.engine, input.model.unwrap_or(""), &token, crate::collector::now_ms()).is_err() {
+                        self.emit(AetherEvent::Tool { tool: "mcp_bridge".into(), ok: false, summary: "no pude dejar constancia de la sesión del puente en el registro".into() });
+                    }
+                }
+                let cfg = mcp_bridge::mcp_config(&exe, "persistent", Path::new("persistent"));
+                (cfg, Some(exe), None)
+            }
+            None => (Value::Null, None, None),
         };
-        let bridge_exe_path = active_bridge.as_ref().map(|b| b.exe.clone());
         let model_step = |n: u32| EngineStep::Model(n as usize, max_turns as usize);
         let report = |n| {
             // Step one is already visible while the provider starts up.
@@ -1268,6 +1414,7 @@ impl Aether {
             if host.dispatch_wait_active.load(Ordering::Acquire)
                 && !host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).allow_text(text, Instant::now())
             {
+                host.idle.mark_hard_stop();
                 cancel.store(true, Ordering::SeqCst);
                 return;
             }
@@ -1302,7 +1449,10 @@ impl Aether {
                 let mut told = None;
                 while !*guard {
                     if let Some(access) = &console {
-                        if !access.active() { cancel.store(true, Ordering::SeqCst); }
+                        if !access.active() {
+                            host.idle.mark_hard_stop();
+                            cancel.store(true, Ordering::SeqCst);
+                        }
                         // While the user decides, or while a command that was approved works, the silence is not the model's.
                         if access.waiting() || access.running(super::native_console::COMMAND_LIMIT) { host.idle.renew(); }
                     }
@@ -1311,8 +1461,10 @@ impl Aether {
                         || (host.dispatch_wait_active.load(Ordering::Acquire)
                             && host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).should_stop(Instant::now()))
                     {
+                        host.idle.mark_hard_stop();
                         cancel.store(true, Ordering::SeqCst);
                     } else if host.idle.expired() {
+                        host.idle.mark_hard_stop();
                         timed_out.store(true, Ordering::SeqCst);
                         cancel.store(true, Ordering::SeqCst);
                     } else if host.asked_flag.load(Ordering::Acquire) {
@@ -1408,6 +1560,21 @@ impl Aether {
             self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
+            let can_persist_ask_cursor = !timed_out.load(Ordering::SeqCst)
+                && (result.is_ok() || (host.idle.is_asked_stop() && host.idle.is_asked_drained()));
+            // If an early-opened picker/confirmation was already dismissed (e.g. Esc during CLI teardown),
+            // do not re-publish the stale question or install a stale backlog after cancellation.
+            if !asked.deferred && self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                self.publish_tasks(Vec::new());
+                if input.save_transcript && current_lease && can_persist_ask_cursor {
+                    if let Some(chat) = binding {
+                        if !(input.continuing && chat.session.console.is_none() && chat.session.console_resumable) {
+                            chat.completed();
+                        }
+                    }
+                }
+                return NativeOutcome::Done(Ok(committed.join("\n\n")));
+            }
             let mut committed = committed;
             if asked.deferred {
                 if !asked.later.is_empty() {
@@ -1458,6 +1625,15 @@ impl Aether {
                 })
             });
             let shown = self.finish_turn(&asked.question, input.save_transcript);
+            // Persist the observed provider session cursor on Ask only when the CLI runner confirmed
+            // a clean turn-boundary drain (or completed Ok), never after a timeout or mid-tool crash.
+            if input.save_transcript && current_lease && can_persist_ask_cursor {
+                if let Some(chat) = binding {
+                    if !(input.continuing && chat.session.console.is_none() && chat.session.console_resumable) {
+                        chat.completed();
+                    }
+                }
+            }
             let combined = if committed.is_empty() { shown } else { format!("{}\n\n{shown}", committed.join("\n\n")) };
             return NativeOutcome::Done(Ok(combined));
         }
@@ -1624,7 +1800,12 @@ impl Aether {
             Err(e) => (e.code == "max_turns" && closing.is_none_or(|brake| brake == Brake::Checkpoint))
                 || (e.code == "cancelled" && closing == Some(Brake::Checkpoint)),
         };
+        let pure_explanation = turn.is_some_and(|t| t.deep)
+            && !worked
+            && host.guards.lock().unwrap_or_else(|e| e.into_inner()).made.is_empty()
+            && launches.is_empty();
         let goes_on = out_of_steps && turn.is_some() && self.direct_chat() && input.stretch < MAX_STRETCHES
+            && !pure_explanation
             && !stopped_by_user && !ran_out && questions.is_empty() && options.is_empty() && !self.has_web_evidence()
             && input.mending.is_none() && input.delegation_only.is_none() && matches!(input.gate, backlog::OwnedToolGate::Normal | backlog::OwnedToolGate::ReadOnly)
             && (worked || host.progress.lock().unwrap_or_else(|e| e.into_inner()).fresh());
@@ -1659,7 +1840,7 @@ impl Aether {
                 report_stop(TurnStopReason::BridgeUnavailable);
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas{}). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine),
-                    if spawns_relay { bridge_exe_path.as_deref().map_or_else(String::new, |exe| format!("; {}", bridge_cause(exe, &reach))) } else { String::new() }))))
+                    if spawns_relay && !persistent_bridge { bridge_exe_path.as_deref().map_or_else(String::new, |exe| format!("; {}", bridge_cause(exe, &reach))) } else { String::new() }))))
             }
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
@@ -1683,7 +1864,7 @@ impl Aether {
                 // Only while each time does more of them than the one before.
                 let agents_left = remaining.agents_left();
                 let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left) && questions.is_empty();
-                let chained = allow_nudge && questions.is_empty() && !input.continuing && (worked || host.calls.load(Ordering::SeqCst) > 0) && options.is_empty()
+                let chained = allow_nudge && !pure_explanation && questions.is_empty() && !input.continuing && (worked || host.calls.load(Ordering::SeqCst) > 0) && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
                 if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.read_only_host() {
@@ -1813,9 +1994,11 @@ impl Aether {
                 // clearly promises again, the answer itself says how it is. What it says it will do once the user picks an
                 // option promises nothing yet.
                 let unkept = promise.filter(|_| closing.is_none() && !ran_out && questions.is_empty() && options.is_empty() && !self.keeps_word(&said));
-                // Pure read-only observation turns (read tools ran, zero mutating actions/launches)
-                // never warrant a hidden mending turn for a merely Doubtful phrase.
+                // Pure read-only observation turns (read tools ran, zero mutating actions/launches/shell work)
+                // never warrant a hidden mending turn for a merely Doubtful phrase. Zero-tool answers still mend
+                // genuine/doubtful promises (e.g. "Te aviso cuando termine. ¿Quieres que revise la otra rama?").
                 let pure_read_only_obs = host.calls.load(Ordering::SeqCst) > 0
+                    && !worked
                     && host.guards.lock().unwrap_or_else(|e| e.into_inner()).made.is_empty()
                     && launches.is_empty();
                 let mend = unkept.filter(|sure| {
@@ -1973,7 +2156,7 @@ impl Aether {
                 let detail = format!(
                     "{}{}",
                     e.message.trim_end_matches('.'),
-                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) {
+                    if !persistent_bridge && e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) {
                         bridge_exe_path.as_deref().map_or_else(String::new, |exe| format!("; {}", bridge_cause(exe, &reach)))
                     } else { String::new() }
                 );
@@ -2254,7 +2437,6 @@ pub(super) struct NativeTurn<'a> {
 impl Aether {
     /// Builds the default native system prompt for `engine` matching a live TUI saved chat's
     /// Turn 1 capability flags, used by asynchronous CLI worker pre-warming.
-    #[cfg(not(test))]
     pub(crate) fn default_native_system(&self, engine: &str) -> String {
         let mut caps = self.rule_capabilities();
         caps.ui = true;
@@ -2349,7 +2531,7 @@ impl Aether {
             let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
             (catalogs, autonomy, prose, image_guide)
         };
-        let turn_model: std::borrow::Cow<'_, str> = if is_observation && !native.saved_model_explicit && !t.deep && !t.engine.is_deeper() {
+        let turn_model: std::borrow::Cow<'_, str> = if !native.saved_model_explicit && !t.deep && !t.engine.is_deeper() {
             crate::assistant::engine::scoped_observation_model(native.id, &native.model)
                 .map(std::borrow::Cow::Borrowed)
                 .unwrap_or_else(|| std::borrow::Cow::Borrowed(&native.model))
@@ -2446,16 +2628,18 @@ impl Aether {
             let pilot = self.pilot_tools();
             let mut catalog = TurnTools::catalog_names(read_only, &catalogs, window.as_ref(), &pilot);
             let focus = more.initial().filter(|_| !read_only);
-            if let Some(focus) = focus { catalog.retain(|name| focus.shows(name)); }
+            let picker_active = self.select_launch_model.load(Ordering::SeqCst);
+            if let Some(focus) = focus { catalog.retain(|name| focus.shows(name, picker_active)); }
             let available = self.active_tools(&catalog, &gate, !image_guide.is_empty());
-            // For lazy-schema runners (AGY), hoist ONLY the session-stable tool prefix out of per-turn
-            // `req.prompt` into `req.system` (and `extra_system_hash`) so volatile/domain-intent/extra
-            // tools never shift `req.system` or invalidate the resumed AGY cursor across turns.
+            // For lazy-schema runners (AGY), hoist ONLY the session-stable unfocused tool prefix out of per-turn
+            // `req.prompt` into `req.system` (and `extra_system_hash`) so transient `Focus` narrowing and
+            // volatile/domain-intent/extra tools never shift `req.system` or invalidate the resumed AGY cursor.
             let (active, hoisted_schemas) = if native.runner.inline_tool_schemas() && !available.names().is_empty() {
                 let mut all_tools = TurnTools::catalog(read_only, &catalogs, window.as_ref(), pilot);
                 let stable_cut = (native_tools::turn_stable_prefix_len(read_only) + TURN_TOOLS.len()).min(all_tools.len());
                 let mut volatile_tools = all_tools.split_off(stable_cut);
-                all_tools.retain(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)));
+                let stable_allow = self.active_tool_filter(&gate, !image_guide.is_empty());
+                all_tools.retain(|tool| tool["name"].as_str().is_some_and(&stable_allow));
                 volatile_tools.retain(|tool| tool["name"].as_str().is_some_and(|name| available.contains(name)));
                 let mut active_prompt = available.prompt(context::ToolList::InlineSchemas);
                 if !volatile_tools.is_empty() {
@@ -2484,7 +2668,7 @@ impl Aether {
             } else {
                 super::brief_note(t.user)
             };
-            let route = focus.map_or_else(String::new, |f| format!("\n{} For other tools call more_tools with no arguments.\n", f.hint()));
+            let route = focus.map_or_else(String::new, |f| format!("\n{} For other tools call more_tools with no arguments.\n", f.hint(picker_active)));
             let suffix = format!("{}{prose}{seen}{inspection}{autonomy}{chain}{depth}{recovery}{header}{active}{route}", t.cut);
             let can_bind = !scoped && window.is_none() && !t.engine.is_direct_api()
                 && t.engine.images().is_empty() && !self.thread.portable.attachment() && !retried;
@@ -2500,11 +2684,16 @@ impl Aether {
                 });
                 (cont, None)
             } else {
+                let console_request = t.original.unwrap_or(t.user);
                 let wants_console = save_transcript && !read_only && (!continuing || stretches)
                     && matches!(gate, backlog::OwnedToolGate::Normal)
-                    && !self.awaits_agent(t.original.unwrap_or(t.user)) && !self.asks_for_an_order();
+                    && focus.is_none()
+                    && !t.deep
+                    && !self.awaits_agent(console_request)
+                    && !self.asks_for_an_order()
+                    && !is_pure_read_or_status_turn(console_request);
                 let console_folder = wants_console
-                    .then(|| self.console_access_folder(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id))
+                    .then(|| self.console_access_folder(native.id, &native.model, console_request, t.session_id))
                     .flatten();
                 let console_system_base = console_folder.as_deref().and_then(|folder| {
                     let mut rules = native_tools::console_rules(native.id, rule_caps);
@@ -2531,7 +2720,7 @@ impl Aether {
                 let mut clear_bound = false;
                 let sys = match (bound.as_mut(), console_system_base, scoped_folder) {
                     (Some(chat), Some(sys), Some(expected_folder)) => {
-                        match self.console_access(native.id, &turn_model, t.original.unwrap_or(t.user), t.session_id) {
+                        match self.console_access(native.id, &native.model, console_request, t.session_id) {
                             Some(console) if console.folder() == expected_folder => {
                                 Arc::get_mut(&mut chat.session).expect("fresh chat session").console = Some(console);
                                 Some(sys)

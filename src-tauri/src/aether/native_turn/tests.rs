@@ -4781,3 +4781,382 @@ fn agy_hoisted_system_and_resumed_cursor_stay_invariant_across_volatile_and_doma
     assert!(turns[2].2.contains("Additional turn tool schemas:") && turns[2].2.contains("worktrees_integrate_plan"),
         "volatile/domain-intent schemas move to per-turn prompt: {}", turns[2].2);
 }
+
+#[test]
+fn graceful_ask_stop_sets_asked_stop_and_persists_chat_cursor_while_blocking_duplicate_single_launch() {
+    use crate::aether::tests::{t9_mission, two_agent_mission_rig};
+
+    struct AskProbe {
+        mission_args: Value,
+        resumes: Mutex<Vec<Option<String>>>,
+        ask_elapsed: Mutex<Option<Duration>>,
+        saw_asked_stop: AtomicBool,
+        dup_blocked: AtomicBool,
+    }
+    impl NativeRunner for AskProbe {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("saved chat must use run_chat");
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let mut mcp = Mcp::open(&req.mcp_config);
+            let _ = mcp.names();
+            let turn = {
+                let mut r = self.resumes.lock().unwrap();
+                r.push(session.resume.clone());
+                r.len()
+            };
+            let sid = "30303030-0011-4111-8212-223344556677";
+            session.observe(sid);
+            if turn == 1 {
+                // Simulate streaming CLI where message_stop has not arrived yet: single-agent launch
+                // must skip wait_end and SIBLING_QUIET instead of stalling seconds before Ask.
+                req.idle.message.began();
+                req.idle.message.called();
+                let t0 = Instant::now();
+                let (out, failed) = mcp.call("dispatch_mission", self.mission_args.clone());
+                let elapsed = t0.elapsed();
+                assert!(!failed && out.contains("preguntó al usuario"), "{out}");
+                *self.ask_elapsed.lock().unwrap() = Some(elapsed);
+                self.saw_asked_stop.store(cancel.load(Ordering::SeqCst) && req.idle.is_asked_stop(), Ordering::SeqCst);
+                // Duplicate launch after Ask on a single-agent request must NOT queue into asked.later.
+                let (dup_out, dup_failed) = mcp.call("dispatch_mission", self.mission_args.clone());
+                self.dup_blocked.store(dup_failed && !dup_out.contains("En cola"), Ordering::SeqCst);
+                // Confirm clean turn-boundary drain (B5b) so the session cursor may persist.
+                req.idle.mark_asked_drained();
+                return Err(AssistantError::new("cancelled", "cancelado"));
+            }
+            answer("Reanudado tras Ask.")
+        }
+    }
+
+    let repo = dispatch::worktree_tests::temp_repo();
+    let mission = t9_mission(&repo.repo, "parser", "Investiga el fallo del parser");
+    let r = two_agent_mission_rig(&repo, &[]);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+    r.aether.bind_conversation("tui");
+    r.aether.enable_launch_selection();
+    let probe = Arc::new(AskProbe {
+        mission_args: mission["args"].clone(),
+        resumes: Mutex::new(Vec::new()),
+        ask_elapsed: Mutex::new(None),
+        saw_asked_stop: AtomicBool::new(false),
+        dup_blocked: AtomicBool::new(false),
+    });
+    let runner: Arc<dyn NativeRunner> = probe.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+
+    let ask_reply = r.aether.say("lanza un agente para investigar el fallo del parser").unwrap().reply;
+    assert!(r.aether.launch_selection().is_some(), "launch picker must open: {ask_reply}");
+    assert!(probe.saw_asked_stop.load(Ordering::SeqCst), "single-agent Ask must raise cancel + asked_stop immediately");
+    assert!(probe.dup_blocked.load(Ordering::SeqCst), "duplicate single-agent launch must be rejected, not queued");
+    assert!(probe.ask_elapsed.lock().unwrap().unwrap() < Duration::from_millis(500),
+        "single-agent launch must not stall on wait_end/SIBLING_QUIET: {:?}", probe.ask_elapsed.lock().unwrap());
+    assert!(r.aether.pending_tasks().is_empty(), "no duplicate launch may sit in pending_tasks");
+
+    // Dismiss the picker and send Turn 2: saved session cursor from Turn 1 Ask must resume.
+    r.aether.say("no").unwrap();
+    let second = r.aether.say("hola").unwrap().reply;
+    assert!(second.contains("Reanudado tras Ask."), "{second}");
+    let seen = probe.resumes.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], None);
+    assert_eq!(seen[1].as_deref(), Some("30303030-0011-4111-8212-223344556677"),
+        "Ask turn must persist the observed session cursor for Turn 2 reuse");
+}
+
+#[test]
+fn action_failure_loop_closes_after_two_free_overhead_and_three_consecutive_failures() {
+    use super::super::{ConsoleMessage, EngineStep};
+    let r = rig(true);
+    let events = r.aether.console_events();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.names();
+        let (r1, f1) = mcp.call("run_operation", json!({"command": "echo uno", "folder": "relative-a"}));
+        assert!(f1 && !r1.contains("do NOT retry"), "{r1}");
+        let (r2, f2) = mcp.call("run_operation", json!({"command": "echo dos", "folder": "relative-b"}));
+        assert!(f2 && r2.contains("failed twice for the same reason"), "{r2}");
+        let (r3, f3) = mcp.call("run_operation", json!({"command": "echo tres", "folder": "relative-c"}));
+        assert!(f3 && r3.contains("No more tools"), "{r3}");
+        let (r4, f4) = mcp.call("run_operation", json!({"command": "echo cuatro", "folder": "relative-d"}));
+        assert!(f4 && r4.contains("not run"), "{r4}");
+        answer("No pude ejecutar el comando.")
+    });
+    let reply = r.aether.native_turn(&NativeInput { engine: "openai", ..input("ejecuta", "") }, &fake).unwrap();
+    assert!(reply.contains("sin progreso"), "{reply}");
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    assert_eq!(
+        steps,
+        [EngineStep::Calls(0, super::NATIVE_MAX_TOOL_CALLS), EngineStep::Calls(1, super::NATIVE_MAX_TOOL_CALLS)],
+        "only the 3rd failed mutating call should burn substantive budget after the 2-hit cap"
+    );
+}
+
+#[test]
+fn pure_read_status_and_focus_turns_skip_console_and_keep_agy_hoisted_system_invariant() {
+    struct AgyFocusProbe {
+        turns: Mutex<Vec<(Option<String>, String, Vec<String>)>>,
+    }
+    impl NativeRunner for AgyFocusProbe {
+        fn inline_tool_schemas(&self) -> bool { true }
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("saved chat must use run_chat");
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let names = Mcp::open(&req.mcp_config).names();
+            self.turns.lock().unwrap().push((session.resume.clone(), req.system.to_owned(), names));
+            let sid = session.resume.clone().unwrap_or_else(|| "agy-focus-stable-1".to_owned());
+            session.observe(&sid);
+            answer("ok")
+        }
+    }
+
+    let probe = Arc::new(AgyFocusProbe { turns: Mutex::new(Vec::new()) });
+    let runner: Arc<dyn NativeRunner> = probe.clone();
+    let (r, _) = engine_rig("agy", Arc::new(move |id| (id == "agy").then(|| runner.clone())));
+    r.aether.bind_conversation("tui");
+
+    r.aether.say("Hola, soy Diego.").unwrap();
+    // Avoid naming the worktree repo (`aether`) so `thread.destination` stays unchanged while `Focus::Launch` fires.
+    r.aether.say("puedes enviar otro agente, encargado solo de probar el parser").unwrap();
+    r.aether.say("Ejecuta el comando git --version").unwrap();
+
+    let turns = probe.turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 3);
+    assert!(turns[1].2.iter().any(|n| n == "dispatch_mission") && !turns[1].2.iter().any(|n| n == "run_operation"),
+        "Turn 2 must actually enter Focus::Launch: {:?}", turns[1].2);
+    assert!(turns[2].2.iter().any(|n| n == "run_operation") && !turns[2].2.iter().any(|n| n == "dispatch_mission"),
+        "Turn 3 must actually enter Focus::Command: {:?}", turns[2].2);
+    assert_eq!(turns[0].1, turns[1].1, "Focus::Launch must not shift AGY hoisted req.system");
+    assert_eq!(turns[0].1, turns[2].1, "Focus::Command must not shift AGY hoisted req.system");
+    assert_eq!(turns[1].0.as_deref(), Some("agy-focus-stable-1"), "Focus::Launch must keep AGY cursor");
+    assert_eq!(turns[2].0.as_deref(), Some("agy-focus-stable-1"), "Focus::Command must keep AGY cursor");
+
+    // Console access: skipped on pure read/status/deep/Focus turns even with a focused repo,
+    // while explicit absolute folder prompts still attach console cleanly.
+    struct ConsoleAttachProbe(Mutex<Vec<bool>>);
+    impl NativeRunner for ConsoleAttachProbe {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("saved chat must use run_chat");
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _ = Mcp::open(&req.mcp_config).names();
+            self.0.lock().unwrap().push(session.console.is_some());
+            answer("ok")
+        }
+    }
+
+    let (r2, _) = saved_chat();
+    let repo = dispatch::worktree_tests::temp_repo();
+    let folder = workspace::real_path(&repo.repo).unwrap();
+    r2.memory.aether_add_root(&r2.folder.to_string_lossy(), 1).unwrap();
+    r2.memory.aether_add_root(&repo.root.to_string_lossy(), 2).unwrap();
+    r2.aether.assistant.set_terminals(Arc::new(NoTerminals));
+    let _console = r2.aether.console_events();
+    r2.aether.set_edits_enabled(true).unwrap();
+    let cprobe = Arc::new(ConsoleAttachProbe(Mutex::new(Vec::new())));
+    let crunner: Arc<dyn NativeRunner> = cprobe.clone();
+    r2.aether.set_native_runner_for(Arc::new(move |_| Some(crunner.clone())));
+
+    // Even with focused session `radar-1` pointing to an allowed root, pure read/status,
+    // explanation, and Launch turns skip native console, while explicit folder prompts bind it.
+    r2.aether.say_scoped("¿Cómo va mi PC?", false, Some("radar-1")).unwrap();
+    r2.aether.say_scoped("¿Cómo funciona el chat de Aether?", false, Some("radar-1")).unwrap();
+    r2.aether.say_scoped("puedes enviar otro agente para probar el parser", false, Some("radar-1")).unwrap();
+    r2.aether.say(&format!("Revisa el estado en {}", folder.display())).unwrap();
+
+    assert_eq!(*cprobe.0.lock().unwrap(), vec![false, false, false, true],
+        "pure read/status, deep explanation, and Launch turns skip console while explicit folder binds it");
+}
+
+#[test]
+fn unconfigured_claude_and_agy_routine_turns_default_to_low_while_deep_and_explicit_keep_full() {
+    struct NamedModel {
+        engine: &'static str,
+        model: String,
+        effort: Option<String>,
+    }
+    impl Provider for NamedModel {
+        fn name(&self) -> &'static str { self.engine }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn effort(&self) -> Option<String> { self.effort.clone() }
+        fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+            let level = crate::assistant::models::find_effort(self.engine, &self.model, effort)?;
+            Some(Arc::new(NamedModel { engine: self.engine, model: self.model.clone(), effort: Some(level.to_owned()) }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: ENVELOPE_SAY.into(), model: self.model.clone(), usage: None })
+        }
+    }
+
+    // Claude Sonnet defaults to `low` on routine/concise turns, full default on explicit deep analysis, and honors `/effort high`.
+    let fake_claude = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (rc, _) = engine_rig("claude", every_id(&fake_claude));
+    rc.aether.assistant.set_claude(Arc::new(NamedModel { engine: "claude", model: "claude-sonnet-5-5".into(), effort: None }));
+    rc.aether.say("hola").unwrap();
+    assert_eq!(fake_claude.seen().effort.as_deref(), Some("low"), "unconfigured Claude routine turn uses low");
+    rc.aether.say("¿Cómo funciona el chat de Aether?").unwrap();
+    assert_eq!(fake_claude.seen().effort.as_deref(), Some("low"), "concise how-it-works stays fast at low effort");
+    rc.aether.say("¿Cómo funciona el chat de Aether en detalle?").unwrap();
+    assert_eq!(fake_claude.seen().effort, None, "explicit deep explanation keeps full default effort");
+    rc.aether.assistant.set_effort("claude", "high", 2).unwrap();
+    rc.aether.say("hola").unwrap();
+    assert_eq!(fake_claude.seen().effort.as_deref(), Some("high"), "explicit /effort is never downgraded");
+
+    // AGY unconfigured `gemini-4-hydrogen-medium` swaps to `-low` on routine/concise turns, keeps `-medium` on explicit deep & `/model`.
+    let fake_agy = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let ra = rig_with(true, Arc::new(NamedModel { engine: "agy", model: "gemini-4-hydrogen-medium".into(), effort: None }));
+    ra.aether.assistant.set_engine("agy", false, 1).unwrap();
+    ra.aether.set_native_runner_for(every_id(&fake_agy));
+    ra.aether.say("hola").unwrap();
+    assert_eq!(fake_agy.seen().model.as_deref(), Some("gemini-4-hydrogen-low"), "unconfigured AGY routine turn uses low sibling");
+    ra.aether.say("¿Cómo funciona el chat de Aether?").unwrap();
+    assert_eq!(fake_agy.seen().model.as_deref(), Some("gemini-4-hydrogen-low"), "concise how-it-works stays fast at low sibling");
+    ra.aether.say("¿Cómo funciona el chat de Aether en detalle?").unwrap();
+    assert_eq!(fake_agy.seen().model.as_deref(), Some("gemini-4-hydrogen-medium"), "explicit deep explanation keeps medium model");
+    ra.aether.assistant.set_model("agy", "gemini-4-hydrogen-medium", 2).unwrap();
+    ra.aether.say("hola").unwrap();
+    assert_eq!(fake_agy.seen().model.as_deref(), Some("gemini-4-hydrogen-medium"), "explicit /model is never downgraded");
+}
+
+#[test]
+fn persistent_bridge_runner_skips_per_turn_bridge_thread_and_records_audit() {
+    struct PersistentProbe {
+        host: Mutex<Option<Arc<dyn mcp_rpc::ToolHost + Send + Sync>>>,
+        saw_persistent_cfg: AtomicBool,
+    }
+    impl NativeRunner for PersistentProbe {
+        fn uses_persistent_bridge(&self) -> bool { true }
+        fn attach_host(&self, host: Arc<dyn mcp_rpc::ToolHost + Send + Sync>) {
+            *self.host.lock().unwrap() = Some(host);
+        }
+        fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().cloned().unwrap_or_default();
+            let is_placeholder = args.windows(2).any(|w| w[0] == "--pipe" && w[1] == "persistent");
+            self.saw_persistent_cfg.store(
+                is_placeholder && crate::aether::warm_slot::bridge_exe_from_config(&req.mcp_config).is_some(),
+                Ordering::SeqCst,
+            );
+            let host = self.host.lock().unwrap().take().expect("host attached");
+            assert!(host.tools().iter().any(|t| t["name"] == "list_workspaces"));
+            let (out, failed) = host.call("list_workspaces", json!({}));
+            assert!(!failed && !out.is_empty(), "{out}");
+            answer("Persistent listo.")
+        }
+    }
+
+    let probe = Arc::new(PersistentProbe {
+        host: Mutex::new(None),
+        saw_persistent_cfg: AtomicBool::new(false),
+    });
+    let runner: Arc<dyn NativeRunner> = probe.clone();
+    let (r, _) = engine_rig("claude", Arc::new(move |id| (id == "claude").then(|| runner.clone())));
+    let reply = r.aether.say("Mira mis espacios").unwrap().reply;
+    assert!(reply.contains("Persistent listo."), "{reply}");
+    assert!(probe.saw_persistent_cfg.load(Ordering::SeqCst), "must receive lightweight persistent placeholder config");
+    assert_eq!(
+        r.memory.audit_list(20).iter().filter(|e| e.action_kind == "mcp_bridge_session").count(),
+        1,
+        "persistent bridge turns must still record the mcp_bridge_session audit row"
+    );
+}
+
+#[test]
+fn codex_and_agy_routine_and_focus_turns_step_down_to_low_and_match_prewarm_keys() {
+    struct NamedModel {
+        engine: &'static str,
+        model: String,
+        effort: Option<String>,
+    }
+    impl Provider for NamedModel {
+        fn name(&self) -> &'static str { self.engine }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn effort(&self) -> Option<String> { self.effort.clone() }
+        fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+            let level = crate::assistant::models::find_effort(self.engine, &self.model, effort)?;
+            Some(Arc::new(NamedModel { engine: self.engine, model: self.model.clone(), effort: Some(level.to_owned()) }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: ENVELOPE_SAY.into(), model: self.model.clone(), usage: None })
+        }
+    }
+
+    // 1. Codex (`default`) emits `effort = Some("low")` on routine, PC status, Focus::Launch,
+    //    and Focus::Stop turns, while deep analysis and explicit `/effort high` keep full effort.
+    let fake_codex = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (ro, _) = engine_rig("openai", every_id(&fake_codex));
+    ro.aether.assistant.set_openai(Arc::new(NamedModel { engine: "openai", model: "default".into(), effort: None }));
+    let codex_prewarm = ro.aether.assistant.prewarm_spec().expect("codex prewarm spec");
+    assert_eq!((codex_prewarm.engine, codex_prewarm.model.as_str(), codex_prewarm.effort.as_deref()), ("openai", "default", Some("low")));
+
+    ro.aether.say("¿Podrías decirme el rendimiento de mi PC?").unwrap();
+    assert_eq!(fake_codex.seen().effort.as_deref(), Some("low"), "Codex PC status turn must use low effort");
+    ro.aether.say("puedes enviar otro agente para probar el parser").unwrap();
+    assert_eq!(fake_codex.seen().effort.as_deref(), Some("low"), "Codex Focus::Launch turn must use low effort");
+    ro.aether.say("detén al agente de la VM").unwrap();
+    assert_eq!(fake_codex.seen().effort.as_deref(), Some("low"), "Codex Focus::Stop turn must use low effort");
+    ro.aether.say("¿Cómo funciona el parser en detalle?").unwrap();
+    assert_eq!(fake_codex.seen().effort, None, "Codex explicit deep turn keeps full default effort");
+    ro.aether.assistant.set_effort("openai", "high", 2).unwrap();
+    ro.aether.say("hola").unwrap();
+    assert_eq!(fake_codex.seen().effort.as_deref(), Some("high"), "Codex explicit /effort is never downgraded");
+
+    // 2. AGY unconfigured (`gemini-4-hydrogen-medium`) steps down to `-low` on Focus::Launch,
+    //    Focus::Stop, and status turns, matching `prewarm_spec`.
+    let fake_agy = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let ra = rig_with(true, Arc::new(NamedModel { engine: "agy", model: "gemini-4-hydrogen-medium".into(), effort: None }));
+    ra.aether.assistant.set_engine("agy", false, 1).unwrap();
+    ra.aether.set_native_runner_for(every_id(&fake_agy));
+    let agy_prewarm = ra.aether.assistant.prewarm_spec().expect("agy prewarm spec");
+    assert_eq!((agy_prewarm.engine, agy_prewarm.model.as_str(), agy_prewarm.effort), ("agy", "gemini-4-hydrogen-low", None));
+
+    ra.aether.say("puedes enviar otro agente para probar el parser").unwrap();
+    assert_eq!(fake_agy.seen().model.as_deref(), Some("gemini-4-hydrogen-low"), "AGY Focus::Launch must step down to -low");
+    ra.aether.say("detén al agente de la VM").unwrap();
+    assert_eq!(fake_agy.seen().model.as_deref(), Some("gemini-4-hydrogen-low"), "AGY Focus::Stop must step down to -low");
+
+    // 3. Claude and OpenCode `prewarm_spec()` + `default_native_system()` match live TUI Turn 1
+    //    `(model, effort, system)` byte-for-byte (with `ui_bridge` published as after frame 1).
+    let fake_claude = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (rc, _) = engine_rig("claude", every_id(&fake_claude));
+    rc.aether.bind_conversation("tui");
+    rc.aether.assistant.set_claude(Arc::new(NamedModel { engine: "claude", model: "claude-sonnet-5-5".into(), effort: None }));
+    let prewarm_claude_sys = rc.aether.default_native_system("claude");
+    let prewarm_claude_spec = rc.aether.assistant.prewarm_spec().expect("claude prewarm spec");
+    rc.aether.ui_bridge().publish(crate::aether::visible_context::UiSnapshot {
+        conversation: Some("tui".into()),
+        view: crate::aether::visible_context::ViewKind::Radar,
+        ..Default::default()
+    });
+    rc.aether.say("hola").unwrap();
+    let seen_claude = fake_claude.seen();
+    assert_eq!(seen_claude.model.as_deref(), Some(prewarm_claude_spec.model.as_str()));
+    assert_eq!(seen_claude.effort, prewarm_claude_spec.effort);
+    assert_eq!(seen_claude.system, prewarm_claude_sys, "Claude Turn 1 req.system must match prewarm default_native_system");
+
+    let fake_oc = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (roc, _) = engine_rig("opencode", every_id(&fake_oc));
+    roc.aether.bind_conversation("tui");
+    roc.aether.assistant.set_opencode(Arc::new(NamedModel {
+        engine: "opencode",
+        model: "anthropic/claude-sonnet-5-5".into(),
+        effort: None,
+    }));
+    let prewarm_oc_sys = roc.aether.default_native_system("opencode");
+    let prewarm_oc_spec = roc.aether.assistant.prewarm_spec().expect("opencode prewarm spec");
+    roc.aether.ui_bridge().publish(crate::aether::visible_context::UiSnapshot {
+        conversation: Some("tui".into()),
+        view: crate::aether::visible_context::ViewKind::Radar,
+        ..Default::default()
+    });
+    roc.aether.say("hola").unwrap();
+    let seen_oc = fake_oc.seen();
+    assert_eq!(seen_oc.model.as_deref(), Some(prewarm_oc_spec.model.as_str()));
+    assert_eq!(seen_oc.effort, prewarm_oc_spec.effort);
+    assert_eq!(seen_oc.system, prewarm_oc_sys, "OpenCode Turn 1 req.system must match prewarm default_native_system");
+}

@@ -37,32 +37,47 @@ fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
     (registry::get(engine).is_some_and(|e| e.models == models::Catalogue::Claude) && model.starts_with("claude-haiku-")).then_some("low")
 }
 
-/// Adaptive reasoning effort for ordinary routine chat turns and scoped read-only observations
+/// Adaptive reasoning effort for ordinary routine/action chat turns and scoped read-only observations
 /// when the user did not save an explicit `/effort` for `engine` and the turn is neither `deep`
-/// nor a file review (`EngineSnapshot::is_deeper`). Never overrides an explicit `/effort`.
-pub(crate) fn routine_turn_effort(engine: &str, model: &str, scoped_observation: bool) -> Option<&'static str> {
-    if scoped_observation {
-        if let Some(level) = models::find_effort(engine, model, "low") {
-            return Some(level);
-        }
-        if engine == "openai" && model == "gpt-6.3-astra" {
-            return Some("low");
-        }
+/// nor a file review (`EngineSnapshot::is_deeper`). Never overrides an explicit `/effort` and
+/// never upgrades models whose own default is `none` (e.g. DeepSeek non-thinking).
+pub(crate) fn routine_turn_effort(engine: &str, model: &str, _scoped_observation: bool) -> Option<&'static str> {
+    if models::effort_is_in_model(engine) || models::default_effort(engine, model) == Some("none") {
         return None;
     }
-    // Codex (`openai`) `default` / `gpt-6.3-astra` defaults to `medium` in Codex CLI;
-    // everyday routine chat turns stay responsive at `low` while deep turns and reviews keep full effort.
-    if engine == "openai" && matches!(model, "default" | "gpt-6.3-astra") {
-        return models::find_effort(engine, model, "low").or(Some("low"));
+    if let Some(level) = models::find_effort(engine, model, "low") {
+        return Some(level);
+    }
+    // Codex models without an explicit effort table (empty default, `"default"`, `"gpt-6.3-astra"`,
+    // or newly discovered `models_cache.json` entries whose levels were not enumerated) still step
+    // down to `"low"` on routine turns unless they explicitly default to `"none"`.
+    if engine == "openai" && (matches!(model, "" | "default" | "gpt-6.3-astra") || models::efforts_for(engine, model).is_empty()) {
+        return Some("low");
+    }
+    // OpenCode checks effort support dynamically against the live ACP session's `configOptions`
+    // (`supports_effort`), so models without `"low"` (e.g. non-thinking models) skip it cleanly.
+    if engine == "opencode" && !model.is_empty() {
+        return Some("low");
     }
     None
 }
 
 /// For engines whose effort is encoded in the model id (AGY), returns the `low`-effort sibling
-/// model for scoped observation turns when the user has not explicitly pinned a model/effort.
+/// model for routine/scoped turns when the user has not explicitly pinned a model/effort.
 pub(crate) fn scoped_observation_model(engine: &str, model: &str) -> Option<&'static str> {
     if !models::effort_is_in_model(engine) { return None; }
-    let sibling = models::with_effort(engine, model, "low")?;
+    if let Some(sibling) = models::with_effort(engine, model, "low") {
+        return (sibling != model).then_some(sibling);
+    }
+    // Fallback when live AGY discovery includes a sibling display format that suppresses
+    // `agy_levels`: strictly validate against `models::find` so only a known listed/seeded
+    // `-low` model id can ever be returned.
+    let (base, level) = models::split_agy_model_effort(model)?;
+    if level.eq_ignore_ascii_case("low") {
+        return None;
+    }
+    let candidate = format!("{base}-low");
+    let sibling = models::find(engine, &candidate)?;
     (sibling != model).then_some(sibling)
 }
 
@@ -465,6 +480,42 @@ impl Assistant {
         self.engine_snapshot().complete(prompt, stop, sticky)
     }
 
+    /// Computes the exact Turn 1 routine `(engine, model, effort)` parameters for the active CLI
+    /// engine (`openai`, `claude`, `agy`, or `opencode`), matching `native_branch` when neither
+    /// `deep` nor a file review (`is_deeper`) is active (`console_folder: None`).
+    /// Returns `None` for direct APIs or when OpenCode has no configured `provider/model`.
+    pub(crate) fn prewarm_spec(&self) -> Option<PrewarmSpec> {
+        let engine = self.engine_info().effective;
+        if !matches!(engine, "openai" | "claude" | "agy" | "opencode") {
+            return None;
+        }
+        let (saved_model_explicit, saved_effort) = {
+            let guard = self.memory.lock().unwrap();
+            match guard.as_ref() {
+                Some(memory) => (
+                    memory.engine_models().contains_key(engine),
+                    memory.engine_efforts().remove(engine),
+                ),
+                None => (false, None),
+            }
+        };
+        let base_model = self.engine_model(engine);
+        if engine == "opencode" && base_model.is_empty() {
+            return None;
+        }
+        let model = if !saved_model_explicit {
+            scoped_observation_model(engine, &base_model)
+                .map(str::to_owned)
+                .unwrap_or(base_model)
+        } else {
+            base_model
+        };
+        let effort = saved_effort
+            .or_else(|| turn_effort(engine, &model).map(str::to_owned))
+            .or_else(|| routine_turn_effort(engine, &model, false).map(str::to_owned));
+        Some(PrewarmSpec { engine, model, effort })
+    }
+
     /// Best-effort, zero-quota standby pre-warm for the single currently active CLI engine
     /// (`openai`, `claude`, `agy`, or `opencode`). Strictly a no-op under `#[cfg(test)]` and
     /// for direct API engines.
@@ -479,7 +530,8 @@ impl Assistant {
         }
         #[cfg(not(test))]
         {
-            match self.engine_info().effective {
+            let Some(spec) = self.prewarm_spec() else { return; };
+            match spec.engine {
                 "openai" => {
                     if let Some(exe) = bridge_exe {
                         crate::assistant_codex_native::prewarm_codex_worker(exe);
@@ -487,12 +539,8 @@ impl Assistant {
                 }
                 "claude" => {
                     if let Some(exe) = bridge_exe {
-                        let model = self.engine_model("claude");
-                        let effort = self.memory.lock().unwrap().as_ref()
-                            .and_then(|m| m.engine_efforts().remove("claude"))
-                            .or_else(|| turn_effort("claude", &model).map(str::to_owned));
                         let system = system_for_engine("claude");
-                        crate::assistant_claude_native::prewarm_claude_worker(exe, model, effort, system);
+                        crate::assistant_claude_native::prewarm_claude_worker(exe, spec.model, spec.effort, system);
                     }
                 }
                 "agy" => {
@@ -504,16 +552,22 @@ impl Assistant {
                     }
                 }
                 "opencode" => {
-                    let model = self.engine_model("opencode");
-                    if !model.is_empty() {
-                        let system = system_for_engine("opencode");
-                        crate::assistant_opencode_native::prewarm_opencode_worker(model, system, bridge_exe);
-                    }
+                    let system = system_for_engine("opencode");
+                    crate::assistant_opencode_native::prewarm_opencode_worker(spec.model, system, bridge_exe);
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// Effective Turn 1 routine parameters (`engine`, `model`, `effort`) computed by
+/// [`Assistant::prewarm_spec`] for zero-quota CLI worker pre-warming (`console_folder: None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrewarmSpec {
+    pub(crate) engine: &'static str,
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
 }
 
 /// Owned by one turn; sticky success changes the first attempt, never the frozen fallback policy.
@@ -1975,20 +2029,91 @@ mod tests {
     }
 
     #[test]
-    fn routine_turn_effort_lowers_unconfigured_codex_and_scoped_observations_without_touching_others() {
+    fn routine_turn_effort_lowers_unconfigured_routine_turns_and_preserves_non_thinking_defaults() {
+        assert_eq!(routine_turn_effort("openai", "", false), Some("low"));
         assert_eq!(routine_turn_effort("openai", "default", false), Some("low"));
         assert_eq!(routine_turn_effort("openai", "gpt-6.3-astra", false), Some("low"));
-        assert_eq!(routine_turn_effort("openai", "gpt-6.2-sol", false), None);
-        assert_eq!(routine_turn_effort("claude", "claude-sonnet-5-5", false), None);
+        assert_eq!(routine_turn_effort("openai", "gpt-6.4-preview", false), Some("low"));
+        assert_eq!(routine_turn_effort("openai", "gpt-6.2-sol", false), Some("low"));
+        assert_eq!(routine_turn_effort("claude", "claude-sonnet-5-5", false), Some("low"));
+        assert_eq!(routine_turn_effort("claude", "claude-opus-5-6", false), Some("low"));
         assert_eq!(routine_turn_effort("claude", "claude-sonnet-5-5", true), Some("low"));
         assert_eq!(routine_turn_effort("openai", "gpt-6.2-sol", true), Some("low"));
+        assert_eq!(routine_turn_effort("opencode", "anthropic/claude-sonnet-5-5", false), Some("low"));
+        assert_eq!(routine_turn_effort("opencode", "", false), None);
+        // DeepSeek defaults to `none` (no thinking); routine effort must never upgrade it to `low`.
+        assert_eq!(routine_turn_effort("deepseek", "deepseek-flash", false), None);
+        assert_eq!(routine_turn_effort("deepseek", "deepseek-v4-pro", true), None);
         assert_eq!(scoped_observation_model("agy", "gemini-4-hydrogen-medium"), Some("gemini-4-hydrogen-low"));
+        assert_eq!(scoped_observation_model("agy", "gemini-4-hydrogen-high"), Some("gemini-4-hydrogen-low"));
         assert_eq!(scoped_observation_model("agy", "gemini-4-hydrogen-low"), None);
+        assert_eq!(scoped_observation_model("agy", "gemini-pro-orchestrator-neon"), None);
         assert_eq!(scoped_observation_model("openai", "default"), None);
 
         let agy = Fake::new("agy", vec![]);
         let a = rig(&agy, None, "agy", false);
         assert!(!a.engine_snapshot().is_deeper());
         assert!(a.engine_snapshot_deeper().is_deeper());
+    }
+
+    #[test]
+    fn prewarm_spec_matches_turn_one_routine_model_and_effort_across_all_four_clis() {
+        let (a, _, _) = level_rig("claude");
+        let (codex, _) = Leveled::new("openai", "default");
+        let (opencode, _) = Leveled::new("opencode", "");
+        a.set_openai(codex as Arc<dyn Provider>);
+        a.set_opencode(opencode as Arc<dyn Provider>);
+
+        // Claude unconfigured defaults to `low`; explicit `/effort high` is honored.
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec { engine: "claude", model: "claude-opus-5-5".into(), effort: Some("low".into()) }),
+        );
+        a.set_effort("claude", "high", 2).unwrap();
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec { engine: "claude", model: "claude-opus-5-5".into(), effort: Some("high".into()) }),
+        );
+
+        // Codex unconfigured defaults to `low`; explicit `/effort high` is honored.
+        a.set_engine("openai", false, 3).unwrap();
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec { engine: "openai", model: "default".into(), effort: Some("low".into()) }),
+        );
+        a.set_effort("openai", "high", 4).unwrap();
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec { engine: "openai", model: "default".into(), effort: Some("high".into()) }),
+        );
+
+        // AGY unconfigured (`gemini-4-hydrogen-high`) steps down to `-low`; explicit `/model` stays pinned.
+        a.set_engine("agy", false, 5).unwrap();
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec { engine: "agy", model: "gemini-4-hydrogen-low".into(), effort: None }),
+        );
+        a.set_model("agy", "gemini-4-hydrogen-medium", 6).unwrap();
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec { engine: "agy", model: "gemini-4-hydrogen-medium".into(), effort: None }),
+        );
+
+        // OpenCode without model skips prewarm; with configured `provider/model` requests `"low"`.
+        a.set_engine("opencode", false, 7).unwrap();
+        assert_eq!(a.prewarm_spec(), None);
+        a.set_model("opencode", "anthropic/claude-sonnet-5-5", 8).unwrap();
+        assert_eq!(
+            a.prewarm_spec(),
+            Some(PrewarmSpec {
+                engine: "opencode",
+                model: "anthropic/claude-sonnet-5-5".into(),
+                effort: Some("low".into()),
+            }),
+        );
+
+        // Direct APIs never prewarm a CLI worker.
+        a.set_engine("deepseek", false, 9).unwrap();
+        assert_eq!(a.prewarm_spec(), None);
     }
 }
