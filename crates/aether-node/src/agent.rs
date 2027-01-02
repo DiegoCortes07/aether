@@ -4,6 +4,7 @@
 //! policy or reads login files. Only an approved terminal may resume this attempt.
 
 mod answer;
+mod auth;
 mod view;
 mod terminal;
 pub(super) use terminal::attach;
@@ -155,6 +156,16 @@ enum Request {
     Steps { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String, after: u64 },
     #[serde(rename = "agent_answer")]
     Answer { v: u8, rid: u64, run: String, attempt: u32, epoch: u64, spec_sha: String },
+    #[serde(rename = "agent_auth_status")]
+    AuthStatus { v: u8, rid: u64, #[serde(default)] profile: Option<String> },
+    #[serde(rename = "agent_auth_start")]
+    AuthStart { v: u8, rid: u64, profile: String, session_id: String, #[serde(default)] provider: Option<String>, #[serde(default)] ttl_s: Option<u64> },
+    #[serde(rename = "agent_auth_poll")]
+    AuthPoll { v: u8, rid: u64, session_id: String, #[serde(default)] after: u64 },
+    #[serde(rename = "agent_auth_input")]
+    AuthInput { v: u8, rid: u64, session_id: String, input: String },
+    #[serde(rename = "agent_auth_cancel")]
+    AuthCancel { v: u8, rid: u64, session_id: String },
     #[serde(rename = "sources")]
     Sources { v: u8, rid: u64, project: String, commits: Vec<String> },
     #[serde(rename = "usage")]
@@ -165,11 +176,15 @@ impl Request {
     fn rid(&self) -> u64 { match self { Self::Hello { rid, .. } | Self::Probe { rid, .. } | Self::Start { rid, .. } | Self::Status { rid, .. } | Self::Put { rid, .. } | Self::Cancel { rid, .. }
         | Self::ResultOffer { rid, .. } | Self::ResultChunk { rid, .. } | Self::SnapshotOffer { rid, .. } | Self::SnapshotChunk { rid, .. } | Self::Events { rid, .. }
         | Self::Suspend { rid, .. } | Self::CheckpointOffer { rid, .. } | Self::CheckpointChunk { rid, .. }
-        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. } | Self::Sources { rid, .. } | Self::Usage { rid, .. } => *rid } }
+        | Self::Preflight { rid, .. } | Self::Visit { rid, .. } | Self::Steps { rid, .. } | Self::Answer { rid, .. }
+        | Self::AuthStatus { rid, .. } | Self::AuthStart { rid, .. } | Self::AuthPoll { rid, .. } | Self::AuthInput { rid, .. } | Self::AuthCancel { rid, .. }
+        | Self::Sources { rid, .. } | Self::Usage { rid, .. } => *rid } }
     fn version(&self) -> u8 { match self { Self::Hello { v, .. } | Self::Probe { v, .. } | Self::Start { v, .. } | Self::Status { v, .. } | Self::Put { v, .. } | Self::Cancel { v, .. }
         | Self::ResultOffer { v, .. } | Self::ResultChunk { v, .. } | Self::SnapshotOffer { v, .. } | Self::SnapshotChunk { v, .. } | Self::Events { v, .. }
         | Self::Suspend { v, .. } | Self::CheckpointOffer { v, .. } | Self::CheckpointChunk { v, .. }
-        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. } | Self::Sources { v, .. } | Self::Usage { v, .. } => *v } }
+        | Self::Preflight { v, .. } | Self::Visit { v, .. } | Self::Steps { v, .. } | Self::Answer { v, .. }
+        | Self::AuthStatus { v, .. } | Self::AuthStart { v, .. } | Self::AuthPoll { v, .. } | Self::AuthInput { v, .. } | Self::AuthCancel { v, .. }
+        | Self::Sources { v, .. } | Self::Usage { v, .. } => *v } }
 }
 
 struct AgentNode {
@@ -185,6 +200,7 @@ impl AgentNode {
         ensure_private_dir(&root)?;
         ensure_private_dir(&root.join("runs"))?;
         ensure_private_dir(&root.join("cancelled"))?;
+        ensure_private_dir(&root.join("auth"))?;
         Ok(Self { policy, root, read_boot: super::kernel_boot_identity })
     }
 
@@ -204,7 +220,9 @@ impl AgentNode {
             "agent_answer", "agent_steps", "sources", "put", "agent_visit",
             aether_run::agent::HANDOFF_CAPABILITY, aether_run::agent::OPTIONS_CAPABILITY,
             aether_run::agent::MODE_CAPABILITY, aether_run::agent::CONCURRENCY_CAPABILITY,
-            aether_run::deliver::REPAIR_CAPABILITY, aether_run::usage::CAPABILITY];
+            aether_run::deliver::REPAIR_CAPABILITY, aether_run::usage::CAPABILITY,
+            aether_run::auth::AUTH_STATUS_CAPABILITY, aether_run::auth::AUTH_LOGIN_CAPABILITY,
+            aether_run::auth::ANSWER_DIAGNOSTICS_CAPABILITY];
         if self.policy.terminal { caps.push("attach"); }
         caps
     }
@@ -390,6 +408,13 @@ impl AgentNode {
                     Err(_) => failure(rid, "denied", "agent_answer_unavailable"),
                 }
             }
+            Request::AuthStatus { profile, .. } => auth::status(self, rid, profile.as_deref()),
+            Request::AuthStart { profile, session_id, provider, ttl_s, .. } => {
+                auth::start(self, rid, &profile, &session_id, provider.as_deref(), ttl_s)
+            }
+            Request::AuthPoll { session_id, after, .. } => auth::poll(self, rid, &session_id, after),
+            Request::AuthInput { session_id, input, .. } => auth::input(self, rid, &session_id, input),
+            Request::AuthCancel { session_id, .. } => auth::cancel(self, rid, &session_id),
             Request::Sources { project, commits, .. } => {
                 let Some(policy) = self.policy.projects.get(&project) else { return failure(rid, "denied", "project_not_allowed"); };
                 match super::incoming::known(&self.root, &policy.source_bare, &project, &commits, policy.allow_import) {
@@ -497,7 +522,7 @@ impl AgentNode {
         let seconds = match budget.remaining_secs() {
             Ok(seconds) => seconds,
             Err(_) => {
-                let _ = launch::fail_before_spawn(self, &run, attempt, epoch, &digest);
+                let _ = launch::fail_before_spawn_with_note(self, &run, attempt, epoch, &digest, "permit expired before worker start");
                 return failure(rid, "denied", "permit_expired");
             }
         };
@@ -601,6 +626,7 @@ impl AgentNode {
 pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
     match args {
         [verb, run, digest, visit] if verb == "agent-terminal" => terminal::worker(run, digest, visit).unwrap_or(2),
+        [verb, session] if verb == "agent-auth-login" => auth::worker(session).unwrap_or(2),
         [verb] if verb == "agent-serve" => match load() {
             Ok((policy, root)) => match AgentNode::new(policy, root) {
                 Ok(node) => serve(&node, input, output),
@@ -739,9 +765,9 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     if status.state != "accepted" || checkout.try_exists().unwrap_or(true) {
         return Err("duplicate or stopped agent".into());
     }
-    if node.checked(run, Some(&status.spec_sha), true).is_err() {
+    if let Err(err) = node.checked(run, Some(&status.spec_sha), true) {
         drop(guard);
-        return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, &err);
     }
     let budget = (node.read_boot)().and_then(|boot| {
         Budget::load(&dir, &spec.run, attempt, &status.spec_sha, &boot)
@@ -750,7 +776,7 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
         Ok(value) if value.effective_ms().is_ok() => value,
         _ => {
             drop(guard);
-            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+            return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, "agent permit clock expired or unavailable");
         }
     };
     status.state = "running".into();
@@ -778,12 +804,15 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     })();
     let (logs, program) = match prepared {
         Ok(values) => values,
-        Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
+        Err(err) => return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, &err),
     };
 
     let guard = match node.guard() {
         Ok(guard) => guard,
-        Err(_) => return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha),
+        Err(err) => {
+            drop(logs);
+            return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, &err);
+        }
     };
     // Reload the policy and exact permit after checkout. Compare the full policy
     // so no path or home can drift between approval and child spawn.
@@ -793,30 +822,34 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     };
     let current = match current {
         Ok(current) => current,
-        Err(_) => {
+        Err(err) => {
+            drop(logs);
             drop(guard);
-            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+            return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, &err);
         }
     };
     let same_policy = launch::policy_matches(&node.policy, &current.policy);
     if !same_policy {
+        drop(logs);
         drop(guard);
-        return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+        return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, "agent policy changed before launch");
     }
     match current.checked(run, Some(&status.spec_sha), true) {
         Ok((record, _)) if record.state == "running" && budget.remaining_secs().is_ok() => {}
         _ => {
+            drop(logs);
             drop(guard);
-            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+            return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, "agent authorization expired or cancelled before launch");
         }
     }
     let prepared = programs::prepare_home(Path::new(&home()), &spec.profile, &program, false)
         .and_then(|()| programs::command(&spec, &program, &node.root, &checkout));
     let mut command = match prepared {
         Ok(command) => command,
-        Err(_) => {
+        Err(err) => {
+            drop(logs);
             drop(guard);
-            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+            return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, &err);
         }
     };
     // Never let an agent inherit a capped regular file. Both streams are drained
@@ -824,9 +857,10 @@ fn exec_attempt(policy: AgentPolicy, root: PathBuf, run: &str, attempt: u32, epo
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(_) => {
+        Err(err) => {
+            drop(logs);
             drop(guard);
-            return launch::fail_before_spawn(&node, run, attempt, epoch, &status.spec_sha);
+            return launch::fail_before_spawn_with_note(&node, run, attempt, epoch, &status.spec_sha, &format!("agent process failed to start: {err}"));
         }
     };
     let Ok(drains) = launch::Drains::start(&mut child, logs) else {
@@ -927,7 +961,7 @@ fn unit_args(unit: &str, seconds: u64, exe: &Path, verb: &str, tail: &[&str]) ->
         "--property=PrivateDevices=yes".into(), format!("--property=LimitFSIZE={MAX_LOG_BYTES}"),
         format!("--property=RuntimeMaxSec={seconds}s"),
     ];
-    if verb == "agent-terminal" {
+    if matches!(verb, "agent-terminal" | "agent-auth-login") {
         // In user units PrivateDevices can leave /dev/ptmx detached from
         // devpts. Keep the unit's restrictions and mount a fresh private
         // devpts for the supervisor. The CLI still has its own sandbox.

@@ -50,8 +50,15 @@ fn valid_build_gate_routes_the_original_inner_bytes_once() {
 
 #[test]
 fn reading_a_finished_run_does_not_need_a_clock_like_new_work_does() {
-    for op in ["agent_answer", "agent_steps", "agent_result", "agent_snapshot", "agent_snapshot_recv", "status", "log"] { assert!(!new_work(op), "{op}"); }
-    for op in ["sources", "agent_start", "put"] { assert!(new_work(op), "{op}"); }
+    for op in [
+        "agent_answer", "agent_steps", "agent_result", "agent_snapshot", "agent_snapshot_recv",
+        "agent_auth_poll", "agent_auth_cancel", "status", "log",
+    ] {
+        assert!(!new_work(op), "{op}");
+    }
+    for op in ["sources", "agent_start", "put", "agent_auth_status", "agent_auth_start", "agent_auth_input"] {
+        assert!(new_work(op), "{op}");
+    }
 }
 
 #[test]

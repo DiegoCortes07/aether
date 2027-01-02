@@ -21,6 +21,7 @@ mod storage;
 mod usage;
 mod plain;
 mod private_state;
+mod redact;
 pub use progress::Snapshot as BuildProgress;
 
 use aether_run::{sha256, Approval, ApprovalBinding, Effects, RecipeSource, Run, RunState, Desired};
@@ -2064,6 +2065,7 @@ pub fn cli(args: &[String], input: impl Read, output: impl Write) -> i32 {
             if !gate::local_only() { 2 } else { agent::cli(args, input, output) }
         }
         [command, ..] if command == "agent-terminal" && gate::local_only() => agent::cli(args, input, output),
+        [command, ..] if command == "agent-auth-login" && gate::local_only() => agent::cli(args, input, output),
         [command, ..] if command == "agent-exec" => {
             agent::cli(args, input, output)
         }

@@ -338,3 +338,24 @@ fn policy_revalidation_binds_executable_home_model_and_role_profile() {
     changed.model = "different-model".into();
     assert!(!policy_matches(approved, &changed));
 }
+
+#[test]
+fn pre_spawn_failure_with_note_persists_redacted_error_for_agent_answer() {
+    let fixture = Fixture::new("running");
+    let secret = "ya29.a0AbCdEf0123456789AbCdEf0123456789";
+    assert!(fail_before_spawn_with_note(
+        &fixture.node,
+        RUN,
+        1,
+        1,
+        &fixture.digest,
+        &format!("bubblewrap failed with {secret}"),
+    )
+    .is_err());
+    let answer = crate::agent::answer::read(&fixture.node, RUN, 1, 1, &fixture.digest).unwrap();
+    assert_eq!(answer["failed"], true);
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.contains("bubblewrap failed"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+}

@@ -113,19 +113,19 @@ pub(super) fn installed_version(profile: &str, program: &AgentProgram) -> Option
 #[cfg(test)]
 pub(super) fn version_matches(bytes: &[u8], expected: &str) -> bool { version_line(bytes).as_deref() == Some(expected) }
 
-fn version_line(bytes: &[u8]) -> Option<String> {
+pub(super) fn version_line(bytes: &[u8]) -> Option<String> {
     let line = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n")).unwrap_or(bytes);
     std::str::from_utf8(line).ok().filter(|v| !v.is_empty() && super::safe_text(v, 128)).map(str::to_owned)
 }
 
 /// Gentle Shell reports its folder too; only its version and the one of Pi, which runs the model, are kept.
-fn gentle_version(bytes: &[u8]) -> Option<String> {
+pub(super) fn gentle_version(bytes: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     if value["schema"] != "gentle-shell.version/v1" { return None; }
     version_line(format!("gentle-shell {} pi {}", value["gentleShell"].as_str()?, value["pi"].as_str()?).as_bytes())
 }
 
-fn search_path(profile: &str) -> String {
+pub(super) fn search_path(profile: &str) -> String {
     // Gentle Shell looks for the programs of its providers, which each account installs for itself.
     if matches!(profile, PROFILE_GENTLE_SHELL | PROFILE_OPENCODE) { format!("/usr/bin:/bin:{}/.local/bin", super::home()) } else { "/usr/bin:/bin".into() }
 }
@@ -255,16 +255,37 @@ pub(super) fn inspect_home(home: &Path, profile: &str, program: &AgentProgram, t
     walk_home(home, profile, program, tty, false)
 }
 
+/// Provision private (`0700`) login/cache folders required before starting an interactive auth login.
+/// Never creates an operator's custom `program.home` or widens existing directory permissions.
+pub(super) fn prepare_auth_home(home: &Path, profile: &str, program: &AgentProgram) -> Result<(), String> {
+    if program.home.is_some() { return Ok(()); }
+    let required: &[&str] = match profile {
+        PROFILE_ANTIGRAVITY => &[".gemini", ".cache"],
+        PROFILE_CODEX => &[".codex", ".cache"],
+        PROFILE_CLAUDE => &[".claude", ".cache"],
+        PROFILE_GENTLE_SHELL => &[".cache", ".pi", ".gentle-shell", ".local/share/gentle-shell", ".claude", ".gemini"],
+        PROFILE_OPENCODE => &[".local/share/opencode", ".local/state/opencode", ".cache"],
+        _ => return Ok(()),
+    };
+    walk_home_dirs(home, profile, required, false)?;
+    walk_home_dirs(home, profile, required, true)
+}
+
 // Inspect every existing prefix before creating anything. Repeat the
 // checks during creation, including on directories another launch won.
 fn walk_home(home: &Path, profile: &str, program: &AgentProgram, tty: bool, create: bool) -> Result<(), String> {
     if program.home.is_some() { return Ok(()); }
     let required: &[&str] = match profile {
+        PROFILE_ANTIGRAVITY => &[".gemini", ".cache"],
         PROFILE_GENTLE_SHELL => &[".cache", ".pi", ".gentle-shell", ".local/share/gentle-shell"],
         PROFILE_OPENCODE => &OPENCODE_HOME,
         PROFILE_CODEX if tty => &[".cache"],
         _ => return Ok(()),
     };
+    walk_home_dirs(home, profile, required, create)
+}
+
+fn walk_home_dirs(home: &Path, profile: &str, required: &[&str], create: bool) -> Result<(), String> {
     if home == Path::new("/") || !directory(home)? { return Err(UNSAFE_MOUNT.into()); }
     let mut root = std::fs::File::open("/").map_err(|_| UNSAFE_MOUNT)?;
     for part in home.iter().skip(1) {
@@ -355,6 +376,104 @@ fn contained(profile: &str, home: &Path, state: &Path, checkout: &Path, runtime:
     }
     args.extend(["--chdir".into(), text(checkout), "--".into()]);
     Ok(args)
+}
+
+/// Containment for auth status probes and guided login sessions: identical root/home/tmpfs
+/// boundaries as `contained()`, without a project checkout. `/run/user/<uid>` (and all node
+/// sockets) remain masked by `--tmpfs` so contained CLIs can never reach control sockets.
+pub(super) fn contained_for_auth(
+    profile: &str,
+    home: &Path,
+    state: &Path,
+    runtime: &Path,
+    login: Option<&Path>,
+    tty: bool,
+) -> Result<Vec<String>, String> {
+    if !std::fs::symlink_metadata(BWRAP).is_ok_and(|meta| meta.is_file()) {
+        return Err("bubblewrap is required to contain this agent".into());
+    }
+    if !directory(Path::new("/tmp"))? {
+        return Err(UNSAFE_MOUNT.into());
+    }
+    contained_for_auth_with(profile, home, state, runtime, login, tty, &directory)
+}
+
+fn contained_for_auth_with(
+    profile: &str,
+    home: &Path,
+    state: &Path,
+    runtime: &Path,
+    login: Option<&Path>,
+    tty: bool,
+    exists: &dyn Fn(&Path) -> Result<bool, String>,
+) -> Result<Vec<String>, String> {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    if home == Path::new("/") || !exists(home)? || !exists(state)? {
+        return Err(UNSAFE_MOUNT.into());
+    }
+    let hidden = [state.to_path_buf(), home.join(".config/aether-node-agent"), home.join(".ssh"), runtime.to_path_buf()];
+    let mut args: Vec<String> = ["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc",
+        "--dev", "/dev", "--bind", "/tmp", "/tmp"].map(str::to_owned).to_vec();
+    if !tty { args.push("--new-session".into()); }
+    let mut folders = WRITABLE_HOME.map(|name| home.join(name)).to_vec();
+    if profile == PROFILE_OPENCODE {
+        folders.extend(OPENCODE_HOME.map(|name| home.join(name)));
+    }
+    if let Some(login) = login {
+        use std::os::unix::fs::MetadataExt;
+        if !exists(login)? || home.starts_with(login) || ["/proc", "/dev", "/sys"].iter().any(|p| login.starts_with(p)) {
+            return Err(UNSAFE_MOUNT.into());
+        }
+        let meta = std::fs::symlink_metadata(login).map_err(|_| UNSAFE_MOUNT)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(UNSAFE_MOUNT.into());
+        }
+        if !folders.iter().any(|p| login.starts_with(p)) { folders.push(login.into()); }
+    }
+    for folder in folders {
+        if !exists(&folder)? { continue; }
+        if hidden.iter().any(|p| folder.starts_with(p) || p.starts_with(&folder)) { return Err(UNSAFE_MOUNT.into()); }
+        args.extend(["--bind".into(), text(&folder), text(&folder)]);
+    }
+    for path in hidden {
+        if exists(&path)? { args.extend(["--tmpfs".into(), text(&path)]); }
+    }
+    args.extend(["--chdir".into(), text(home), "--".into()]);
+    Ok(args)
+}
+
+/// Environment passed to auth status probes and guided logins. Mirrors `build()` exactly so
+/// auth checks observe the same headless environment as mission runs (no D-Bus or API keys).
+pub(super) fn auth_env(profile: &str, program: &AgentProgram, home: &str, tty: bool) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("PATH".into(), search_path(profile)),
+        ("HOME".into(), home.to_owned()),
+        ("LANG".into(), "C.UTF-8".into()),
+    ];
+    if tty {
+        env.push(("TERM".into(), "xterm-256color".into()));
+    }
+    match (profile, &program.home) {
+        (PROFILE_CODEX, Some(folder)) => {
+            env.push(("CODEX_HOME".into(), folder.to_string_lossy().into_owned()));
+        }
+        (PROFILE_CLAUDE, Some(folder)) => {
+            env.push(("CLAUDE_CONFIG_DIR".into(), folder.to_string_lossy().into_owned()));
+        }
+        (PROFILE_GENTLE_SHELL, Some(folder)) => {
+            env.push(("GENTLE_SHELL_HOME".into(), folder.to_string_lossy().into_owned()));
+            env.push(("PI_CODING_AGENT_DIR".into(), folder.join("agent").to_string_lossy().into_owned()));
+        }
+        (PROFILE_GENTLE_SHELL, None) => {
+            env.push(("GENTLE_SHELL_HOME".into(), format!("{home}/.gentle-shell")));
+            env.push(("PI_CODING_AGENT_DIR".into(), format!("{home}/.gentle-shell/agent")));
+        }
+        _ => {}
+    }
+    if profile == PROFILE_CLAUDE {
+        env.push(("DISABLE_AUTOUPDATER".into(), "1".into()));
+    }
+    env
 }
 
 /// The process of one attempt, still without input or output. No shell, resumed session, key or variable of the client.

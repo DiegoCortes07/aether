@@ -769,3 +769,60 @@ fn versions_are_one_plain_line_and_a_pin_must_match() {
     assert!(installed_version("agy", &installed).is_none());
     fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn agy_prepares_gemini_and_cache_and_contained_for_auth_masks_runtime_dir() {
+    let root = scratch("agy-auth-parity");
+    let home = scratch_in(&root, "home");
+    let state = scratch_in(&root, "state");
+    let runtime = scratch_in(&root, "runtime");
+    let config = program();
+
+    prepare_home(&home, PROFILE_ANTIGRAVITY, &config, false).unwrap();
+    for folder in [".gemini", ".cache"] {
+        let path = home.join(folder);
+        assert!(path.is_dir(), "{folder}");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    let args = contained_for_auth_with(
+        PROFILE_ANTIGRAVITY,
+        &home,
+        &state,
+        &runtime,
+        None,
+        false,
+        &directory,
+    )
+    .unwrap();
+    let joined = args.join(" ");
+    assert!(joined.contains("--new-session"), "{joined}");
+    assert!(joined.contains(&format!("--bind {} {}", home.join(".gemini").display(), home.join(".gemini").display())));
+    assert!(joined.contains(&format!("--bind {} {}", home.join(".cache").display(), home.join(".cache").display())));
+    assert!(joined.contains(&format!("--tmpfs {}", runtime.display())));
+    assert!(joined.contains(&format!("--tmpfs {}", state.display())));
+    assert!(joined.ends_with(&format!("--chdir {} --", home.display())));
+
+    let tty_args = contained_for_auth_with(
+        PROFILE_ANTIGRAVITY,
+        &home,
+        &state,
+        &runtime,
+        None,
+        true,
+        &directory,
+    )
+    .unwrap();
+    assert!(!tty_args.iter().any(|a| a == "--new-session"));
+
+    let env = auth_env(PROFILE_ANTIGRAVITY, &config, home.to_str().unwrap(), false);
+    assert!(env.iter().any(|(k, v)| k == "HOME" && v == home.to_str().unwrap()));
+    assert!(!env.iter().any(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS" || k == "XDG_RUNTIME_DIR"));
+
+    prepare_auth_home(&home, PROFILE_CODEX, &config).unwrap();
+    assert!(home.join(".codex").is_dir());
+    prepare_auth_home(&home, PROFILE_CLAUDE, &config).unwrap();
+    assert!(home.join(".claude").is_dir());
+
+    fs::remove_dir_all(root).unwrap();
+}

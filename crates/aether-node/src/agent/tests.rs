@@ -642,3 +642,36 @@ fn concurrent_agent_runs_isolate_state_events_and_cancel_across_projects() {
     assert_eq!(ask("agent_status", run_2, &sha_2)["result"]["state"], "waiting");
     assert_eq!(ask("agent_status", run_3, &sha_3)["result"]["state"], "waiting");
 }
+
+#[test]
+fn hello_advertises_auth_and_diagnostics_capabilities_and_strict_auth_requests() {
+    let f = Fixture::new("auth-caps");
+    let hello = f.0.handle(Request::Hello { v: 1, rid: 21 });
+    let caps = hello["result"]["caps"].as_array().unwrap();
+    for cap in [
+        aether_run::auth::AUTH_STATUS_CAPABILITY,
+        aether_run::auth::AUTH_LOGIN_CAPABILITY,
+        aether_run::auth::ANSWER_DIAGNOSTICS_CAPABILITY,
+    ] {
+        assert!(caps.iter().any(|v| v == cap), "missing capability {cap}");
+    }
+
+    let sid = "0123456789abcdef0123456789abcdef";
+    for valid in [
+        json!({"op":"agent_auth_status","v":1,"rid":1}),
+        json!({"op":"agent_auth_status","v":1,"rid":2,"profile":"agy"}),
+        json!({"op":"agent_auth_start","v":1,"rid":3,"profile":"codex","session_id":sid}),
+        json!({"op":"agent_auth_start","v":1,"rid":4,"profile":"opencode","session_id":sid,"provider":"openai","ttl_s":180}),
+        json!({"op":"agent_auth_poll","v":1,"rid":5,"session_id":sid,"after":0}),
+        json!({"op":"agent_auth_input","v":1,"rid":6,"session_id":sid,"input":"ABCD-1234"}),
+        json!({"op":"agent_auth_cancel","v":1,"rid":7,"session_id":sid}),
+    ] {
+        assert!(serde_json::from_value::<Request>(valid.clone()).is_ok(), "{valid}");
+    }
+    let unknown_field = json!({"op":"agent_auth_start","v":1,"rid":8,"profile":"codex","session_id":sid,"argv":["sh"]});
+    assert!(serde_json::from_value::<Request>(unknown_field).is_err());
+
+    let auth_unit = unit_args(&auth::unit(sid), 330, Path::new("/usr/local/bin/aether-node"), "agent-auth-login", &[sid]).unwrap();
+    assert!(auth_unit.iter().any(|a| a == "/usr/bin/bwrap"));
+    assert_eq!(auth_unit.last().map(String::as_str), Some(sid));
+}
