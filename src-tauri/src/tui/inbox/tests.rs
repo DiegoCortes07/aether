@@ -226,7 +226,7 @@ fn the_sheets_keys_and_nothing_else() {
     assert_eq!(key(press(KeyCode::Char('o'))), Some(Tray::Open));
     assert_eq!(key(press(KeyCode::Char('x'))), Some(Tray::Dismiss));
     assert_eq!(key(press(KeyCode::Char('u'))), Some(Tray::Undo));
-    for (code, answer) in [(KeyCode::Enter, '\r'), (KeyCode::Char('1'), '1'), (KeyCode::Char('3'), '3'), (KeyCode::Char('s'), 's'), (KeyCode::Char('n'), 'n'), (KeyCode::Char('R'), 'R')] {
+    for (code, answer) in [(KeyCode::Enter, '\r'), (KeyCode::Char('1'), '1'), (KeyCode::Char('3'), '3'), (KeyCode::Char('s'), 's'), (KeyCode::Char('y'), 'y'), (KeyCode::Char('n'), 'n'), (KeyCode::Char('R'), 'R')] {
         assert_eq!(key(press(code)), Some(Tray::Answer(answer)), "{code:?}");
     }
     for code in [KeyCode::Char('q'), KeyCode::Char('i'), KeyCode::Char('r'), KeyCode::Char('0'), KeyCode::Char('!')] {

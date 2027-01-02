@@ -1488,7 +1488,13 @@ mod pty_key_tests {
                     alive: true,
                     exit_code: None,
                     idle_ms: Some(6_000),
-                    agents: vec![],
+                    agents: if linked.is_none() {
+                        crate::terminal::protocol::native_launch_run("ag1", program, "C:\\work\\app", 100)
+                            .into_iter()
+                            .collect()
+                    } else {
+                        vec![]
+                    },
                 }]),
                 screen: Mutex::new(screen),
                 tail: Mutex::new(tail),

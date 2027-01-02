@@ -303,7 +303,7 @@ pub(super) fn key(key: KeyEvent) -> Option<Tray> {
         KeyCode::Char('x') => Some(Tray::Dismiss),
         KeyCode::Char('u') => Some(Tray::Undo),
         KeyCode::Enter => Some(Tray::Answer('\r')),
-        KeyCode::Char(c @ ('1'..='9' | 's' | 'n' | 'R')) => Some(Tray::Answer(c)),
+        KeyCode::Char(c @ ('1'..='9' | 's' | 'y' | 'n' | 'R')) => Some(Tray::Answer(c)),
         _ => None,
     }
 }
@@ -559,7 +559,7 @@ fn opencode_dialog(screen: &[String]) -> bool {
     let rows: Vec<String> = crate::pty_wait::after_composer(&screen[start..]).iter().map(|row| flat(row)).collect();
     let has_allow = rows.iter().any(|row| row.contains("allowonce") || row.contains("permissionrequired"));
     let has_deny = rows.iter().any(|row| row.contains("deny") || row.contains("reject"));
-    let has_confirm = rows.iter().any(|row| row.contains("enterconfirm") || row.contains("entertoconfirm") || row.contains("permissionrequired"));
+    let has_confirm = rows.iter().any(|row| row.contains("enterconfirm") || row.contains("entertoconfirm"));
     has_allow && has_deny && has_confirm
 }
 
@@ -1138,6 +1138,7 @@ mod non_claude_tests {
             [('y', Answer::Keys(b"y\r")), ('n', Answer::Keys(b"n\r"))]
         );
         let keys = CaptureKeys { writes: RefCell::new(vec![]) };
+        assert_eq!(key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)), Some(Tray::Answer('y')));
         assert_eq!(answer_permission(&keys, &agy, Some(&agy_screen), 'y'), Sent::Answered("respondiste: sí"));
         assert_eq!(answer_permission(&keys, &agy, Some(&agy_screen), 'n'), Sent::Answered("respondiste: no"));
         assert_eq!(*keys.writes.borrow(), vec![b"y\r".to_vec(), b"n\r".to_vec()]);
@@ -1159,6 +1160,10 @@ mod non_claude_tests {
         assert_eq!(
             choices(&opencode, Some(&opencode_screen)).iter().map(|c| (c.key, c.answer.clone())).collect::<Vec<_>>(),
             [('1', Answer::Keys(b"\r")), ('n', Answer::Keys(b"\x1b"))]
+        );
+        assert!(
+            choices(&opencode, Some(&vec!["Permission required".into(), "Deny".into()])).is_empty(),
+            "OpenCode dialog must require explicit enter confirm control"
         );
     }
 }

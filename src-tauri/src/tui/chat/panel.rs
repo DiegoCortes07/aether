@@ -2027,7 +2027,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some((seq, list)) = self.host.as_ref().and_then(|h| h.latest_after(self.watch.seen())) else { return false };
         let sessions = self.watch.sessions(&list);
         let states = self.engine.as_ref().map(|e| e.session_states(&sessions)).unwrap_or_default();
-        let said = self.watch.observe(seq, &list, &states);
+        let waits = self.screen_waits();
+        let said = self.watch.observe_with_waits(seq, &list, &states, &waits);
         for text in &said {
             self.log.push(Entry::Notice(text.clone()));
             self.requests.push(Request::Bell);

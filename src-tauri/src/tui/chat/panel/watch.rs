@@ -2,6 +2,7 @@
 //! one chat entry each change of theirs earns: it ended (with its exit code), it started waiting for permission, or it
 //! went idle after working. No thread of its own: the panel compares each listing the host observation already makes
 //! (`HostObservation::latest_after`), with the state its session's events show (`Engine::session_states`).
+use crate::aether::live_wait::{Need, Signal};
 use crate::assistant::clean;
 use crate::terminal::protocol::SessionInfo;
 
@@ -14,7 +15,7 @@ const IDLE_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Activity {
     Exited(Option<i64>),
-    Waiting,
+    Waiting(Need),
     Working,
     Idle,
 }
@@ -115,20 +116,15 @@ impl Watch {
     }
 
     /// Compares listing number `seq` with the last one; `states[i]` is what the events of the `i`-th watched terminal's
-    /// session last showed (`sessions` order). The sentences to post, one per change. A terminal that ended is no
-    /// longer watched; one missing from the listing keeps its last state.
-    pub(super) fn observe(&mut self, seq: u64, list: &[SessionInfo], states: &[Option<&str>]) -> Vec<String> {
-        self.observe_with_waits(seq, list, states, &[])
-    }
-
-    /// Same as [`observe`], supplementing EventStore states with live PTY permission/answer signals so hookless
-    /// agents (`agy`, `codex`, `opencode`) also surface `/approve` and `/deny` notices while watched.
+    /// session last showed (`sessions` order), supplemented with live PTY permission/answer signals (`waits`) so
+    /// hookless agents (`agy`, `codex`, `opencode`) also surface notices while watched. The sentences to post, one per
+    /// change. A terminal that ended is no longer watched; one missing from the listing keeps its last state.
     pub(super) fn observe_with_waits(
         &mut self,
         seq: u64,
         list: &[SessionInfo],
         states: &[Option<&str>],
-        waits: &[crate::aether::live_wait::Signal],
+        waits: &[Signal],
     ) -> Vec<String> {
         self.seen = Some(seq);
         let mut said = Vec::new();
@@ -142,8 +138,11 @@ impl Watch {
             match (w.last, now) {
                 (None, Activity::Exited(code)) => said.push(format!("{label} ya terminó{}; no queda nada que vigilar.", code_text(code))),
                 (Some(prev), Activity::Exited(code)) if !matches!(prev, Activity::Exited(_)) => said.push(format!("{label} terminó{}.", code_text(code))),
-                (Some(prev), Activity::Waiting) if prev != Activity::Waiting => {
+                (Some(prev), Activity::Waiting(Need::Permission)) if prev != Activity::Waiting(Need::Permission) => {
                     said.push(format!("{label} espera tu permiso: /approve t-{id} lo aprueba, /deny t-{id} lo rechaza.", id = w.id));
+                }
+                (Some(prev), Activity::Waiting(Need::Answer)) if prev != Activity::Waiting(Need::Answer) => {
+                    said.push(format!("{label} espera tu respuesta: /open t-{id} abre su terminal para responder.", id = w.id));
                 }
                 (Some(Activity::Working), Activity::Idle) => said.push(format!("{label} quedó en reposo tras trabajar.")),
                 _ => {}
@@ -161,16 +160,17 @@ impl Watch {
 fn activity_with_wait(
     s: &SessionInfo,
     state: Option<&str>,
-    wait: Option<crate::aether::live_wait::Need>,
+    wait: Option<Need>,
 ) -> Option<Activity> {
     if !s.alive {
         return Some(Activity::Exited(s.exit_code));
     }
-    if wait.is_some() {
-        return Some(Activity::Waiting);
+    if let Some(need) = wait {
+        return Some(Activity::Waiting(need));
     }
     match state {
-        Some("waiting-permission" | "waiting-answer") => Some(Activity::Waiting),
+        Some("waiting-permission") => Some(Activity::Waiting(Need::Permission)),
+        Some("waiting-answer") => Some(Activity::Waiting(Need::Answer)),
         Some("working" | "running-tool") => Some(Activity::Working),
         Some("idle" | "interrupted") => Some(Activity::Idle),
         Some(_) => None,
@@ -189,7 +189,6 @@ fn code_text(code: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aether::live_wait::Signal;
 
     fn agy_terminal(idle_ms: u64) -> SessionInfo {
         SessionInfo {
@@ -219,6 +218,25 @@ mod tests {
         let signal = Signal::for_test(&waiting, &screen);
         let notices = watch.observe_with_waits(2, std::slice::from_ref(&waiting), &[Some("working")], &[signal]);
         assert_eq!(notices, ["t-ag1 (agy · «compile») espera tu permiso: /approve t-ag1 lo aprueba, /deny t-ag1 lo rechaza."]);
-        assert_eq!(watch.activity_of("ag1").as_deref(), Some("Waiting"));
+        assert_eq!(watch.activity_of("ag1").as_deref(), Some("Waiting(Permission)"));
+    }
+
+    #[test]
+    fn live_pty_answer_wait_surfaces_reply_notice_without_approve_or_deny() {
+        let mut watch = Watch::default();
+        let working = agy_terminal(500);
+        assert!(watch.add("ag1".into(), Some(std::slice::from_ref(&working))));
+        assert!(watch.observe_with_waits(1, std::slice::from_ref(&working), &[Some("working")], &[]).is_empty());
+
+        let waiting = agy_terminal(6_000);
+        let screen: Vec<String> = "Choose an option:\n  1. Alpha\n  2. Beta\nEnter to select"
+            .lines().map(str::to_owned).collect();
+        let signal = Signal::for_test(&waiting, &screen);
+        assert_eq!(signal.prompt.need, Need::Answer);
+        let notices = watch.observe_with_waits(2, std::slice::from_ref(&waiting), &[Some("working")], std::slice::from_ref(&signal));
+        assert_eq!(notices, ["t-ag1 (agy · «compile») espera tu respuesta: /open t-ag1 abre su terminal para responder."]);
+        assert!(!notices[0].contains("/approve") && !notices[0].contains("/deny"));
+        assert_eq!(watch.activity_of("ag1").as_deref(), Some("Waiting(Answer)"));
+        assert!(watch.observe_with_waits(3, std::slice::from_ref(&waiting), &[Some("working")], &[signal]).is_empty());
     }
 }
