@@ -118,13 +118,26 @@ impl Watch {
     /// session last showed (`sessions` order). The sentences to post, one per change. A terminal that ended is no
     /// longer watched; one missing from the listing keeps its last state.
     pub(super) fn observe(&mut self, seq: u64, list: &[SessionInfo], states: &[Option<&str>]) -> Vec<String> {
+        self.observe_with_waits(seq, list, states, &[])
+    }
+
+    /// Same as [`observe`], supplementing EventStore states with live PTY permission/answer signals so hookless
+    /// agents (`agy`, `codex`, `opencode`) also surface `/approve` and `/deny` notices while watched.
+    pub(super) fn observe_with_waits(
+        &mut self,
+        seq: u64,
+        list: &[SessionInfo],
+        states: &[Option<&str>],
+        waits: &[crate::aether::live_wait::Signal],
+    ) -> Vec<String> {
         self.seen = Some(seq);
         let mut said = Vec::new();
         for (i, w) in self.items.iter_mut().enumerate() {
             let Some(s) = list.iter().find(|s| s.id == w.id) else { continue };
             w.program = s.program.clone();
             w.title = s.title.clone();
-            let Some(now) = activity(s, states.get(i).copied().flatten()) else { continue };
+            let wait = waits.iter().find(|sig| sig.matches(s)).map(|sig| sig.prompt.need);
+            let Some(now) = activity_with_wait(s, states.get(i).copied().flatten(), wait) else { continue };
             let label = w.label();
             match (w.last, now) {
                 (None, Activity::Exited(code)) => said.push(format!("{label} ya terminó{}; no queda nada que vigilar.", code_text(code))),
@@ -142,11 +155,19 @@ impl Watch {
     }
 }
 
-/// What the listing and the events say: an ended terminal; else the session's state when its events show one; else,
-/// for a terminal with no events, its output (`idle_ms`). `None` when nothing can be told.
-fn activity(s: &SessionInfo, state: Option<&str>) -> Option<Activity> {
+/// What the listing, live PTY waits, and events say: an ended terminal; else a live PTY wait; else the session's
+/// state when its events show one; else, for a terminal with no events, its output (`idle_ms`). `None` when nothing
+/// can be told.
+fn activity_with_wait(
+    s: &SessionInfo,
+    state: Option<&str>,
+    wait: Option<crate::aether::live_wait::Need>,
+) -> Option<Activity> {
     if !s.alive {
         return Some(Activity::Exited(s.exit_code));
+    }
+    if wait.is_some() {
+        return Some(Activity::Waiting);
     }
     match state {
         Some("waiting-permission" | "waiting-answer") => Some(Activity::Waiting),
@@ -163,4 +184,41 @@ fn activity(s: &SessionInfo, state: Option<&str>) -> Option<Activity> {
 
 fn code_text(code: Option<i64>) -> String {
     code.map(|c| format!(" con código {c}")).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aether::live_wait::Signal;
+
+    fn agy_terminal(idle_ms: u64) -> SessionInfo {
+        SessionInfo {
+            id: "ag1".into(),
+            program: "agy".into(),
+            title: "compile".into(),
+            cwd: "C:\\work\\app".into(),
+            linked_session_id: None,
+            started_ms: 100,
+            alive: true,
+            exit_code: None,
+            idle_ms: Some(idle_ms),
+            agents: vec![],
+        }
+    }
+
+    #[test]
+    fn live_pty_wait_surfaces_approve_and_deny_for_hookless_watched_agent() {
+        let mut watch = Watch::default();
+        let working = agy_terminal(500);
+        assert!(watch.add("ag1".into(), Some(std::slice::from_ref(&working))));
+        assert!(watch.observe_with_waits(1, std::slice::from_ref(&working), &[Some("working")], &[]).is_empty());
+
+        let waiting = agy_terminal(6_000);
+        let screen: Vec<String> = include_str!("../../../../tests/fixtures/pty_wait/agy-approval.txt")
+            .lines().map(str::to_owned).collect();
+        let signal = Signal::for_test(&waiting, &screen);
+        let notices = watch.observe_with_waits(2, std::slice::from_ref(&waiting), &[Some("working")], &[signal]);
+        assert_eq!(notices, ["t-ag1 (agy · «compile») espera tu permiso: /approve t-ag1 lo aprueba, /deny t-ag1 lo rechaza."]);
+        assert_eq!(watch.activity_of("ag1").as_deref(), Some("Waiting"));
+    }
 }

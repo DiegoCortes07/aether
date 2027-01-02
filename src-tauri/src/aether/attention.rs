@@ -80,9 +80,7 @@ impl Lookout {
             let watched = aether.missions.lock().unwrap().iter().any(|m| m.hosted == wait.source.hosted
                 && m.settled.is_none() && !m.discarded && m.merged.is_none());
             if !watched {
-                let text = format!("{} · t-{}: posible {} pendiente (heurística PTY). Revisa el diálogo en su terminal.",
-                    wait.source.agent, wait.source.hosted, wait.prompt.need.label());
-                Aether::emit_background_notice(&engine, &aether.sink, conversation.as_deref(), text);
+                Aether::emit_background_notice(&engine, &aether.sink, conversation.as_deref(), dialog_notice(&wait));
             }
             self.announced.push(wait);
         }
@@ -157,6 +155,18 @@ impl Lookout {
             }
         }
     }
+}
+
+fn dialog_notice(wait: &super::live_wait::Signal) -> String {
+    let hint = match wait.prompt.need {
+        super::live_wait::Need::Permission => format!(
+            "Responde desde el chat con /approve t-{0} o /deny t-{0}, o revisa el diálogo en su terminal.",
+            wait.source.hosted
+        ),
+        super::live_wait::Need::Answer => "Revisa el diálogo en su terminal.".to_owned(),
+    };
+    format!("{} · t-{}: posible {} pendiente (heurística PTY). {hint}",
+        wait.source.agent, wait.source.hosted, wait.prompt.need.label())
 }
 
 fn label(row: &SessionRow, folder: Option<&str>) -> String {
@@ -289,5 +299,33 @@ impl Aether {
             ToolOutcome::Ask(question) => question,
             ToolOutcome::Result(reply) => super::refusal::why(&reply).unwrap_or(&reply).to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_notice_tests {
+    use super::*;
+    use crate::terminal::protocol::SessionInfo;
+
+    #[test]
+    fn pty_permission_dialog_notice_includes_chat_approve_and_deny_commands() {
+        let host = SessionInfo {
+            id: "ag1".into(),
+            program: "agy".into(),
+            title: "compile".into(),
+            cwd: "C:\\work\\app".into(),
+            linked_session_id: None,
+            started_ms: 100,
+            alive: true,
+            exit_code: None,
+            idle_ms: Some(10_000),
+            agents: vec![],
+        };
+        let screen: Vec<String> = include_str!("../../tests/fixtures/pty_wait/agy-approval.txt")
+            .lines().map(str::to_owned).collect();
+        let wait = super::super::live_wait::Signal::for_test(&host, &screen);
+        let text = dialog_notice(&wait);
+        assert!(text.contains("t-ag1") && text.contains("permiso") && text.contains("heurística PTY"), "{text}");
+        assert!(text.contains("/approve t-ag1") && text.contains("/deny t-ag1"), "{text}");
     }
 }

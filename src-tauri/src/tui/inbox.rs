@@ -508,19 +508,90 @@ pub(super) fn claude_dialog(screen: &[String]) -> Option<Dialog> {
 
 /// Whether `item` is Claude Code's own session (not Gentle Shell or another program that runs on Claude).
 fn claude_code(item: &Item) -> bool {
-    matches!(&item.agent, Some((agent, None)) if agent == "claude")
+    exact_agent(item, "claude")
+}
+
+/// Whether `item` is the native session of `expected` (not wrapped in another source like Gentle Shell).
+fn exact_agent(item: &Item, expected: &str) -> bool {
+    matches!(&item.agent, Some((agent, None)) if agent == expected)
+}
+
+/// Antigravity's `(y/n)` / `[y/n]` confirmation prompt at the end of `screen`, with no composer below it.
+fn yn_dialog(screen: &[String]) -> bool {
+    let start = screen.len().saturating_sub(DIALOG_ROWS);
+    let rows = crate::pty_wait::after_composer(&screen[start..]);
+    let flat_rows: Vec<String> = rows.iter().map(|row| flat(row)).filter(|row| !row.is_empty()).collect();
+    if flat_rows.is_empty()
+        || flat_rows.iter().any(|row| row.contains("entertoconfirm") || row.contains("entertoselect") || row.contains("1.yes"))
+    {
+        return false;
+    }
+    const YN: [&str; 4] = ["(y/n)", "[y/n]", "(yes/no)", "[yes/no]"];
+    flat_rows.iter().rev().take(6).any(|row| YN.iter().any(|token| row.contains(token)))
+}
+
+/// Codex's permission dialog at the end of `screen`: question header, cursor `›` on `1. Yes…`, and a numbered `No`
+/// row backed by Esc (`(esc)` or `esc to cancel`).
+fn codex_dialog(screen: &[String]) -> Option<Dialog> {
+    let start = screen.len().saturating_sub(DIALOG_ROWS);
+    let rows: Vec<String> = crate::pty_wait::after_composer(&screen[start..]).iter().map(|row| flat(row)).collect();
+    const ASKS: [&str; 4] = [
+        "wouldyouliketorunthefollowingcommand", "wouldyouliketomakethefollowingedits",
+        "wouldyouliketograntthesepermissions", "doyouwanttoapprovenetworkaccess",
+    ];
+    let asked = rows.iter().rposition(|row| ASKS.iter().any(|q| row.contains(q)))?;
+    let yes = asked + 1 + rows[asked + 1..].iter().position(|row| row.contains("1.yes"))?;
+    let at = rows[yes].find("1.yes")?;
+    let cursor = rows[yes][..at].ends_with('›') || rows[yes][..at].ends_with('❯');
+    let not_always = !rows[yes][at + "1.yes".len()..].starts_with(",anddon't");
+    let no_at = yes + 1 + rows[yes + 1..].iter().position(|row| row.contains(".no,") || row.contains(".no("))?;
+    let no_row = &rows[no_at];
+    let marker = no_row.find(".no,").or_else(|| no_row.find(".no("))?;
+    let digit = no_row[..marker].chars().last().filter(char::is_ascii_digit)?;
+    let others = rows[yes + 1..no_at].iter().all(|row| !row.contains('›') && !row.contains('❯'));
+    let has_esc = no_row.contains("(esc)") || rows[no_at..].iter().any(|row| row.contains("esctocancel") || row.contains("esctogoback"));
+    (cursor && not_always && others && has_esc && digit != '1').then_some(Dialog { no: digit })
+}
+
+/// OpenCode's permission modal at the end of `screen`: explicit approval header/option with Deny/Reject and confirm control.
+fn opencode_dialog(screen: &[String]) -> bool {
+    let start = screen.len().saturating_sub(DIALOG_ROWS);
+    let rows: Vec<String> = crate::pty_wait::after_composer(&screen[start..]).iter().map(|row| flat(row)).collect();
+    let has_allow = rows.iter().any(|row| row.contains("allowonce") || row.contains("permissionrequired"));
+    let has_deny = rows.iter().any(|row| row.contains("deny") || row.contains("reject"));
+    let has_confirm = rows.iter().any(|row| row.contains("enterconfirm") || row.contains("entertoconfirm") || row.contains("permissionrequired"));
+    has_allow && has_deny && has_confirm
 }
 
 /// The answers of `item` (S4), the first one lit. `screen` is its hosted terminal's screen as the sheet last read it.
-/// A permission has answers only when `claude_dialog` reads Claude Code's dialog there; any other one is answered in
-/// its own terminal (`o`).
+/// A permission has answers only when the screen draws the exact format of that program (`claude_dialog`, `yn_dialog`
+/// for Antigravity, `codex_dialog` for Codex, `opencode_dialog` for OpenCode); any other one is answered in its own
+/// terminal (`o`).
 pub(super) fn choices(item: &Item, screen: Option<&[String]>) -> Vec<Choice> {
     let choice = |key, label: &str, answer, said| Choice { key, label: label.to_owned(), answer, said };
     match &item.need {
-        Need::Permission { .. } => match (&item.hosted, screen.and_then(claude_dialog)) {
-            (Some(_), Some(dialog)) if claude_code(item) => vec![
+        Need::Permission { .. } => match (&item.hosted, screen) {
+            (Some(_), Some(screen)) if claude_code(item) => match claude_dialog(screen) {
+                Some(dialog) => vec![
+                    choice('1', "Sí", Answer::Keys(b"\r"), "respondiste: sí"),
+                    choice(dialog.no, "No", Answer::Keys(b"\x1b"), "respondiste: no"),
+                ],
+                None => Vec::new(),
+            },
+            (Some(_), Some(screen)) if exact_agent(item, "agy") && yn_dialog(screen) => vec![
+                choice('y', "Sí", Answer::Keys(b"y\r"), "respondiste: sí"),
+                choice('n', "No", Answer::Keys(b"n\r"), "respondiste: no"),
+            ],
+            (Some(_), Some(screen)) if exact_agent(item, "codex") => match codex_dialog(screen) {
+                Some(dialog) => vec![
+                    choice('1', "Sí", Answer::Keys(b"\r"), "respondiste: sí"),
+                    choice(dialog.no, "No", Answer::Keys(b"\x1b"), "respondiste: no"),
+                ],
+                None => Vec::new(),
+            },
+            (Some(_), Some(screen)) if exact_agent(item, "opencode") && opencode_dialog(screen) => vec![
                 choice('1', "Sí", Answer::Keys(b"\r"), "respondiste: sí"),
-                choice(dialog.no, "No", Answer::Keys(b"\x1b"), "respondiste: no"),
+                choice('n', "No", Answer::Keys(b"\x1b"), "respondiste: no"),
             ],
             _ => Vec::new(),
         },
@@ -1024,4 +1095,70 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         lines[2] = radar::clean(&format!("{}…", lines[2]), width);
     }
     lines.into_iter().map(|l| radar::clean(&l, width)).collect()
+}
+
+#[cfg(test)]
+mod non_claude_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct CaptureKeys {
+        writes: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl ScreenKeys for CaptureKeys {
+        fn write_if_screen(&self, _: &str, data: &[u8], _: &[String]) -> Result<(), TermError> {
+            self.writes.borrow_mut().push(data.to_vec());
+            Ok(())
+        }
+    }
+
+    fn hosted_perm(agent: &str) -> Item {
+        Item {
+            id: format!("perm:{agent}"),
+            need: Need::Permission { tool: Some("run_command".into()), detail: Some("cargo build".into()) },
+            agent: Some((agent.into(), None)),
+            cloud_profile: None,
+            project: Some("C:\\work\\app".into()),
+            model: None,
+            since: Some(1_000),
+            row: Some(format!("s-{agent}")),
+            hosted: Some("h1".into()),
+        }
+    }
+
+    #[test]
+    fn agy_codex_and_opencode_permission_dialogs_expose_strict_inbox_choices() {
+        let agy_screen: Vec<String> = include_str!("../../tests/fixtures/pty_wait/agy-approval.txt")
+            .lines().map(str::to_owned).collect();
+        let agy = hosted_perm("agy");
+        let agy_choices = choices(&agy, Some(&agy_screen));
+        assert_eq!(
+            agy_choices.iter().map(|c| (c.key, c.answer.clone())).collect::<Vec<_>>(),
+            [('y', Answer::Keys(b"y\r")), ('n', Answer::Keys(b"n\r"))]
+        );
+        let keys = CaptureKeys { writes: RefCell::new(vec![]) };
+        assert_eq!(answer_permission(&keys, &agy, Some(&agy_screen), 'y'), Sent::Answered("respondiste: sí"));
+        assert_eq!(answer_permission(&keys, &agy, Some(&agy_screen), 'n'), Sent::Answered("respondiste: no"));
+        assert_eq!(*keys.writes.borrow(), vec![b"y\r".to_vec(), b"n\r".to_vec()]);
+        assert!(choices(&agy, Some(&vec!["Allow this action? (y/n)".into(), "> ".into()])).is_empty());
+
+        let codex_screen: Vec<String> = include_str!("../../tests/fixtures/pty_wait/codex-approval.txt")
+            .lines().map(str::to_owned).collect();
+        let codex = hosted_perm("codex");
+        assert_eq!(
+            choices(&codex, Some(&codex_screen)).iter().map(|c| (c.key, c.answer.clone())).collect::<Vec<_>>(),
+            [('1', Answer::Keys(b"\r")), ('3', Answer::Keys(b"\x1b"))]
+        );
+
+        let opencode_screen = vec![
+            "Permission required".into(),
+            "  Allow once   Allow always   Deny   enter confirm".into(),
+        ];
+        let opencode = hosted_perm("opencode");
+        assert_eq!(
+            choices(&opencode, Some(&opencode_screen)).iter().map(|c| (c.key, c.answer.clone())).collect::<Vec<_>>(),
+            [('1', Answer::Keys(b"\r")), ('n', Answer::Keys(b"\x1b"))]
+        );
+    }
 }

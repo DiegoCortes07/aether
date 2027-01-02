@@ -114,6 +114,90 @@ pub fn key_for(intent: &str) -> Option<(&'static str, &'static [u8])> {
 /// Whether an intent answers a permission prompt, so the agent must be waiting at one.
 pub fn answers_prompt(intent: &str) -> bool { matches!(intent, "approve" | "deny") }
 
+fn flat_prompt(line: &str) -> String {
+    line.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether the visible prompt expects a literal `y`/`n` confirmation rather than Enter/Esc on a selection menu.
+fn is_yn_prompt(raw: &[String]) -> bool {
+    let trimmed = echo::drawn_end(raw);
+    let after = crate::pty_wait::after_composer(trimmed);
+    let lines: Vec<String> = after.iter().map(|l| flat_prompt(l)).filter(|l| !l.is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(20)..];
+    if tail.iter().any(|l| l.contains("entertoconfirm") || l.contains("entertoselect") || l.contains("1.yes")) {
+        return false;
+    }
+    let bottom = &tail[tail.len().saturating_sub(8)..];
+    const YN: [&str; 4] = ["(y/n)", "[y/n]", "(yes/no)", "[yes/no]"];
+    bottom.iter().any(|l| YN.iter().any(|m| l.contains(m)))
+}
+
+/// Bytes to send for `intent`, adapting `approve`/`deny` to `y\r`/`n\r` when the prompt explicitly asks `(y/n)`.
+fn key_bytes_for_screen(intent: &str, raw: &[String]) -> Option<&'static [u8]> {
+    if answers_prompt(intent) && is_yn_prompt(raw) {
+        return match intent {
+            "approve" => Some(b"y\r"),
+            "deny" => Some(b"n\r"),
+            _ => None,
+        };
+    }
+    key_for(intent).map(|(_, bytes)| bytes)
+}
+
+/// Prefer the rendered terminal screen (where answered dialogs disappear), falling back to transcript tail.
+fn read_key_screen(term: &dyn Terminals, hosted_id: &str) -> Result<Vec<String>, TermError> {
+    if let Ok(rows) = term.screen(hosted_id) {
+        let drawn = echo::drawn_end(&rows);
+        if !drawn.is_empty() {
+            return Ok(drawn.to_vec());
+        }
+    }
+    term.tail(hosted_id, KEY_SCREEN_READ)
+}
+
+/// Live PTY confirmation for agents whose adapters emit no native `PermissionRequest` (`agy`, `codex`, `opencode`).
+fn pty_permission_waiting(agent: &str, raw: &[String]) -> bool {
+    if crate::pty_wait::agent_of(agent).is_none() {
+        return false;
+    }
+    let trimmed = echo::drawn_end(raw);
+    let after = crate::pty_wait::after_composer(trimmed);
+    let rows = &after[after.len().saturating_sub(20)..];
+    if rows.is_empty() {
+        return false;
+    }
+    if crate::pty_wait::permission_line(rows, true).is_some() {
+        return true;
+    }
+    let flats: Vec<String> = rows.iter().map(|line| flat_prompt(line)).collect();
+    const APPROVAL: [&str; 6] = [
+        "requiresapproval", "needsyourapproval", "waitingforapproval",
+        "approvalrequired", "[y/n]", "(y/n)",
+    ];
+    if flats.iter().any(|f| APPROVAL.iter().any(|a| f.contains(a))) {
+        return true;
+    }
+    const ASKS: [&str; 5] = [
+        "doyouwanttoproceed", "wouldyouliketorunthefollowingcommand",
+        "wouldyouliketomakethefollowingedits", "wouldyouliketograntthesepermissions",
+        "doyouwanttoapprovenetworkaccess",
+    ];
+    const ASKS_WITH_OPTIONS: [&str; 3] = ["hooksneedreview", "hooksareneworchanged.", "hookisneworchanged."];
+    const OPTIONS: [&str; 5] = [
+        "yes,anddon'taskagain", "yes,allow", "entertoconfirm",
+        "trustallandcontinue", "continuewithouttrusting",
+    ];
+    if let Some(at) = flats.iter().rposition(|f| {
+        ASKS.iter().any(|w| f.contains(w)) || ASKS_WITH_OPTIONS.iter().any(|w| f.contains(w))
+    }) {
+        let yes = ASKS.iter().any(|w| flats[at].contains(w));
+        if flats[at..].iter().any(|f| OPTIONS.iter().any(|w| f.contains(w)) || (yes && f.contains("yes"))) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The last non-blank lines of a terminal, one line each, redacted: what a key action shows and compares.
 fn screen_of(raw: &[String]) -> Vec<String> {
     let lines: Vec<String> = raw.iter().map(|l| redact(&clean(l, KEY_LINE_CHARS))).filter(|l| !l.trim().is_empty()).collect();
@@ -500,12 +584,18 @@ struct Stored {
     remember: Option<Result<String, &'static str>>,
 }
 
+/// How an answer key's permission prompt was verified at proposal time, so execution rechecks the same source.
+enum KeyExpect {
+    Events(Vec<String>),
+    Pty { agent: String, screen: Vec<String> },
+}
+
 enum Plan {
     Write { hosted_id: String, owner: ExpectedOwner, text: String },
     Kill { hosted_id: String, owner: Option<ExpectedOwner> },
     Spawn { program: String, cwd: String, launch: LaunchOptions },
-    /// One allowlisted key to the owner. `expect`: the screen an answer was proposed for, which must still be there.
-    Key { hosted_id: String, owner: ExpectedOwner, bytes: &'static [u8], expect: Option<Vec<String>> },
+    /// One allowlisted key to the owner. `expect`: the prompt an answer was proposed for, which must still be there.
+    Key { hosted_id: String, owner: ExpectedOwner, bytes: &'static [u8], expect: Option<KeyExpect> },
     /// `stop`: the owner the terminal had when it was proposed, when it still ran (it is stopped first).
     Restart { hosted_id: String, started_ms: u64, stop: Option<Option<ExpectedOwner>>, program: String, cwd: String, title: String, launch: LaunchOptions, resume: Option<String> },
     /// A session of the program's own store, which must still be closed when the user says yes.
@@ -777,16 +867,27 @@ impl Registry {
             ACTION_KEY => {
                 if !auto.confirm_only { return Err(invalid("Una tecla solo se pulsa desde un comando que escribiste, siempre con tu confirmación")); }
                 let intent = raw.payload.trim();
-                let (_, bytes) = key_for(intent).ok_or_else(|| invalid("Esa tecla no está permitida: solo approve, deny o interrupt"))?;
+                if key_for(intent).is_none() {
+                    return Err(invalid("Esa tecla no está permitida: solo approve, deny o interrupt"));
+                }
                 let (target, _) = context.resolve(term, &raw.target_session)?;
                 let owner = target.owner.clone().ok_or_else(|| invalid("Esa terminal no tiene un agente identificado al que escribirle"))?;
-                // An answer needs a question: the agent's own permission request, as its events show it.
-                if answers_prompt(intent) && !auto.waiting.contains(&owner.session_id) {
-                    return Err(invalid("Radar no ve que ese agente esté esperando un permiso ahora (su estado es otro o es desconocido); no se envió nada"));
-                }
-                let raw_screen = term.tail(&target.hosted_id, KEY_SCREEN_READ).map_err(|_| invalid("No se pudo leer la terminal del agente; no se envió nada"))?;
+                let raw_screen = read_key_screen(term, &target.hosted_id).map_err(|_| invalid("No se pudo leer la terminal del agente; no se envió nada"))?;
                 screen = screen_of(&raw_screen);
-                let expect = answers_prompt(intent).then(|| screen.clone());
+                // An answer needs a question: either a native permission event, or a live PTY approval prompt for
+                // hookless agents (`agy`, `codex`, `opencode`).
+                let expect = if answers_prompt(intent) {
+                    if auto.waiting.contains(&owner.session_id) {
+                        Some(KeyExpect::Events(screen.clone()))
+                    } else if pty_permission_waiting(&target.agent, &raw_screen) {
+                        Some(KeyExpect::Pty { agent: target.agent.clone(), screen: screen.clone() })
+                    } else {
+                        return Err(invalid("Radar no ve que ese agente esté esperando un permiso ahora (su estado es otro o es desconocido); no se envió nada"));
+                    }
+                } else {
+                    None
+                };
+                let bytes = key_bytes_for_screen(intent, &raw_screen).ok_or_else(|| invalid("Esa tecla no está permitida: solo approve, deny o interrupt"))?;
                 (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: intent.to_owned(), explanation, launch: LaunchOptions::default() },
                     Plan::Key { hosted_id: target.hosted_id.clone(), owner, bytes, expect }, label(&target))
             }
@@ -1288,11 +1389,26 @@ fn run_detailed(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: ech
             // An answer goes only to the question the user saw: an agent that no longer waits at its permission prompt
             // (it was answered elsewhere, or moved on), or a changed screen, means it was answered or replaced.
             if let Some(expect) = expect {
-                if !waiting.contains(&owner.session_id) {
-                    return Err("Radar ya no ve que ese agente esté esperando un permiso; no se envió nada".into());
+                match expect {
+                    KeyExpect::Events(expected_screen) => {
+                        if !waiting.contains(&owner.session_id) {
+                            return Err("Radar ya no ve que ese agente esté esperando un permiso; no se envió nada".into());
+                        }
+                        let raw_now = read_key_screen(term, hosted_id).map_err(|_| "No se pudo leer la terminal del agente; no se envió nada".to_owned())?;
+                        if screen_of(&raw_now) != *expected_screen {
+                            return Err("La pregunta del agente cambió desde que te la mostré; no se envió nada".into());
+                        }
+                    }
+                    KeyExpect::Pty { agent, screen: expected_screen } => {
+                        let raw_now = read_key_screen(term, hosted_id).map_err(|_| "No se pudo leer la terminal del agente; no se envió nada".to_owned())?;
+                        if !pty_permission_waiting(agent, &raw_now) {
+                            return Err("Radar ya no ve que ese agente esté esperando un permiso; no se envió nada".into());
+                        }
+                        if screen_of(&raw_now) != *expected_screen {
+                            return Err("La pregunta del agente cambió desde que te la mostré; no se envió nada".into());
+                        }
+                    }
                 }
-                let now = term.tail(hosted_id, KEY_SCREEN_READ).map(|raw| screen_of(&raw)).map_err(|_| "No se pudo leer la terminal del agente; no se envió nada".to_owned())?;
-                if now != *expect { return Err("La pregunta del agente cambió desde que te la mostré; no se envió nada".into()); }
             }
             term.write_guarded(hosted_id, bytes, owner).map_err(|_| "El agente ya no acepta la tecla; no se envió".to_owned())?;
             Ok(said("Tecla enviada."))
@@ -1348,3 +1464,147 @@ fn run_detailed(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: ech
 mod tests;
 #[cfg(test)]
 mod message_live;
+#[cfg(test)]
+mod pty_key_tests {
+    use super::*;
+
+    struct PtyHost {
+        sessions: Mutex<Vec<SessionInfo>>,
+        screen: Mutex<Option<Vec<String>>>,
+        tail: Mutex<Vec<String>>,
+        writes: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl PtyHost {
+        fn new(program: &str, linked: Option<&str>, screen: Option<Vec<String>>, tail: Vec<String>) -> Self {
+            Self {
+                sessions: Mutex::new(vec![SessionInfo {
+                    id: "ag1".into(),
+                    program: program.into(),
+                    title: program.into(),
+                    cwd: "C:\\work\\app".into(),
+                    linked_session_id: linked.map(str::to_owned),
+                    started_ms: 100,
+                    alive: true,
+                    exit_code: None,
+                    idle_ms: Some(6_000),
+                    agents: vec![],
+                }]),
+                screen: Mutex::new(screen),
+                tail: Mutex::new(tail),
+                writes: Mutex::new(vec![]),
+            }
+        }
+    }
+
+    impl Terminals for PtyHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            Ok(())
+        }
+        fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
+        fn screen(&self, _: &str) -> Result<Vec<String>, TermError> {
+            self.screen.lock().unwrap().clone().ok_or_else(TermError::bad_request)
+        }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Err(TermError::not_found()) }
+    }
+
+    fn key_ctx(mem: &Memory) -> AutoContext<'_> {
+        AutoContext {
+            settings: AutonomySettings::default(),
+            memory: Some(mem),
+            only_sessions: None,
+            waiting: &[],
+            roots: &[],
+            launch_folders: &[],
+            confirm_only: true,
+        }
+    }
+
+    fn raw_key(intent: &str) -> RawProposal {
+        RawProposal {
+            title: "Permiso".into(),
+            target_session: "t-ag1".into(),
+            action: ACTION_KEY.into(),
+            payload: intent.into(),
+            explanation: String::new(),
+            launch: LaunchOptions::default(),
+        }
+    }
+
+    #[test]
+    fn agy_yn_permission_prompt_can_be_approved_and_denied_without_event_store_wait() {
+        let agy_screen: Vec<String> = include_str!("../../tests/fixtures/pty_wait/agy-approval.txt")
+            .lines().map(str::to_owned).collect();
+        for (intent, expected) in [("approve", b"y\r".as_slice()), ("deny", b"n\r".as_slice())] {
+            let host = PtyHost::new("agy", None, Some(agy_screen.clone()), vec!["stale".into()]);
+            let reg = Registry::new();
+            let mem = Memory::open_in_memory().unwrap();
+            let Issued::Pending(issued) = reg.issue_with(&raw_key(intent), &host, &[], &key_ctx(&mem), 1_000).unwrap() else {
+                panic!("key actions always confirm");
+            };
+            assert!(issued.screen.iter().any(|l| l.contains("Allow this action? (y/n)")), "{:?}", issued.screen);
+            reg.execute_confirmed(&issued.token, &issued.proposal, None, &host, Some(&mem), &[], 1_001).unwrap();
+            assert_eq!(*host.writes.lock().unwrap(), vec![expected.to_vec()], "{intent}");
+        }
+    }
+
+    #[test]
+    fn codex_and_opencode_pty_prompts_send_enter_and_esc_without_event_store_wait() {
+        let codex_screen: Vec<String> = include_str!("../../tests/fixtures/pty_wait/codex-approval.txt")
+            .lines().map(str::to_owned).collect();
+        let opencode_screen = vec![
+            "Permission required".into(),
+            "  cargo build".into(),
+            "  Allow once   Allow always   Deny   enter confirm".into(),
+        ];
+        for (program, screen) in [("codex", codex_screen), ("opencode", opencode_screen)] {
+            for (intent, expected) in [("approve", b"\r".as_slice()), ("deny", b"\x1b".as_slice())] {
+                let host = PtyHost::new(program, Some("s-1"), Some(screen.clone()), vec![]);
+                let reg = Registry::new();
+                let mem = Memory::open_in_memory().unwrap();
+                let Issued::Pending(issued) = reg.issue_with(&raw_key(intent), &host, &[], &key_ctx(&mem), 1_000).unwrap() else {
+                    panic!("key actions always confirm");
+                };
+                reg.execute_confirmed(&issued.token, &issued.proposal, None, &host, Some(&mem), &[], 1_001).unwrap();
+                assert_eq!(*host.writes.lock().unwrap(), vec![expected.to_vec()], "{program} {intent}");
+            }
+        }
+    }
+
+    #[test]
+    fn pty_permission_refuses_stale_tail_vanished_prompt_and_changed_prompt() {
+        let agy_screen: Vec<String> = include_str!("../../tests/fixtures/pty_wait/agy-approval.txt")
+            .lines().map(str::to_owned).collect();
+        let reg = Registry::new();
+        let mem = Memory::open_in_memory().unwrap();
+
+        // Rendered screen takes precedence over stale prompt in transcript tail.
+        let stale_tail = PtyHost::new("agy", None, Some(vec!["> ".into()]), agy_screen.clone());
+        let err = reg.issue_with(&raw_key("approve"), &stale_tail, &[], &key_ctx(&mem), 1_000).unwrap_err();
+        assert!(err.message.contains("esperando un permiso"), "{}", err.message);
+
+        // Prompt disappears before user confirms -> refused and nothing written.
+        let vanished = PtyHost::new("agy", None, Some(agy_screen.clone()), vec![]);
+        let Issued::Pending(issued) = reg.issue_with(&raw_key("approve"), &vanished, &[], &key_ctx(&mem), 1_000).unwrap() else {
+            panic!("confirm");
+        };
+        *vanished.screen.lock().unwrap() = Some(vec!["Compiling app...".into()]);
+        let err = reg.execute_confirmed(&issued.token, &issued.proposal, None, &vanished, Some(&mem), &[], 1_001).unwrap_err();
+        assert_eq!(err.message, "Radar ya no ve que ese agente esté esperando un permiso; no se envió nada");
+        assert!(vanished.writes.lock().unwrap().is_empty());
+
+        // Prompt changes to another question before user confirms -> refused and nothing written.
+        let changed = PtyHost::new("agy", None, Some(agy_screen), vec![]);
+        let Issued::Pending(issued) = reg.issue_with(&raw_key("approve"), &changed, &[], &key_ctx(&mem), 1_000).unwrap() else {
+            panic!("confirm");
+        };
+        *changed.screen.lock().unwrap() = Some(vec!["Tool call: run_command".into(), "rm -rf /tmp/x".into(), "Allow this action? (y/n)".into()]);
+        let err = reg.execute_confirmed(&issued.token, &issued.proposal, None, &changed, Some(&mem), &[], 1_001).unwrap_err();
+        assert_eq!(err.message, "La pregunta del agente cambió desde que te la mostré; no se envió nada");
+        assert!(changed.writes.lock().unwrap().is_empty());
+    }
+}
