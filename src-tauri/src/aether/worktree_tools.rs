@@ -996,7 +996,7 @@ impl Aether {
     }
 }
 
-const GIT_ONLY_INTEGRATION: &str = "Git-only bloquea la integración automática en este PC, incluso sin pruebas. Para fusionar solo una rama local sin verificar ni recompilar, pide «git merge <rama>» en la rama de destino y confirma por escrito. Para integrar con pruebas, usa la validación externa.";
+const GIT_ONLY_INTEGRATION: &str = "Git-only bloquea la integración automática en este PC, incluso sin pruebas. Para fusionar solo una rama local sin verificar ni recompilar, usa project_process con «git merge <rama>» en la rama de destino limpia y confirma por escrito (compatible con Git LFS instalado si el repo no usa filtros); no pidas al usuario un `git merge` manual bloqueado en la shell. Para integrar con pruebas, usa la validación externa.";
 
 // Never interpret a malformed flag as consent to drop a requested step.
 fn manual_merge_request(call: &Call, request: &integrate::Request, rebuild: bool) -> bool {

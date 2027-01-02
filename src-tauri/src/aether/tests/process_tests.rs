@@ -867,3 +867,91 @@ fn changing_the_entry_point_or_revoking_permission_cancels_the_plan() {
         assert!(!r.memory.audit_list(100).iter().any(|a| a.action_kind == "aether_project_process"));
     }
 }
+
+#[test]
+fn git_only_divergent_merge_with_external_lfs_succeeds_for_clean_and_conflicting_merges() {
+    for conflict in [false, true] {
+        let (r, repo) = isolated_git_chat("git merge reports");
+        let path = &repo.repo;
+        r.memory.cloud_enable_for_test(path);
+        fixture_git(path, &["config", "core.autocrlf", "false"]);
+        std::fs::write(path.join("extensions.txt"), "plugins\n").unwrap();
+        fixture_git(path, &["add", "--", "extensions.txt"]);
+        fixture_git(path, &["commit", "-m", "base text"]);
+        fixture_git(path, &["switch", "-c", "reports"]);
+        let source = if conflict { "extensions.txt" } else { "extra.txt" };
+        std::fs::write(path.join(source), "plugins\nreports\n").unwrap();
+        fixture_git(path, &["add", "--", source]);
+        fixture_git(path, &["commit", "-m", "add reports"]);
+        let incoming = fixture_git(path, &["rev-parse", "HEAD"]);
+        fixture_git(path, &["switch", "main"]);
+        std::fs::write(path.join("extensions.txt"), "plugins\nanalytics\n").unwrap();
+        fixture_git(path, &["commit", "-am", "local text"]);
+        let before = fixture_git(path, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.root.join("fixture.system"),
+            "[filter \"lfs\"]\nclean = false\nsmudge = false\nprocess = false\nrequired = true\n").unwrap();
+        r.aether.attach();
+        if conflict {
+            r.seq.replies.lock().unwrap().push_back(r#"{"replacement":"analytics\nreports\n"}"#.into());
+        }
+        r.seq.replies.lock().unwrap().push_back(r#"{"say":"Fusión completada."}"#.into());
+        let ask = r.aether.say("Fusiona la rama reports en main").unwrap().reply;
+        assert!(ask.contains("git merge reports"), "{ask}");
+        let started = r.aether.say("sí").unwrap().reply;
+        assert!(started.contains("PID"), "git-only + external LFS must not block local merge (conflict={conflict}): {started}");
+        wait_for_git(&r);
+        assert_eq!(fixture_git(path, &["show", "-s", "--format=%P", "HEAD"]), format!("{before} {incoming}"));
+        assert_eq!(fixture_git(path, &["show", "HEAD:extensions.txt"]),
+            if conflict { "plugins\nanalytics\nreports" } else { "plugins\nanalytics" });
+        if !conflict { assert_eq!(fixture_git(path, &["show", "HEAD:extra.txt"]), "plugins\nreports"); }
+        assert!(fixture_git(path, &["status", "--porcelain"]).is_empty());
+        assert!(r.memory.cloud_git_only(path), "git-only policy must remain active after local merge");
+    }
+}
+
+#[test]
+fn git_only_merge_conflict_resolution_still_blocks_when_an_agent_is_active_in_project() {
+    let (r, repo) = isolated_git_chat("git merge topic");
+    let path = &repo.repo;
+    r.memory.cloud_enable_for_test(path);
+    fixture_git(path, &["config", "core.autocrlf", "false"]);
+    topic(&repo, "topic", "README.md");
+    std::fs::write(path.join("README.md"), "main change\n").unwrap();
+    fixture_git(path, &["commit", "-am", "main change"]);
+    let before = fixture_git(path, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.root.join("fixture.system"),
+        "[filter \"lfs\"]\nclean = false\nsmudge = false\nprocess = false\nrequired = true\n").unwrap();
+    r.aether.attach();
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"Detenido por agente activo."}"#.into());
+    r.aether.say("Fusiona la rama topic en main").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    // Simulate a live non-idle agent in the repository before approval executes conflict resolution.
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        id: "active-1".into(), program: "codex".into(), title: "busy".into(),
+        cwd: path.to_string_lossy().into_owned(), linked_session_id: None,
+        started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    });
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("agente activo") && !reply.contains("PID"), "{reply}");
+    assert_eq!(fixture_git(path, &["rev-parse", "HEAD"]), before);
+    assert!(fixture_git(path, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn blocked_merge_after_approval_surfaces_non_retry_manual_merge_receipt() {
+    let (r, repo) = isolated_git_chat("git merge topic");
+    r.memory.cloud_enable_for_test(&repo.repo);
+    topic(&repo, "topic", "README.md");
+    std::fs::write(repo.repo.join("README.md"), "main").unwrap();
+    fixture_git(&repo.repo, &["commit", "-am", "changed on main"]);
+    r.seq.replies.lock().unwrap().push_back(r#"{"blocked":true}"#.into());
+    r.seq.replies.lock().unwrap().push_back(r#"{"say":"La fusión quedó bloqueada por conflictos en README.md."}"#.into());
+    r.aether.say("Fusiona la rama topic en main").unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("conflictos"), "{reply}");
+    let prompts = r.prompts();
+    let followup = prompts.last().expect("follow-up prompt after merge refusal");
+    assert!(followup.contains("local merge blocked/failed")
+        && followup.contains("do not force, blindly repeat, or instruct the user to repeat a blocked manual `git merge`"),
+        "{followup}");
+}

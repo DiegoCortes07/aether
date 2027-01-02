@@ -459,9 +459,22 @@ fn check_permission(chat: &Aether, folder: &Path) -> Result<(), String> {
 
 /// A native provider and the shared local execution tool obey the same project checks.
 pub(super) fn workspace_permission(chat: &Aether, folder: &Path) -> Result<(), String> {
+    workspace_permission_inner(chat, folder, true)
+}
+
+/// Workspace safety checks for explicit local Git merge actions already exempted from Git-only
+/// by `processes::launch::Plan::prepare` (still enforces edits enabled, connected terminal host,
+/// and no active non-idle agent in `folder`).
+pub(super) fn git_workspace_permission(chat: &Aether, folder: &Path) -> Result<(), String> {
+    workspace_permission_inner(chat, folder, false)
+}
+
+fn workspace_permission_inner(chat: &Aether, folder: &Path, enforce_git_only: bool) -> Result<(), String> {
     if !chat.edits_enabled() { return Err("Las operaciones locales están desactivadas en esta sesión.".into()); }
     if !chat.project_edits_enabled(folder) { return Err("Las operaciones locales están desactivadas para esta carpeta.".into()); }
-    if let Some(why) = cloud_policy::local_execution_refusal(chat, folder, "ejecutar comandos") { return Err(why); }
+    if enforce_git_only {
+        if let Some(why) = cloud_policy::local_execution_refusal(chat, folder, "ejecutar comandos") { return Err(why); }
+    }
     let terminals = chat.assistant.terminals().ok_or("No se puede comprobar si hay agentes activos en esta carpeta.")?;
     let (sessions, connected) = terminals.list_observed().map_err(|_| "No se pudo comprobar el host de terminales; no se ejecutó nada".to_owned())?;
     if connected == Some(false) { return Err("El host de terminales no está conectado; no se puede comprobar si hay agentes activos.".into()); }
