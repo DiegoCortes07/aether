@@ -116,7 +116,8 @@ impl Work for Command {
     type End = exec::Run;
 
     fn run(&mut self, task: &Running) -> Result<exec::Run, String> {
-        let trace = self.trace.take().ok_or("este comando ya se ejecutó")?;
+        let mut trace = self.trace.take().ok_or("este comando ya se ejecutó")?;
+        trace.at("PC", task.id());
         let run = match self.diagnostic.take() {
             Some(diagnostic) => self.plan.look(diagnostic, &*self.runner, trace),
             None => self.plan.execute(&task.stop, trace, &format!("PC · {}", task.id())),

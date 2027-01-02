@@ -251,7 +251,7 @@ fn took(r: &Record) -> String {
     elapsed(worked.unwrap_or_else(|| r.changed_ms.saturating_sub(r.created_ms)))
 }
 
-fn failure(r: &Record, lost: bool) -> String {
+pub(super) fn failure(r: &Record, lost: bool) -> String {
     let reason = r.receipt.as_ref().and_then(|v| v["reason"].as_str());
     match r.outcome {
         _ if lost && r.handle.is_none() => "la orden no llegó a la máquina y no se inició nada".into(),

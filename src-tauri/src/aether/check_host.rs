@@ -1,7 +1,7 @@
 //! A check of the interactive chat (`run_command`, or the one that goes with an edit): a job like any other command
 //! (`processes::job`), with the limits of its own runner and one at a time (`edit::run::turn`).
 use super::processes::{job::{self, Start, Told, Work}, Kind, Running};
-use super::{background, edit::run::{CommandRun, RunOutcome}, Aether, AetherEvent, Op, RunOp};
+use super::{activity::{self, Trace}, background, edit::run::{CommandRun, RunOutcome}, Aether, AetherEvent, Op, RunOp};
 use crate::{assistant::clean, persistence::autonomy_tools::check_label};
 use std::sync::atomic::AtomicBool;
 
@@ -10,13 +10,17 @@ const TOOL: &str = "run_command";
 /// Runs a check, on whatever thread, until it ends or is told to stop.
 pub(super) type CheckRun = Box<dyn FnOnce(&AtomicBool) -> Result<CommandRun, String> + Send>;
 
-struct Check { op: RunOp, run: Option<CheckRun> }
+/// `trace` shows it while it runs. Its call tells the end of one it waits for (`Aether::show_check`).
+struct Check { op: RunOp, run: Option<CheckRun>, trace: Trace }
 
 impl Work for Check {
     type End = CommandRun;
 
     fn run(&mut self, task: &Running) -> Result<CommandRun, String> {
-        self.run.take().ok_or("esta comprobación ya se ejecutó")?(&task.stop)
+        let run = self.run.take().ok_or("esta comprobación ya se ejecutó")?;
+        self.trace.at("PC", task.id());
+        self.trace.running(&format!("PC · {}", task.id()));
+        run(&task.stop)
     }
 
     fn state(&self, end: &Result<CommandRun, String>) -> (bool, String) {
@@ -31,7 +35,11 @@ impl Work for Check {
         }
     }
 
-    fn tell(self, id: &str, engine: Option<&Aether>, end: Result<CommandRun, String>) -> String {
+    fn tell(mut self, id: &str, engine: Option<&Aether>, end: Result<CommandRun, String>) -> String {
+        let (outcome, code, why, output) = ending(&end);
+        self.trace.left(code, why, output);
+        self.trace.told(false);
+        self.trace.finish(outcome, &format!("PC · {id}"));
         match (engine, end) {
             (Some(engine), Ok(run)) => {
                 let (passed, header, footer) = engine.check_verdict(&self.op, &run, false);
@@ -42,6 +50,21 @@ impl Work for Check {
     }
 }
 
+/// An end as the receipt of the chat has it: how it went, its code, why, and what it wrote.
+fn ending(end: &Result<CommandRun, String>) -> (activity::Outcome, Option<i32>, &str, &str) {
+    use activity::Outcome as State;
+    let run = match end { Ok(run) => run, Err(why) => return (State::Failed, None, why, "") };
+    let (state, code, why) = match &run.outcome {
+        RunOutcome::Passed => (State::Succeeded, Some(0), ""),
+        RunOutcome::Failed { exit_code: Some(code), .. } => (State::Failed, Some(*code), ""),
+        RunOutcome::Failed { exit_code: None, detail } => (State::Failed, None, detail.as_str()),
+        RunOutcome::TimedOut => (State::Failed, None, "Llegó a su límite de tiempo y se cortó."),
+        RunOutcome::Stopped => (State::Cancelled, None, ""),
+        RunOutcome::NotRun(why) => (State::Failed, None, why.as_str()),
+    };
+    (state, code, why, &run.output)
+}
+
 impl Aether {
     /// Whether a check ran, and what it gave its call: an error is that it did not pass. One that goes on comes back by
     /// itself.
@@ -49,7 +72,12 @@ impl Aether {
         let label = check_label(&check.command).ok();
         let title = label.clone().unwrap_or_else(|| "comprobación".into());
         let start = Start { kind: Kind::Check, title: title.clone(), folder: check.project.to_string_lossy().into_owned(), approved: true, patience: None };
-        let told = self.run_job(op, start, || Ok(Check { run: Some(self.check_to_run(check)?), op: check.clone() }));
+        let told = self.run_job(op, start, || {
+            let run = Some(self.check_to_run(check)?);
+            let mut trace = self.activity(TOOL, &title);
+            trace.told(true);
+            Ok(Check { run, op: check.clone(), trace })
+        });
         let (mut started, mut duration) = (true, None);
         let (summary, result) = match told {
             Ok(Told::Running { id, last }) => (format!("{id} sigue en marcha"), Ok(job::goes_on(&id, &title, &last))),

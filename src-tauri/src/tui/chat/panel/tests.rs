@@ -6033,30 +6033,43 @@ fn engine_feedback_keeps_recent_outcomes_in_view_without_replaying_output_or_pre
 }
 
 #[test]
-fn a_late_command_receipt_stays_in_its_own_chat_and_stops_its_clock() {
-    use aether::activity::{Outcome, Phase, Update};
+fn a_job_is_pinned_over_the_composer_while_it_runs_and_leaves_a_card_in_its_own_chat() {
+    use crate::tui::chat::receipts::tests::{over, runs};
+    use aether::activity::{Facts, Outcome, Update};
+    use aether::ConsoleMessage::{Activity, BackgroundSay, JobLines};
     let (_, _, mut panel) = fixture(vec![], true);
     let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
-    let update = Update {
-        id: 16, tool: "project_process", label: "cargo test · aether".into(),
-        detail: "PC · p1 · PID 301".into(), actions: Vec::new(), phase: Phase::Running,
-        since: Instant::now() - Duration::from_secs(7), duration: None,
-    };
-    tx.send(aether::ConsoleMessage::Activity { conversation: Some("other".into()), update: update.clone() }).unwrap();
+    let job = Update { since: Instant::now() - Duration::from_secs(7), ..runs(16, "project_process", "cargo test · aether", "p1") };
+    tx.send(Activity { conversation: Some("other".into()), update: Update { id: 15, label: "de otro chat".into(), ..job.clone() } }).unwrap();
     panel.poll();
-    assert!(!all_text(100, 30, &panel).contains("PID 301"));
-    tx.send(aether::ConsoleMessage::Activity { conversation: None, update: update.clone() }).unwrap();
+    assert!(!all_text(100, 30, &panel).contains("de otro chat"));
+    tx.send(Activity { conversation: None, update: job.clone() }).unwrap();
+    tx.send(JobLines { conversation: Some("other".into()), job: "p1".into(), lines: vec!["lo del otro".into()] }).unwrap();
+    tx.send(JobLines { conversation: None, job: "p1".into(), lines: vec!["running 12 tests".into()] }).unwrap();
     panel.poll();
-    let active = all_text(100, 30, &panel);
-    assert!(active.contains("En ejecución") && active.contains("PID 301"), "{active}");
-    tx.send(aether::ConsoleMessage::Activity { conversation: None, update: Update {
-        phase: Phase::Ended(Outcome::Succeeded), duration: Some(Duration::from_millis(7800)), ..update
-    }}).unwrap();
+    let rows = |panel: &Panel| all_text(100, 30, panel).lines().map(str::trim_end).filter(|row| !row.trim().is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let active = rows(&panel);
+    let at = active.iter().position(|row| row.contains("En marcha  1")).unwrap_or_else(|| panic!("{active:#?}"));
+    assert!(active[at + 1].contains("cargo test · aether") && active[at + 1].contains("00:07") && active[at + 2].contains("running 12 tests"), "{active:#?}");
+    assert!(!active.join("\n").contains("lo del otro"));
+
+    // It opens where the frame drew it, and nowhere else.
+    let on = |panel: &Panel| (0..30).flat_map(|y| [(2, y), (60, y)]).map(ratatui::layout::Position::from).filter(|at| panel.dock_takes(*at)).collect::<Vec<_>>();
+    let spots = on(&panel);
+    assert_eq!(spots.len(), 4, "two cells of each of its two rows: {spots:?}");
+    assert!(panel.dock_click(spots[0]) && rows(&panel).iter().any(|row| row.contains("Detener: /kill p1")));
+    assert!(!panel.dock_click((2, 0).into()));
+
+    let facts = Facts { code: Some(101), reason: "error: un test falló".into(), output: vec!["test uno ... FAILED".into(), "error: un test falló".into()], ..job.facts.clone() };
+    tx.send(Activity { conversation: None, update: over(Update { facts, ..job }, Outcome::Failed, 7800) }).unwrap();
+    // The card says it: its line is not repeated. What is not the end of a job of this chat is told as always.
+    tx.send(BackgroundSay("p1 · cargo test: terminó con código 101.".into())).unwrap();
+    tx.send(BackgroundSay("p7 · Claude: cerró su turno.".into())).unwrap();
     panel.poll();
-    let ended = all_text(100, 30, &panel);
-    assert_eq!(ended.matches("PID 301").count(), 1);
-    assert!(ended.contains("Completado") && ended.contains("7,8 s") && !ended.contains("En ejecución"), "{ended}");
+    let ended = rows(&panel).join("\n");
+    for part in ["Falló · 7,8 s", "código 101", "test uno ... FAILED", "PC · p1", "p7 · Claude: cerró su turno."] { assert!(ended.contains(part), "{part}: {ended}"); }
+    assert!(!ended.contains("En marcha") && !ended.contains("terminó con código 101") && on(&panel).is_empty(), "{ended}");
 }
 
 #[test]

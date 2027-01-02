@@ -18,7 +18,7 @@ pub(crate) const CONSOLE_QUEUE_CAP: usize = 2_000;
 /// `SayDelta` chunks, results, errors, questions, tasks, counters, diffs, checks) carries content and is kept.
 fn is_progress(message: &ConsoleMessage) -> bool {
     if let ConsoleMessage::Activity { update, .. } = message { return update.duration.is_none(); }
-    matches!(message, ConsoleMessage::EngineStep(_) | ConsoleMessage::Writing | ConsoleMessage::Heard(_) | ConsoleMessage::Stage { .. })
+    matches!(message, ConsoleMessage::EngineStep(_) | ConsoleMessage::Writing | ConsoleMessage::Heard(_) | ConsoleMessage::Stage { .. } | ConsoleMessage::JobLines { .. })
         || matches!(message, ConsoleMessage::Event(e) if matches!(e.event, AetherEvent::State { .. } | AetherEvent::ToolStart { .. }))
 }
 

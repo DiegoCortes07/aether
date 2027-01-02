@@ -353,6 +353,8 @@ impl TurnStopReason {
 pub(crate) enum ConsoleMessage {
     /// A local display receipt, never model input, persisted history or a permission.
     Activity { conversation: Option<String>, update: activity::Update },
+    /// The last lines of a job that goes on, masked. Like `Activity`, only to be seen.
+    JobLines { conversation: Option<String>, job: String, lines: Vec<String> },
     EngineStep(EngineStep),
     /// The actual cause of a completed stop, carried only to the chat.
     TurnStopped(TurnStopReason),

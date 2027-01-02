@@ -144,11 +144,14 @@ impl Panel {
         let below = self.scroll.get();
         let (height, clear) = (self.view.get().1, self.clear_rows());
         let fold = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
-            let mut folds = noted.user_folds.iter();
+            let folds = || noted.user_folds.iter();
             if let Some((x, row)) = click {
-                folds.find(|f| f.up + row + 1 == n && (f.x..f.x + f.width).contains(&x))
+                folds().find(|f| f.up + row + 1 == n && (f.x..f.x + f.width).contains(&x))
             } else {
-                folds.find(|f| (below..below + height).contains(&f.up)).or_else(|| noted.user_folds.first())
+                // The key is for what the user wrote or is asked, before what a job left.
+                let words = |f: &super::super::UserFold| !matches!(self.log.entries.get(f.index), Some(Entry::Receipt(_)));
+                let seen = |f: &super::super::UserFold| (below..below + height).contains(&f.up);
+                folds().find(|f| seen(f) && words(f)).or_else(|| folds().find(|f| seen(f))).or_else(|| folds().find(|f| words(f)))
             }.copied()
         });
         let Some(fold) = fold else { return false };

@@ -243,6 +243,7 @@ impl Aether {
         let task = self.processes.register_for(plan.recipe.kind, plan.target(), None, Some(plan.conversation.clone()))?;
         let label = crate::aether::activity::local_label(&plan.recipe.display(), &plan.folder);
         let mut trace = self.activity_for(Some(plan.conversation.clone()), "project_process", &label);
+        trace.at("PC", task.id());
         let pid = {
             let mut child = task.child.lock().unwrap();
             if task.stopping() || self.stop.load(Ordering::SeqCst) || self.read_only_host() || !self.edits_enabled() {
@@ -254,6 +255,7 @@ impl Aether {
                 Ok(process) => process,
                 Err(_) => {
                     drop(child);
+                    trace.left(None, "No pude iniciar y contener el proceso en este equipo.", "");
                     trace.finish(crate::aether::activity::Outcome::Failed, &format!("PC · {}", task.id()));
                     return Err("No pude iniciar y contener el proceso en este equipo.".into());
                 }
@@ -278,16 +280,21 @@ impl Aether {
             let line = |state: &str| format!("{} · {}: {state}.", task.id(), task.title);
             let mut outcome = crate::aether::activity::Outcome::Unknown;
             let result = task.wait(&mut outcome, |state| {
+                trace.answers(state);
                 trace.progress(&format!("{handle} · servidor disponible"));
                 let output = follows.then(|| task.output());
                 Aether::arrive(&engine, &sink, &memory, &origin, line(state), output.as_deref());
                 if follows { origin = origin.up(&engine); }
             });
             let _ = memory.audit_update_status(&audit, if result.is_ok() { "ok" } else { "failed" });
+            let words = task.last_words();
+            let state = result.unwrap_or_else(|why| why);
+            // An exit code says it all; without one, only its supervisor knows.
+            let unseen = task.code().is_none() && !task.stopping();
+            trace.left(task.code(), if unseen { &state } else { "" }, &words);
             trace.finish(outcome, &handle);
             // One the user stopped leaves nothing to go on with.
-            let output = (follows && !task.stopping()).then(|| task.last_words());
-            let state = result.unwrap_or_else(|why| why);
+            let output = (follows && !task.stopping()).then_some(words);
             let text = line(&state);
             task.ended(&state, origin.chat_id());
             drop(task);

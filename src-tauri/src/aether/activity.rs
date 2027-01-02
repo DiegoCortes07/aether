@@ -10,6 +10,26 @@ pub(crate) enum Outcome { Succeeded, Failed, Cancelled, Unknown }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase { Preparing, Waiting, Running, Ended(Outcome) }
 
+/// What is known of an action besides its state: where it runs, and how it came out. Only what its own runner saw.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    /// Its name in the list of jobs (`/processes`); empty when nobody lists it.
+    pub job: String,
+    /// «PC», or the machine of the cloud.
+    pub place: String,
+    /// What a server says once it answers: «ya responde en http://localhost:3000».
+    pub ready: String,
+    pub code: Option<i32>,
+    /// Why it did not go well.
+    pub reason: String,
+    /// The end of what it wrote, masked.
+    pub output: Vec<String>,
+    /// It wrote more than `output`.
+    pub more: bool,
+    /// Something else of the chat tells its end: it is only to be seen while it runs.
+    pub told: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Update {
     pub id: u64,
@@ -20,6 +40,28 @@ pub(crate) struct Update {
     pub phase: Phase,
     pub since: Instant,
     pub duration: Option<Duration>,
+    pub facts: Facts,
+}
+
+/// The lines kept of what an action wrote, and the characters of each.
+const KEPT_LINES: usize = 8;
+const LINE_CHARS: usize = 240;
+
+/// The last `most` lines of a masked text that say something, and whether there were more.
+pub(super) fn last_lines(text: &str, most: usize) -> (Vec<String>, bool) {
+    let mut said = text.lines().rev().map(|line| clean(line, LINE_CHARS)).filter(|line| !line.is_empty());
+    let mut lines: Vec<String> = said.by_ref().take(most).collect();
+    lines.reverse();
+    (lines, said.next().is_some())
+}
+
+/// The line of a masked output that says what went wrong: the first error it names.
+fn fault(output: &str) -> Option<String> {
+    const STARTS: [&str; 6] = ["error:", "error[", "error ", "fatal:", "npm err!", "npm error"];
+    output.lines().map(str::trim).find(|line| {
+        let low = line.to_ascii_lowercase();
+        STARTS.iter().any(|start| low.starts_with(start)) || low.contains("panicked at ") || low.contains("error: ")
+    }).map(|line| clean(line, LINE_CHARS))
 }
 
 /// Own just the original queue, never the engine or a reference to its current
@@ -46,7 +88,7 @@ impl Trace {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let update = Update {
             id: NEXT.fetch_add(1, Ordering::Relaxed), tool, label: clean(label, 144), detail: String::new(),
-            phase: Phase::Preparing, since: Instant::now(), duration: None, actions: Vec::new(),
+            phase: Phase::Preparing, since: Instant::now(), duration: None, actions: Vec::new(), facts: Facts::default(),
         };
         let trace = Self { sender, conversation, update };
         trace.publish();
@@ -85,6 +127,26 @@ impl Trace {
         if !detail.is_empty() { self.update.detail = clean(detail, 128); }
         self.publish();
     }
+
+    /// Where it runs, and its name in the list of jobs, if it is there. It goes with the next news.
+    pub(super) fn at(&mut self, place: &str, job: &str) {
+        (self.update.facts.place, self.update.facts.job) = (clean(place, 60), clean(job, 12));
+    }
+
+    /// It is a server, and it answers. It goes with the next news.
+    pub(super) fn answers(&mut self, state: &str) { self.update.facts.ready = clean(state, 128); }
+
+    /// What it left, before its end: `output` is masked already. Without a `why` of its runner, a failure is the first
+    /// error it wrote.
+    pub(super) fn left(&mut self, code: Option<i32>, why: &str, output: &str) {
+        let (lines, more) = last_lines(output, KEPT_LINES);
+        let why = if why.is_empty() && code.is_some_and(|code| code != 0) { fault(output).unwrap_or_default() } else { clean(why, LINE_CHARS) };
+        let facts = &mut self.update.facts;
+        (facts.code, facts.reason, facts.output, facts.more) = (code, why, lines, more);
+    }
+
+    /// Whether something else of the chat tells its end.
+    pub(super) fn told(&mut self, told: bool) { self.update.facts.told = told; }
 
     pub(crate) fn finish(mut self, outcome: Outcome, detail: &str) {
         self.end(outcome, detail);
@@ -196,6 +258,43 @@ mod tests {
         assert!(updates.iter().all(|u| u.id == updates[0].id));
         assert_eq!(updates[2].detail, "VM · run-17");
         assert!(updates[2].duration.is_some());
+    }
+
+    #[test]
+    fn an_end_says_where_it_ran_and_why_it_failed_without_more_messages() {
+        let (sender, events) = console_queue::channel();
+        let mut trace = Trace::new(Some(sender), None, "project_process", "npm run build · tienda");
+        trace.at("PC", "p2");
+        trace.running("PC · p2 · PID 40");
+        let output = (1..=20).map(|n| format!("linea {n}\n\n")).collect::<String>() + "src/caja.ts:42:7\nerror TS2322: no es un texto\nerror Command failed";
+        trace.left(Some(2), "", &output);
+        trace.finish(Outcome::Failed, "PC · p2 · PID 40");
+        let updates: Vec<_> = events.try_iter().filter_map(|message| match message {
+            ConsoleMessage::Activity { update, .. } => Some(update),
+            _ => None,
+        }).collect();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].facts, Facts::default());
+        let facts = &updates[2].facts;
+        assert_eq!((facts.place.as_str(), facts.job.as_str(), facts.code, facts.told), ("PC", "p2", Some(2), false));
+        assert_eq!(facts.reason, "error TS2322: no es un texto", "the first error, not the last");
+        assert_eq!((facts.output.len(), facts.more), (KEPT_LINES, true));
+        assert_eq!(facts.output.last().unwrap(), "error Command failed");
+    }
+
+    #[test]
+    fn a_reason_is_the_runners_own_or_an_error_of_a_failure() {
+        let (sender, _events) = console_queue::channel();
+        let mut trace = Trace::new(Some(sender), None, "run_operation", "cargo test");
+        trace.left(None, "pasó su límite de tiempo", "error: uno");
+        assert_eq!(trace.update.facts.reason, "pasó su límite de tiempo");
+        // One that went well may name errors, and it says nothing of what it did not write.
+        trace.left(Some(0), "", "0 errors\nerror: nada");
+        assert_eq!((trace.update.facts.reason.as_str(), trace.update.facts.more), ("", false));
+        trace.left(Some(1), "", "sin pistas");
+        assert_eq!(trace.update.facts.reason, "");
+        trace.left(Some(1), "", "");
+        assert!(trace.update.facts.output.is_empty());
     }
 
     #[test]

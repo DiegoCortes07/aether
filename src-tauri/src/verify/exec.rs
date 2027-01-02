@@ -341,6 +341,13 @@ impl Live {
 
     /// Masked; where bytes were left out, a line says how many.
     pub(crate) fn text(&self) -> String { self.0.lock().unwrap_or_else(|p| p.into_inner()).render().0 }
+
+    /// The last `most` bytes of it, not masked: for who looks often and only shows the last lines.
+    pub(crate) fn recent(&self, most: usize) -> String {
+        let buf = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let end = if buf.tail.is_empty() { &buf.head } else { &buf.tail };
+        String::from_utf8_lossy(&end[end.len().saturating_sub(most)..]).into_owned()
+    }
 }
 
 thread_local! {

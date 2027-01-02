@@ -456,7 +456,10 @@ fn attend(
 ) -> Result<Option<Report>, String> {
     authorized_origin(db, repo.root, id)?;
     let end = follow_observed(db, repo, project, id, io, trace.as_mut())?;
-    if let Some(trace) = trace {
+    let session = format!("Sesión {id:.12}");
+    // One that failed ends once its last words are here: they are what its card shows.
+    let mut failed = None;
+    if let Some(mut trace) = trace {
         // The run's result is not the later delivery report. Losing contact
         // or closing the observer does not mean the remote process failed.
         use crate::aether::activity::Outcome as State;
@@ -469,7 +472,17 @@ fn attend(
             },
             End::Lost(_) | End::Silent(_) | End::Closing => State::Unknown,
         };
-        trace.finish(state, &format!("Sesión {id:.12}"));
+        match &end {
+            End::Done(r) if state == State::Failed => {
+                let code = r.receipt.as_ref().and_then(|v| v["exit_code"].as_i64()).and_then(|code| i32::try_from(code).ok());
+                failed = Some((trace, code, deliver::failure(r, false)));
+            }
+            End::Silent(_) => {
+                trace.left(None, "La máquina dejó de responder y no sé cómo terminó.", "");
+                trace.finish(state, &session);
+            }
+            _ => trace.finish(state, &session),
+        }
     }
     let (r, lost) = match end {
         End::Done(r) if r.outcome == Some(Outcome::Cancelled) => return Ok(None),
@@ -480,24 +493,32 @@ fn attend(
             "«{}» dejó de responder y no sé cómo terminó {}. Queda registrado: cuando la máquina esté encendida, pide el resultado y sigo desde ahí.",
             r.plan.run.destination, what(&r))))),
     };
-    authorized_origin(db, repo.root, id)?;
-    let mut report = if let Some(visit) = visits::delivery(db, &r, io)? {
-        let mut rep = deliver::visit(db, repo, &r, branch, visit, io)?;
-        // An empty closing visit ("no cambió ningún archivo") has nothing landed to act on;
-        // post the notice in chat without waking the LLM for an unsolicited turn.
-        if rep.ok && rep.landed.is_none() && rep.output.as_deref().is_some_and(str::is_empty) {
-            rep.output = None;
-        }
-        rep
-    } else {
-        deliver::report(db, repo, &r, branch, lost, io)?
-    };
+    let report = delivered(db, repo, &r, id, branch, lost, io);
+    if let Some((mut trace, code, why)) = failed {
+        let output = report.as_ref().ok().and_then(|report| report.output.as_deref()).unwrap_or_default();
+        trace.left(code, &why, output);
+        trace.finish(crate::aether::activity::Outcome::Failed, &session);
+    }
+    let mut report = report?;
     if report.landed.is_some() || (r.outcome == Some(Outcome::Passed)
         && matches!(r.plan.run.recipe.name.as_str(), "release" | windows_release::RECIPE))
     {
         report.text.push_str(&format!("\nPara localizar la entrega en este PC: «archivos de la VM {:.12}».", r.id()));
     }
     Ok(Some(report))
+}
+
+/// What an ended job leaves here, as its chat is told.
+fn delivered(db: &mut Store, repo: &Checkout<'_>, r: &Record, id: &str, branch: Option<&str>, lost: bool, io: &Io<'_>) -> Result<Report, String> {
+    authorized_origin(db, repo.root, id)?;
+    let Some(visit) = visits::delivery(db, r, io)? else { return deliver::report(db, repo, r, branch, lost, io) };
+    let mut rep = deliver::visit(db, repo, r, branch, visit, io)?;
+    // An empty closing visit ("no cambió ningún archivo") has nothing landed to act on;
+    // post the notice in chat without waking the LLM for an unsolicited turn.
+    if rep.ok && rep.landed.is_none() && rep.output.as_deref().is_some_and(str::is_empty) {
+        rep.output = None;
+    }
+    Ok(rep)
 }
 
 /// What the state of a project shows, after asking the machines about the jobs that nobody follows.
@@ -1545,7 +1566,8 @@ impl Aether {
                     Job::Build { level: windows_release::RECIPE } => "Compilación para Windows",
                     Job::Build { .. } => "Pruebas",
                 };
-                let trace = self.activity(TOOL, &format!("{name} · VM {}", plan.machine()));
+                let mut trace = self.activity(TOOL, &format!("{name} · VM {}", plan.machine()));
+                trace.at(&format!("VM {}", plan.machine()), "");
                 let target = if plan.concurrent { run_row(&plan.run_id) } else { row(plan.machine()) };
                 let root = plan.source.root.clone();
                 let started = self.cloud_thread_with_kind(AUDIT, &target, &root, &summary, self.origin(),
@@ -1560,6 +1582,7 @@ impl Aether {
                         let r = match launch(db, repo, &plan, io) {
                             Ok(r) => r,
                             Err(why) => {
+                                trace.left(None, &why, "");
                                 trace.finish(crate::aether::activity::Outcome::Unknown, "Sin confirmación de inicio");
                                 return Err(why);
                             }

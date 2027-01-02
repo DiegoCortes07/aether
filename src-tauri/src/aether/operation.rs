@@ -346,8 +346,10 @@ impl Plan {
         let spec = shell_spec(self.folder.as_deref(), &self.command);
         let ready = std::fs::create_dir(&spec.scratch).and_then(|()| if self.folder.is_none() { std::fs::create_dir(&spec.cwd) } else { Ok(()) });
         if ready.is_err() {
+            let run = exec::not_run("no pude crear su carpeta temporal");
+            leave(&mut trace, &run);
             trace.finish(State::Failed, "PC · No se inició");
-            return exec::not_run("no pude crear su carpeta temporal");
+            return run;
         }
         let mut detail = host.to_owned();
         let result = exec::run_observed(&spec, exec::user_env(&spec), &exec::job_containment, stop, |pid| {
@@ -364,13 +366,14 @@ impl Plan {
             Outcome::NotRun(_) => { detail.push_str(" · no se inició"); State::Failed }
             Outcome::Failed(_) => State::Failed,
         };
+        leave(&mut trace, &result);
         trace.finish(state, &detail);
         crate::verify::snapshot::remove_tree(&spec.scratch);
         result
     }
 
     /// A diagnostic, told as the run of any other command.
-    pub(super) fn look(&self, diagnostic: Diagnostic, runner: &dyn Runner, trace: Trace) -> exec::Run {
+    pub(super) fn look(&self, diagnostic: Diagnostic, runner: &dyn Runner, mut trace: Trace) -> exec::Run {
         let began = Instant::now();
         let mut run = exec::not_run("");
         match diagnostic.run(runner, self.project()) {
@@ -381,6 +384,7 @@ impl Plan {
             Err(why) => run.outcome = Outcome::Failed(why),
         }
         run.duration_ms = began.elapsed().as_millis() as u64;
+        leave(&mut trace, &run);
         trace.finish(if went_well(&run) { State::Succeeded } else { State::Failed }, "PC · Diagnóstico");
         run
     }
@@ -390,8 +394,21 @@ impl Plan {
     }
 
     pub(super) fn activity(&self, chat: &Aether) -> Trace {
-        chat.activity_for(Some(self.conversation.clone()), TOOL, &self.activity_label())
+        let mut trace = chat.activity_for(Some(self.conversation.clone()), TOOL, &self.activity_label());
+        trace.at("PC", "");
+        trace
     }
+}
+
+/// What the user can see of a run once it ended: its output is masked already.
+fn leave(trace: &mut Trace, run: &exec::Run) {
+    let (code, why) = match &run.outcome {
+        Outcome::Exited(code) => (Some(*code), ""),
+        Outcome::TimedOut => (None, "Llegó a su límite de tiempo y se cortó."),
+        Outcome::NotRun(why) | Outcome::Failed(why) => (None, why.as_str()),
+        Outcome::Stopped => (None, ""),
+    };
+    trace.left(code, why, &run.output);
 }
 
 impl Aether {

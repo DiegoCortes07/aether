@@ -28,6 +28,8 @@ pub(super) const TOOL: &str = "project_process";
 /// The last lines of a process the model reads, and the characters of each.
 const OUTPUT_LINES: usize = 40;
 const OUTPUT_LINE_CHARS: usize = 300;
+/// The last lines of a job that the chat shows while it runs.
+const SHOWN_LINES: usize = 5;
 /// The jobs that ended whose output can still be read.
 const KEPT: usize = 20;
 /// The bytes of one answer of `background_status`, and the characters after which a line of it counts as the next one:
@@ -163,6 +165,10 @@ pub(super) struct Running {
     child: Mutex<Option<ManagedChild>>,
     /// What a command or a check writes: its own runner owns the process (`job`).
     live: Live,
+    /// The code its process ended with.
+    code: Mutex<Option<i32>>,
+    /// The end of its output as the chat was told last (`Aether::tell_job_lines`).
+    told: Mutex<String>,
     home: Weak<Mutex<Index>>,
 }
 
@@ -198,6 +204,24 @@ impl Running {
     /// The end of what it wrote, for the model of the chat that started it. The card says so before it starts
     /// (`Plan::consequences`).
     fn output(&self) -> String { ending(&self.written()) }
+
+    /// The last lines of what it wrote, for the one who looks at the chat, when they are not the ones told before. Like
+    /// `written`, never of Git.
+    fn news_lines(&self) -> Option<Vec<String>> {
+        if matches!(self.kind, Kind::Git | Kind::Wait) { return None; }
+        let tail = match self.child.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            Some(child) => child.tail(),
+            None => self.live.recent(TAIL_BYTES),
+        };
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        if *told == tail { return None; }
+        let lines = super::activity::last_lines(&masked(&tail), SHOWN_LINES).0;
+        *told = tail;
+        (!lines.is_empty()).then_some(lines)
+    }
+
+    /// The code it ended with, when it ended by itself.
+    fn code(&self) -> Option<i32> { *self.code.lock().unwrap_or_else(PoisonError::into_inner) }
 
     /// `output` once it ended: its last lines may still be on their way for a moment.
     fn last_words(&self) -> String {
@@ -258,6 +282,7 @@ impl Running {
                 }
                 if let Some(status) = child.try_wait().map_err(|_| "no pude leer el estado del proceso")? {
                     *observed = if status.success() { Outcome::Succeeded } else { Outcome::Failed };
+                    *self.code.lock().unwrap_or_else(PoisonError::into_inner) = status.code();
                     if status.success() { return Ok("terminó correctamente".into()); }
                     return Err(status.code().map(|code| format!("terminó con código {code}"))
                         .unwrap_or_else(|| "se interrumpió".into()));
@@ -287,7 +312,8 @@ impl Registry {
         index.next += 1;
         let task = Arc::new(Running {
             id: format!("p{}", index.next), kind, title: clean(&title, 240), conversation, since: Instant::now(),
-            stop: Arc::new(AtomicBool::new(false)), child: Mutex::new(child), live: Live::default(), home: Arc::downgrade(&self.0),
+            stop: Arc::new(AtomicBool::new(false)), child: Mutex::new(child), live: Live::default(), code: Mutex::default(),
+            told: Mutex::default(), home: Arc::downgrade(&self.0),
         });
         index.rows.push(Arc::downgrade(&task));
         Ok(task)
@@ -436,6 +462,15 @@ impl Aether {
         }
         if !asked.is_empty() { super::pc::invalidate_cache(); }
         asked
+    }
+
+    /// Tells the chat the last lines of each job that wrote something since the last time. It masks them, so it is for a
+    /// thread that looks now and then, never for the one that draws.
+    pub(crate) fn tell_job_lines(&self) {
+        for job in self.processes.live() {
+            let Some(lines) = job.news_lines() else { continue };
+            self.emit_console_block(|| super::ConsoleMessage::JobLines { conversation: job.conversation.clone(), job: job.id.clone(), lines });
+        }
     }
 
     pub(crate) fn process_indicator(&self) -> Option<String> {

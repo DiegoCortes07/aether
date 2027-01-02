@@ -371,7 +371,7 @@ fn activity(asks: bool) -> Panel {
 
 /// Offline examples for inspecting column layout and wrapping in the design gallery.
 fn subprocesses() -> Panel {
-    use crate::aether::{activity::{Outcome, Phase, Update}, ConsoleMessage};
+    use crate::aether::{activity::{Facts, Outcome, Phase, Update}, ConsoleMessage};
     use std::time::{Duration, Instant};
     let (_, plain) = channel();
     let mut panel = Panel::new(Arc::new(Sample), plain).seeded(&[AetherTurn {
@@ -379,17 +379,24 @@ fn subprocesses() -> Panel {
     }]);
     let (tx, rx) = crate::aether::console_queue::channel();
     panel.set_console_events(rx);
+    let of = |job: &str, place: &str| Facts { job: job.into(), place: place.into(), ..Facts::default() };
     for update in [
         Update { id: 1, tool: "Codex · shell", label: "git status --short · aether".into(),
-            phase: Phase::Ended(Outcome::Succeeded), detail: "PC · salida 0".into(), actions: vec![],
-            since: Instant::now(), duration: Some(Duration::from_millis(128)) },
+            phase: Phase::Ended(Outcome::Succeeded), detail: "PC".into(), actions: vec![],
+            since: Instant::now(), duration: Some(Duration::from_millis(128)), facts: Facts::default() },
         Update { id: 2, tool: "cloud_machine", label: "Codex · VM lab-agente".into(),
             phase: Phase::Running, detail: "Sesión 34fe1a70c292".into(),
             actions: vec!["$ git diff --stat".into(), "$ cargo test …".into()],
-            since: Instant::now() - Duration::from_secs(72), duration: None },
+            since: Instant::now() - Duration::from_secs(72), duration: None, facts: of("", "VM lab-agente") },
         Update { id: 3, tool: "project_process", label: "npm run dev · sitio".into(),
             phase: Phase::Running, detail: "PC · p1 · PID 4812 · servidor disponible".into(), actions: vec![],
-            since: Instant::now() - Duration::from_secs(12), duration: None },
+            since: Instant::now() - Duration::from_secs(12), duration: None,
+            facts: Facts { ready: "ya responde en http://localhost:5173".into(), ..of("p1", "PC") } },
+        Update { id: 4, tool: "project_process", label: "npm run build · tienda".into(),
+            phase: Phase::Ended(Outcome::Failed), detail: "PC · p2 · PID 4990".into(), actions: vec![],
+            since: Instant::now(), duration: Some(Duration::from_secs(46)),
+            facts: Facts { code: Some(2), reason: "src/caja.ts:42 - error TS2322: no es un texto".into(),
+                output: vec!["> tsc --noEmit".into(), "src/caja.ts:42 - error TS2322: no es un texto".into()], ..of("p2", "PC") } },
     ] {
         tx.send(ConsoleMessage::Activity { conversation: None, update }).unwrap();
     }

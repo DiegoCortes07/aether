@@ -120,6 +120,7 @@ mod ask;
 pub(super) use ask::{Keys as FormKeys, Step as FormStep};
 mod engine_feedback;
 mod details;
+mod dock;
 mod dress;
 mod brief;
 pub(super) mod code_view;
@@ -347,7 +348,8 @@ pub(super) enum Entry {
     /// never stored with the conversation and never sent to the model.
     Output { title: String, body: String },
     Integrator { id: String, title: String, body: String },
-    /// An observed subprocess stays visible even when the tool trail is folded.
+    /// What an observed subprocess left once it was over: it stays visible even when the tool trail is folded. While it
+    /// runs it is in the `dock`.
     Receipt(receipts::Row),
     /// Structured cosmic usage & spend breakdown printed by `/usage` and `/cost`.
     Usage(UsageCard),
@@ -1126,7 +1128,6 @@ impl Log {
         };
         let mut changed = false;
         for entry in &mut self.entries {
-            if let Entry::Receipt(row) = entry { changed |= row.tick(); }
             if let Entry::MissionCard(card) = entry {
                 let at = card.call_ms().map_or(0, ticked).max(ticked(card.started_ms));
                 if card.age_at_ms != at { card.age_at_ms = at; changed = true; }
@@ -1327,9 +1328,10 @@ impl Log {
         true
     }
 
-    /// Toggle a long user message, or the documents of a card, using its position in the currently shown log.
+    /// Toggle a long user message, the documents of a card or the output of a job, using its position in the currently
+    /// shown log.
     pub(super) fn toggle_user_fold(&mut self, index: usize) -> bool {
-        if !matches!(self.entries.get(index), Some(Entry::User(_) | Entry::Confirm { .. })) { return false; }
+        if !matches!(self.entries.get(index), Some(Entry::User(_) | Entry::Confirm { .. } | Entry::Receipt(_))) { return false; }
         if !self.details.user_expanded.insert(index) { self.details.user_expanded.remove(&index); }
         self.laid.borrow_mut().slots.clear();
         self.laid.borrow_mut().kept = 0;
@@ -3134,7 +3136,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
         }
         Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, place.user_expanded, hits),
         Entry::Notice(text) => notice_lines(text, inner),
-        Entry::Receipt(row) => row.lines(inner),
+        Entry::Receipt(row) => row.lines(inner, place.user_expanded),
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => error_lines(text, inner, place.resend),
@@ -3511,7 +3513,9 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
         // between the parts of one turn does not. Above the question, so the rows of every other entry stay its own.
         let lead = usize::from(matches!(entry, Entry::User(_)) && index > 0 && !lines.is_empty());
         if lead > 0 { lines.insert(0, Line::default()); }
-        let unseen = merged || hidden || (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. }) || (inside.is_some() && lines.is_empty());
+        // What was over at once is one line after another.
+        let hugs = |entry: &Entry| matches!(entry, Entry::Receipt(row) if row.is_quiet());
+        let unseen = merged || hidden || (hugs(entry) && newer.is_some_and(hugs)) || (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. }) || (inside.is_some() && lines.is_empty());
         if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. } | Entry::Suggestions { open: true, .. }))) {
             lines.push(Line::default());
         }
@@ -3640,6 +3644,10 @@ fn lay_inner(log: &Log, width: usize, height: usize, offset: usize, live_engine:
                     noted.confirm = Some(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
                 }
                 noted.user_folds.extend(brief::folds(&lines).into_iter().map(|(row, x, width)| UserFold { index, up: below - 1 - row, x, width }));
+            }
+            if matches!(entry, Entry::Receipt(row) if row.folds()) {
+                let (x, width) = receipts::Row::presses(width);
+                noted.user_folds.extend((0..content_rows).map(|row| UserFold { index, up: below - 1 - row, x, width }));
             }
             if matches!(entry, Entry::User(_)) && !lines.is_empty() {
                 // The first row of the bubble, under the row that parts the turns.
@@ -4035,6 +4043,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) { render_bes
 /// `render` where the list of agents will be drawn over the last `taken` columns: the list of orders hangs beside it.
 pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken: u16) {
     panel.log().last_view.set(None);
+    panel.dock_unseen();
     if panel.render_integrations(frame, inner) { panel.form_unseen(); return; }
     let (inner, spectator) = panel.live_test.areas(inner);
     let inner = panel.render_form(frame, inner);
@@ -4190,8 +4199,14 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
     tool.drain(..tool_dropped);
     let free = height - live.len() - shell.len() - desktop.len() - tool.len();
     let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
-    queue.truncate(free - merges.len());
-    let rows = tool.len() + shell.len() + desktop.len() + live.len() + queue.len() + merges.len();
+    // What was left running is the last thing over the composer. Of a short body it takes no more than half.
+    let left = free - merges.len();
+    let mut dock = if room_for_live { panel.docked(width, left.saturating_sub(4).min(height / 2)) } else { dock::Rows::default() };
+    queue.truncate(left - dock.lines.len());
+    let others = tool.len() + shell.len() + desktop.len() + live.len() + queue.len() + merges.len();
+    // A blank row of its own parts it from what Aether is doing now.
+    let parted = !dock.lines.is_empty() && others > 0 && height >= others + dock.lines.len() + 5;
+    let rows = others + dock.lines.len() + usize::from(parted);
     // The tool in use hangs under the calls of its activity. Before the first one ends there is none yet: a blank row
     // sets it apart from what came before, as it will set the row it leaves.
     let apart = !tool.is_empty() && !trail_open && !panel.log().ends_in_tool() && panel.scroll_offset() == 0 && height >= rows + 4;
@@ -4266,7 +4281,10 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
         let end = (first + block.rows).min(lines.len());
         arrival.paint(&mut lines[first..end], at);
     }
-    let tail: Vec<Line<'static>> = shell.into_iter().chain(desktop).chain(tool).chain(live).chain(queue).chain(merges).collect();
+    let docked = std::mem::take(&mut dock.lines);
+    let tall = docked.len() as u16;
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(desktop).chain(tool).chain(live).chain(queue).chain(merges)
+        .chain(parted.then(Line::default)).chain(docked).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
     if let Some((hits, current)) = panel.find_view() {
@@ -4301,6 +4319,7 @@ pub(super) fn render_beside(frame: &mut Frame, inner: Rect, panel: &Panel, taken
     let text_area = Rect::new(body.x, body.y + top, body.width, body.height - top);
     clear(frame.buffer_mut(), text_area);
     frame.render_widget(Paragraph::new(lines).style(base()), text_area);
+    if tall > 0 { panel.dock_drawn(&dock, Rect { y: text_area.bottom() - tall, height: tall, ..text_area }); }
     if let Some((rows, user)) = panel.picked_rows() {
         let start = panel.rendered_rows().len().saturating_sub(below + shown);
         let y = |row: usize| text_area.y + row.saturating_sub(start).min(shown) as u16;

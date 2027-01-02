@@ -3,6 +3,7 @@
 //! back like the end of any job (`Aether::arrive`). A message can leave one for a requested reply (`await_answer`). It
 //! only looks: it writes in no terminal and answers nothing.
 use super::{count, Origin, State};
+use crate::aether::activity::Trace;
 use crate::aether::changes::in_turn;
 use crate::aether::deferred_integrate::awaiting;
 use crate::aether::dispatch::watch::{self, Settle, Settled, Watch};
@@ -68,6 +69,8 @@ pub(in crate::aether) enum News {
 }
 
 pub(super) struct Wait {
+    /// It is seen while it waits; its own line of the chat tells its end.
+    _trace: Trace,
     task: Arc<Running>,
     origin: Origin,
     agent: Option<Agent>,
@@ -549,9 +552,13 @@ impl Aether {
         }
         if open.len() >= MAX_WAITS { return Err(format!("ya hay {MAX_WAITS} esperas en marcha; el usuario las ve con /processes y quita una con /kill")); }
         let title = agent.as_ref().map_or_else(|| format!("{minutes} min"), |agent| agent.label.clone());
+        let mut trace = self.activity("wait_for", &format!("Espera {}{title}", if agent.is_some() { "a " } else { "" }));
+        trace.told(true);
         let task = self.processes.register_for(processes::Kind::Wait, title, None, self.conversation_key())?;
         let id = task.id().to_owned();
-        let wait = Arc::new(Wait { task, origin, agent, since, began: now, until, note, over: AtomicBool::new(false) });
+        trace.at("", &id);
+        trace.running(&note);
+        let wait = Arc::new(Wait { _trace: trace, task, origin, agent, since, began: now, until, note, over: AtomicBool::new(false) });
         self.waits.waits.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&wait));
         let engine = self.me.get().cloned().unwrap_or_default();
         std::thread::Builder::new().name(format!("aether-{id}")).spawn(move || wait.run(&engine, settle))

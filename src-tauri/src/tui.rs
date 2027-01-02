@@ -3865,6 +3865,11 @@ where
                     (Screen::Panels(p), Some(panel)) => on_orders(&p, &state, board.content(), panel, Position::new(event.column, event.row)),
                     _ => false,
                 };
+                // And so do the jobs over the composer.
+                let on_dock = event.kind == MouseEventKind::Down(MouseButton::Left) && !on_orders && match (screen, panel.as_ref()) {
+                    (Screen::Panels(p), Some(panel)) => on_dock(&p, &state, board.content(), panel, Position::new(event.column, event.row)),
+                    _ => false,
+                };
                 let transcript = if state.modal.is_none() && !on_orders {
                     match (screen, panel.as_ref()) {
                         // Under the list of agents that floats over it the conversation takes nothing.
@@ -3897,6 +3902,11 @@ where
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
                         panel.orders_click(chat_inside(&p), Position::new(event.column, event.row));
                     }
+                    selection = None;
+                    break 'mouse Action::Redraw;
+                }
+                if on_dock {
+                    if let Some(panel) = panel.as_mut() { panel.dock_click(Position::new(event.column, event.row)); }
                     selection = None;
                     break 'mouse Action::Redraw;
                 }
@@ -4968,9 +4978,18 @@ fn chat_inside(p: &layout::Panels) -> Rect { theme::block(AETHER_TITLE).inner(ch
 
 /// Whether the cell at `at` is of the list of orders: it floats over the conversation, and every window floats over it.
 fn on_orders(p: &layout::Panels, state: &State, content: Option<&Content>, panel: &Panel, at: Position) -> bool {
+    panel.orders_area(chat_inside(p)).is_some_and(|area| area.contains(at)) && bare(p, state, content, at)
+}
+
+/// Whether the cell at `at` is of a job over the composer, which the list of agents and every window float over.
+fn on_dock(p: &layout::Panels, state: &State, content: Option<&Content>, panel: &Panel, at: Position) -> bool {
+    panel.dock_takes(at) && !(layout::floats(p) && p.radar.contains(at)) && bare(p, state, content, at)
+}
+
+/// Whether no window is drawn over the cell of the chat at `at`.
+fn bare(p: &layout::Panels, state: &State, content: Option<&Content>, at: Position) -> bool {
     let on = |area: Rect| area.contains(at);
-    panel.orders_area(chat_inside(p)).is_some_and(on)
-        && state.modal.is_none()
+    state.modal.is_none()
         // With no room beside the chat the inspector covers it, but while a window of the detail is open it is not drawn.
         && (state.inspector == inspector::View::General || corner_covered(p, state) || content.is_some_and(Content::window_open))
         && !(layout::is_rail(p) && content.is_some_and(Content::sheet_open) && on(p.detail))
